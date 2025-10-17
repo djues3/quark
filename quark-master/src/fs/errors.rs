@@ -26,6 +26,12 @@ pub enum FileError {
     CannotDeleteRoot,
     #[error("Tried to append blocks to a directory")]
     AppendBlocksToDirectory,
+    #[error(
+        "Tried to move parent to child, this cannot be done as it would make a filesysytem cycle, or disconnect the nodes"
+    )]
+    CannotMoveToChild,
+    #[error("Invalid path provided")]
+    InvalidPath,
 }
 
 #[derive(Debug, Error, PartialEq)]

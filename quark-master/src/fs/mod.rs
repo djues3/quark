@@ -259,6 +259,86 @@ impl FileSystem {
         Ok(block_ids)
     }
 
+    pub async fn rename(&self, src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
+        let src_path = normalize_path(src)?;
+        let dest_path = normalize_path(dest)?;
+
+        // Cannot move to child (implicitly disallows moving root)
+        if dest_path.starts_with(&src_path) {
+            return Err(FileError::CannotMoveToChild);
+        }
+
+        let mut guard = self.namespace.write().await;
+
+        let src_id = walk_inode_tree(&guard, &self.root_id, &src_path)?;
+        let src = get_inode(&guard, &src_id)?;
+        let src_parent_id = src.parent;
+        let src_name = src.name.clone();
+
+        let (dest_parent_id, new_name) = if dest_path == Path::new("/") {
+            (self.root_id, src_name.clone())
+        } else {
+            let dest_parent_path = dest_path.parent().ok_or(FileError::InvalidPath)?;
+            let dest_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(FileError::InvalidPath)?
+                .to_string();
+
+            let dest_parent_id = walk_inode_tree(&guard, &self.root_id, dest_parent_path)?;
+            let dest_parent = get_inode(&guard, &dest_parent_id)?;
+
+            match &dest_parent.kind {
+                INodeKind::File { .. } => {
+                    return Err(FileError::TraversalError(TraversalError::WalkThroughFile));
+                }
+                INodeKind::Directory { children } => {
+                    if let Some(&dest_id) = children.get(&dest_name) {
+                        let dest_inode = get_inode(&guard, &dest_id)?;
+                        match &dest_inode.kind {
+                            INodeKind::File { .. } => {
+                                return Err(FileError::AlreadyExists);
+                            }
+                            INodeKind::Directory { .. } => (dest_id, src_name.clone()),
+                        }
+                    } else {
+                        (dest_parent_id, dest_name)
+                    }
+                }
+            }
+        };
+
+        // Check if target already exists
+        let dest_parent = get_inode(&guard, &dest_parent_id)?;
+        if let INodeKind::Directory { children } = &dest_parent.kind
+            && children.contains_key(&new_name)
+        {
+            return Err(FileError::AlreadyExists);
+        }
+
+        if let INodeKind::Directory { children } =
+            &mut get_inode_mut(&mut guard, &src_parent_id)?.kind
+        {
+            children.remove(src_path.file_name().unwrap().to_str().unwrap());
+        }
+
+        if let INodeKind::Directory { children } =
+            &mut get_inode_mut(&mut guard, &dest_parent_id)?.kind
+        {
+            children.insert(new_name.clone(), src_id);
+        }
+
+        let src_inode = get_inode_mut(&mut guard, &src_id)?;
+        src_inode.parent = dest_parent_id;
+        src_inode.name = new_name;
+
+        Ok(())
+    }
+    #[inline]
+    pub async fn mv(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+        self.rename(from, to).await
+    }
+
     pub async fn allocate_blocks(
         &self,
         path: impl AsRef<Path>,
@@ -267,9 +347,7 @@ impl FileSystem {
         let path = normalize_path(path)?;
         let mut guard = self.namespace.write().await;
         let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
-        let inode = guard
-            .get_mut(&inode_id)
-            .ok_or(FileError::PossibleCorruption)?;
+        let inode = get_inode_mut(&mut guard, &inode_id)?;
         inode
             .append_blocks(blocks)
             .map_err(|_| FileError::AppendBlocksToDirectory)?;
@@ -278,6 +356,7 @@ impl FileSystem {
     }
 
     #[cfg(test)]
+    #[inline]
     pub async fn read(&self) -> RwLockReadGuard<'_, HashMap<INodeId, INode>> {
         self.namespace.read().await
     }
@@ -339,6 +418,17 @@ impl DirectoryEntry {
             },
         }
     }
+}
+
+fn get_inode<'a>(namespace: &'a HashMap<INodeId, INode>, id: &INodeId) -> Result<&'a INode> {
+    namespace.get(id).ok_or(FileError::PossibleCorruption)
+}
+
+fn get_inode_mut<'a>(
+    namespace: &'a mut HashMap<INodeId, INode>,
+    id: &INodeId,
+) -> Result<&'a mut INode> {
+    namespace.get_mut(id).ok_or(FileError::PossibleCorruption)
 }
 
 #[cfg(test)]
@@ -407,5 +497,184 @@ mod tests {
         let read = fs.read().await;
         let inode = read.get(&id);
         assert!(inode.is_none());
+    }
+    #[tokio::test]
+    async fn test_rename_file() {
+        let fs = FileSystem::default();
+
+        fs.create_file("/old.txt").await.unwrap();
+
+        fs.rename("/old.txt", "/new.txt").await.unwrap();
+
+        // Old name shouldn't exist
+        assert!(fs.get_inode("/old.txt").await.is_err());
+
+        // New name should exist
+        let inode = fs.get_inode("/new.txt").await.unwrap();
+        assert_eq!(inode.name, "new.txt");
+    }
+
+    #[tokio::test]
+    async fn test_rename_directory() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/olddir/").await.unwrap();
+        fs.create_file("/olddir/file.txt").await.unwrap();
+
+        fs.rename("/olddir", "/newdir").await.unwrap();
+
+        // Old path shouldn't exist
+        assert!(fs.get_inode("/olddir/").await.is_err());
+
+        // New path should exist with contents preserved
+        assert!(fs.get_inode("/newdir/").await.is_ok());
+        assert!(fs.get_inode("/newdir/file.txt").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_move_file_into_directory() {
+        let fs = FileSystem::default();
+
+        fs.create_file("/file.txt").await.unwrap();
+        fs.create_directory("/docs/").await.unwrap();
+
+        fs.rename("/file.txt", "/docs").await.unwrap();
+
+        // Should move INTO the directory
+        assert!(fs.get_inode("/file.txt").await.is_err());
+        assert!(fs.get_inode("/docs/file.txt").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_move_directory_into_directory() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/source/").await.unwrap();
+        fs.create_file("/source/data.txt").await.unwrap();
+        fs.create_directory("/target/").await.unwrap();
+
+        fs.rename("/source", "/target").await.unwrap();
+
+        // Should move INTO target
+        assert!(fs.get_inode("/source/").await.is_err());
+        assert!(fs.get_inode("/target/source/").await.is_ok());
+        assert!(fs.get_inode("/target/source/data.txt").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_move_to_root() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/nested/").await.unwrap();
+        fs.create_file("/nested/file.txt").await.unwrap();
+
+        fs.rename("/nested/file.txt", "/").await.unwrap();
+
+        // Should move to root with same name
+        assert!(fs.get_inode("/nested/file.txt").await.is_err());
+        assert!(fs.get_inode("/file.txt").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_cannot_move_to_child() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/parent/").await.unwrap();
+        fs.create_directory("/parent/child/").await.unwrap();
+
+        let result = fs.rename("/parent", "/parent/child/moved").await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), FileError::CannotMoveToChild));
+
+        // Verify nothing changed
+        assert!(fs.get_inode("/parent/").await.is_ok());
+        assert!(fs.get_inode("/parent/child/").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_cannot_move_root() {
+        let fs = FileSystem::default();
+
+        let result = fs.rename("/", "/newroot").await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), FileError::CannotMoveToChild));
+    }
+
+    #[tokio::test]
+    async fn test_rename_name_collision_in_directory() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/dir/").await.unwrap();
+        fs.create_file("/dir/existing.txt").await.unwrap();
+        fs.create_file("/other.txt").await.unwrap();
+
+        // Try to move other.txt into dir where existing.txt already exists
+        // (This would work if we rename, but not if it tries to use the same name)
+        fs.rename("/other.txt", "/dir/new.txt").await.unwrap();
+        assert!(fs.get_inode("/dir/new.txt").await.is_ok());
+
+        // Now try to move another file with colliding name
+        fs.create_file("/another.txt").await.unwrap();
+        let result = fs.rename("/another.txt", "/dir/new.txt").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_cannot_rename_to_nonexistent_parent() {
+        let fs = FileSystem::default();
+
+        fs.create_file("/file.txt").await.unwrap();
+
+        // /does/not/exist parent doesn't exist
+        let result = fs.rename("/file.txt", "/does/not/exist/file.txt").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_move_preserves_siblings() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/parent/").await.unwrap();
+        fs.create_file("/parent/file1.txt").await.unwrap();
+        fs.create_file("/parent/file2.txt").await.unwrap();
+        fs.create_directory("/dest/").await.unwrap();
+
+        fs.rename("/parent/file1.txt", "/dest").await.unwrap();
+
+        // file1 moved, file2 stays
+        assert!(fs.get_inode("/parent/file2.txt").await.is_ok());
+        assert!(fs.get_inode("/parent/file1.txt").await.is_err());
+        assert!(fs.get_inode("/dest/file1.txt").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rename_updates_inode_metadata() {
+        let fs = FileSystem::default();
+
+        fs.create_file("/old.txt").await.unwrap();
+
+        fs.rename("/old.txt", "/new.txt").await.unwrap();
+
+        let inode = fs.get_inode("/new.txt").await.unwrap();
+        assert_eq!(inode.name, "new.txt");
+        assert_eq!(inode.parent, fs.root_id);
+    }
+
+    #[tokio::test]
+    async fn test_move_deep_nested_structure() {
+        let fs = FileSystem::default();
+
+        fs.create_directory("/a/").await.unwrap();
+        fs.create_directory("/a/b/").await.unwrap();
+        fs.create_directory("/a/b/c/").await.unwrap();
+        fs.create_file("/a/b/c/deep.txt").await.unwrap();
+        fs.create_directory("/target/").await.unwrap();
+
+        fs.rename("/a", "/target/moved").await.unwrap();
+
+        // Entire structure moved
+        assert!(fs.get_inode("/a/").await.is_err());
+        assert!(fs.get_inode("/target/moved/").await.is_ok());
+        assert!(fs.get_inode("/target/moved/b/c/deep.txt").await.is_ok());
     }
 }

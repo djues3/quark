@@ -94,6 +94,16 @@ impl INode {
             INodeKind::Directory { .. } => Err(INodeError::AppendToDirectory),
         }
     }
+
+    #[inline]
+    pub const fn is_file(&self) -> bool {
+        matches!(&self.kind, INodeKind::File { .. })
+    }
+
+    #[inline]
+    pub const fn is_directory(&self) -> bool {
+        matches!(&self.kind, INodeKind::Directory { .. })
+    }
 }
 #[derive(Debug, Error)]
 pub enum INodeError {
