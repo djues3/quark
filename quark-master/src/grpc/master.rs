@@ -1,0 +1,174 @@
+use crate::{
+    INodeId, MasterState,
+    fs::{DirectoryEntry, EntryType, FileError},
+};
+use quark_core::proto;
+use quark_core::proto::i_node::Info;
+use std::sync::Arc;
+use tonic::{Request, Response, Status};
+use tracing::info;
+
+#[derive(Debug, Clone)]
+pub struct MasterService {
+    state: Arc<MasterState>,
+}
+
+impl MasterService {
+    pub fn new(state: Arc<MasterState>) -> Self {
+        Self { state }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::master_service_server::MasterService for MasterService {
+    async fn create_file(
+        &self,
+        request: Request<proto::CreateFileRequest>,
+    ) -> Result<Response<proto::CreateFileResponse>, Status> {
+        info!("Received request: {request:?}");
+        let path = request.into_inner().path;
+        let id = self.state.fs.create_file(&path).await?;
+        Ok(Response::new(proto::CreateFileResponse { id: id.into() }))
+    }
+
+    async fn create_directory(
+        &self,
+        request: Request<proto::CreateDirectoryRequest>,
+    ) -> Result<Response<proto::CreateDirectoryResponse>, Status> {
+        let id = self
+            .state
+            .fs
+            .create_directory(request.into_inner().path)
+            .await?;
+        Ok(Response::new(proto::CreateDirectoryResponse {
+            id: id.into(),
+        }))
+    }
+
+    async fn delete(
+        &self,
+        request: Request<proto::DeleteRequest>,
+    ) -> Result<Response<proto::DeleteResponse>, Status> {
+        let inner = request.into_inner();
+        let (path, recursive) = (inner.path, inner.recursive);
+        let result = self.state.fs.delete(path, recursive).await;
+        match result {
+            Ok(_) => Ok(Response::new(proto::DeleteResponse {})),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn rename(
+        &self,
+        request: Request<proto::RenameRequest>,
+    ) -> Result<Response<proto::RenameResponse>, Status> {
+        let inner = request.into_inner();
+        let (from_path, to_path) = (inner.from_path, inner.to_path);
+        let result = self.state.fs.rename(from_path, to_path).await;
+        match result {
+            Ok(_) => Ok(Response::new(proto::RenameResponse {})),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn stat(
+        &self,
+        request: Request<proto::StatRequest>,
+    ) -> Result<Response<proto::StatResponse>, Status> {
+        let entry = self.state.fs.stat(request.into_inner().path).await?;
+        info!("Received entries: {entry:?}");
+        let node = entry.into();
+        info!("Converted to: {node:?}");
+        Ok(Response::new(proto::StatResponse { inode: Some(node) }))
+    }
+
+    async fn list_directory(
+        &self,
+        request: Request<proto::ListDirectoryRequest>,
+    ) -> Result<Response<proto::ListDirectoryResponse>, Status> {
+        let entries = self
+            .state
+            .fs
+            .list_directory(request.into_inner().path)
+            .await?;
+        let proto_entries = entries.into_iter().map(Into::into).collect();
+        let res = Response::new(proto::ListDirectoryResponse {
+            inode: proto_entries,
+        });
+        Ok(res)
+    }
+
+    async fn allocate_blocks(
+        &self,
+        _request: Request<proto::AllocateBlocksRequest>,
+    ) -> Result<Response<proto::AllocateBlocksResponse>, Status> {
+        todo!()
+    }
+
+    async fn register_slave(
+        &self,
+        _request: Request<proto::RegisterSlaveRequest>,
+    ) -> Result<Response<proto::RegisterSlaveResponse>, Status> {
+        todo!()
+    }
+
+    async fn heartbeat(
+        &self,
+        _request: Request<proto::HeartbeatRequest>,
+    ) -> Result<Response<proto::HeartbeatResponse>, Status> {
+        Ok(Response::new(proto::HeartbeatResponse {}))
+    }
+}
+
+impl From<DirectoryEntry> for proto::INode {
+    fn from(value: DirectoryEntry) -> Self {
+        let (low, high) = value.id.0.as_u64_pair();
+        Self {
+            name: value.name,
+            id_high: high,
+            id_low: low,
+            is_directory: matches!(&value.entry_type, EntryType::Directory { .. }),
+            info: Some(value.entry_type.into()),
+        }
+    }
+}
+
+impl From<EntryType> for Info {
+    fn from(value: EntryType) -> Self {
+        match value {
+            EntryType::File { block_count } => Self::FileInfo(proto::FileInfo {
+                block_count: block_count.try_into().unwrap(),
+            }),
+            EntryType::Directory { child_count } => Self::DirectoryInfo(proto::DirectoryInfo {
+                child_count: child_count.try_into().unwrap(),
+            }),
+        }
+    }
+}
+
+impl From<INodeId> for Vec<u8> {
+    fn from(value: INodeId) -> Self {
+        value.0.as_bytes().to_vec()
+    }
+}
+
+impl From<FileError> for Status {
+    fn from(value: FileError) -> Self {
+        match value {
+            FileError::DirectoryError
+            | FileError::FileError
+            | FileError::FileAsParent
+            | FileError::NonRecursiveDelete
+            | FileError::CannotDeleteRoot
+            | FileError::AppendBlocksToDirectory
+            | FileError::CannotMoveToChild
+            | FileError::InvalidPath => Status::invalid_argument(value.to_string()),
+            FileError::RootForbidden => Status::permission_denied(value.to_string()),
+            FileError::NotFound => Status::not_found(value.to_string()),
+            FileError::PossibleCorruption => Status::internal(value.to_string()),
+            FileError::TraversalError(e) => Status::internal(e.to_string()),
+            FileError::AlreadyExists => Status::already_exists(value.to_string()),
+            FileError::PathError(e) => Status::invalid_argument(e.to_string()),
+        }
+    }
+}

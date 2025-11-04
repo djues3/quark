@@ -1,5 +1,5 @@
-use std::{collections::BTreeMap, time::SystemTime};
-
+use std::collections::HashMap;
+use std::time::SystemTime;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -8,7 +8,7 @@ use crate::{BlockId, INodeId};
 /// Represents a single entry in the filesystem, either a file or a directory.
 #[derive(Debug, Clone)]
 pub struct INode {
-    /// The unique ID of this `Node.
+    /// The unique ID of this `INode`.
     pub id: INodeId,
     /// The ID of the parent directory. The root's parent is itself.
     pub parent: INodeId,
@@ -33,7 +33,7 @@ pub enum INodeKind {
     /// A directory, which contains other INodes.
     Directory {
         /// A map of child names to their respective INode IDs.
-        children: BTreeMap<String, INodeId>,
+        children: HashMap<String, INodeId>,
     },
 }
 
@@ -58,7 +58,7 @@ impl INode {
             id,
             parent_id,
             INodeKind::Directory {
-                children: BTreeMap::new(),
+                children: HashMap::new(),
             },
         )
     }
@@ -77,7 +77,7 @@ impl INode {
             created_at: now,
             modified_at: now,
             kind: INodeKind::Directory {
-                children: BTreeMap::new(),
+                children: HashMap::new(),
             },
         }
     }

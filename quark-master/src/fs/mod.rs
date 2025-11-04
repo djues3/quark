@@ -13,7 +13,7 @@ pub use inode::*;
 use path::normalize_path;
 #[cfg(test)]
 use tokio::sync::RwLockReadGuard;
-use tracing::{error, info, trace};
+use tracing::{debug, error, info, trace};
 type Result<T> = std::result::Result<T, FileError>;
 
 #[derive(Debug)]
@@ -46,6 +46,7 @@ pub enum FsOp {
     Rename { from: String, to: String },
 }
 
+#[derive(Debug)]
 enum CreateType {
     Directory,
     File,
@@ -65,14 +66,14 @@ impl FileSystem {
     }
     /// Creates a new directory at the specified path.
     /// The creation will fail if any part of the path doesn't exist.
-    pub async fn create_directory(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub async fn create_directory(&self, path: impl AsRef<Path>) -> Result<INodeId> {
         self.create_inode(path, CreateType::Directory).await
     }
 
     /// Creates a new file at the specified path.
     /// The path must not end with a `/`
     /// The creation will fail if the parent directory, or any part of the path, doesn't exist
-    pub async fn create_file(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub async fn create_file(&self, path: impl AsRef<Path>) -> Result<INodeId> {
         let path = path.as_ref();
 
         // TODO: make this nicer?
@@ -83,9 +84,6 @@ impl FileSystem {
         {
             return Err(FileError::FileError);
         }
-
-        let path = normalize_path(path)?;
-
         self.create_inode(path, CreateType::File).await
     }
 
@@ -106,36 +104,15 @@ impl FileSystem {
         let guard = self.namespace.read().await;
         let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
         let inode = guard.get(&inode_id).ok_or(FileError::PossibleCorruption)?;
+        debug!("Got inode: {inode:?}");
         match &inode.kind {
             INodeKind::File { .. } => Err(FileError::DirectoryError),
             INodeKind::Directory { children } => {
-                let mut entries = children
-                    .iter()
-                    .map(|(name, &child_id)| {
-                        guard
-                            .get(&child_id)
-                            .ok_or(FileError::PossibleCorruption)
-                            .map(|inode| DirectoryEntry::from_inode(name.clone(), inode))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                entries.sort_unstable_by(|a, b| {
-                    use std::cmp::Ordering;
-                    match (&a.entry_type, &b.entry_type) {
-                        (EntryType::File { .. }, EntryType::Directory { .. }) => Ordering::Greater,
-                        (EntryType::Directory { .. }, EntryType::File { .. }) => Ordering::Less,
-                        _ => {
-                            let case_insensitive =
-                                a.name.to_lowercase().cmp(&b.name.to_lowercase());
-
-                            if case_insensitive == Ordering::Equal {
-                                // we want lowercase before uppercase, UTF-8 doesn't agree
-                                a.name.cmp(&b.name).reverse()
-                            } else {
-                                case_insensitive
-                            }
-                        }
-                    }
-                });
+                let mut entries = Vec::with_capacity(children.len());
+                for (name, id) in children {
+                    let child = guard.get(id).ok_or(FileError::PossibleCorruption)?;
+                    entries.push(DirectoryEntry::from_inode(name.clone(), child));
+                }
                 Ok(entries)
             }
         }
@@ -151,9 +128,13 @@ impl FileSystem {
         Ok(DirectoryEntry::from_inode(inode.name.clone(), inode))
     }
 
-    async fn create_inode(&self, path: impl AsRef<Path>, create_type: CreateType) -> Result<()> {
+    async fn create_inode(
+        &self,
+        path: impl AsRef<Path>,
+        create_type: CreateType,
+    ) -> Result<INodeId> {
         let path = normalize_path(path)?;
-
+        debug!("Creating inode at path: {path:?} with type: {create_type:?}");
         let parent = path.parent().ok_or(FileError::RootForbidden)?;
 
         let name = path
@@ -172,9 +153,10 @@ impl FileSystem {
             .ok_or(FileError::PossibleCorruption)?;
 
         match &mut parent_inode.kind {
-            INodeKind::File { .. } => return Err(FileError::FileAsParent),
+            INodeKind::File { .. } => Err(FileError::FileAsParent),
             INodeKind::Directory { children } => {
                 if children.contains_key(&name) {
+                    debug!("Tried to create at existing path: {path:?}");
                     return Err(FileError::AlreadyExists);
                 }
 
@@ -187,10 +169,9 @@ impl FileSystem {
 
                 children.insert(name, new_inode_id);
                 guard.insert(new_inode_id, new_inode);
+                Ok(new_inode_id)
             }
         }
-
-        Ok(())
     }
 
     /// Deletes the requested INode.

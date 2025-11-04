@@ -166,7 +166,6 @@ async fn test_complex_filesystem_structure() {
 
     // Test error cases from original
     let result = fs.create_directory("/abcd.exe/b/").await;
-    println!("{result:?}");
     assert!(matches!(result.unwrap_err(), FileError::FileAsParent));
 
     let result = fs.create_file("/abcd.exe/b.exe").await;
@@ -400,134 +399,82 @@ async fn test_list_directory_with_trailing_slash_variations() {
     assert_eq!(entries1[0].name, entries2[0].name);
     assert_eq!(entries1[0].id, entries2[0].id);
 }
-#[tokio::test]
-async fn test_list_directory_maintains_iteration_order() {
-    let fs = FileSystem::default();
 
-    // Create initial directory structure in a specific order
-    fs.create_directory("/ordered/").await.unwrap();
-    fs.create_directory("/ordered/apple/").await.unwrap();
-    fs.create_directory("/ordered/banana/").await.unwrap();
-    fs.create_directory("/ordered/cherry/").await.unwrap();
-    fs.create_directory("/ordered/date/").await.unwrap();
-    fs.create_directory("/ordered/elderberry/").await.unwrap();
-
-    // First listing
-    let entries_before = fs.list_directory("/ordered/").await.unwrap();
-    let names_before: Vec<String> = entries_before.iter().map(|e| e.name.clone()).collect();
-
-    // Should be in alphabetical order due to BTreeMap
-    assert_eq!(
-        names_before,
-        vec!["apple", "banana", "cherry", "date", "elderberry"]
-    );
-
-    // Add a new directory that should appear in the middle alphabetically
-    fs.create_directory("/ordered/coconut/").await.unwrap();
-
-    // Second listing
-    let entries_after = fs.list_directory("/ordered/").await.unwrap();
-    let names_after: Vec<String> = entries_after.iter().map(|e| e.name.clone()).collect();
-
-    // New order should include coconut in the right position
-    assert_eq!(
-        names_after,
-        vec![
-            "apple",
-            "banana",
-            "cherry",
-            "coconut", // <- New directory inserted here
-            "date",
-            "elderberry"
-        ]
-    );
-
-    // Verify that all original entries are still present with same metadata
-    let original_entries_map: std::collections::HashMap<String, &DirectoryEntry> =
-        entries_before.iter().map(|e| (e.name.clone(), e)).collect();
-    let new_entries_map: std::collections::HashMap<String, &DirectoryEntry> =
-        entries_after.iter().map(|e| (e.name.clone(), e)).collect();
-
-    for (name, original_entry) in original_entries_map {
-        let current_entry = new_entries_map
-            .get(&name)
-            .unwrap_or_else(|| panic!("Original entry '{}' should still exist", name));
-
-        // Same ID, timestamps, and type
-        assert_eq!(original_entry.id, current_entry.id);
-        assert_eq!(original_entry.created_at, current_entry.created_at);
-        assert_eq!(original_entry.modified_at, current_entry.modified_at);
-        assert!(matches!(
-            (&original_entry.entry_type, &current_entry.entry_type),
-            (EntryType::File { .. }, EntryType::File { .. })
-                | (EntryType::Directory { .. }, EntryType::Directory { .. })
-        ));
-    }
-
-    // Verify the new entry exists and is correct
-    let coconut_entry = new_entries_map.get("coconut").unwrap();
-    assert!(matches!(
-        coconut_entry.entry_type,
-        EntryType::Directory { child_count: 0 }
-    ));
-}
-
-/// Note: correctly is defined as:
-/// 1) directories before files
-/// 2) if equal by 1) then by case-insensitive comparison of names
-/// 3) if equal by 2) then by case-sensitive comparison of names
-#[tokio::test]
-async fn test_list_directory_sorts_correctly() {
-    let fs = FileSystem::default();
-
-    fs.create_directory("/sorted-1/").await.unwrap();
-    fs.create_directory("/sorted-2-files/").await.unwrap();
-    fs.create_directory("/sorted-2-dirs/").await.unwrap();
-    fs.create_directory("/sorted-3-files/").await.unwrap();
-    fs.create_directory("/sorted-3-dirs/").await.unwrap();
-
-    // 1) directories before files
-
-    fs.create_file("/sorted-1/a").await.unwrap();
-    fs.create_directory("/sorted-1/b/").await.unwrap();
-
-    let entries = fs.list_directory("/sorted-1").await.unwrap();
-    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(names, vec!["b", "a"]);
-
-    // 2) case-insensitive comparison of names
-
-    fs.create_file("/sorted-2-files/a").await.unwrap();
-    fs.create_file("/sorted-2-files/B").await.unwrap();
-
-    fs.create_directory("/sorted-2-dirs/c/").await.unwrap();
-    fs.create_directory("/sorted-2-dirs/A/").await.unwrap();
-
-    let entries = fs.list_directory("/sorted-2-files").await.unwrap();
-    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(names, vec!["a", "B"]);
-
-    let entries = fs.list_directory("/sorted-2-dirs").await.unwrap();
-    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(names, vec!["A", "c"]);
-
-    // 3) case-sensitive comparison of names
-    //
-    fs.create_file("/sorted-3-files/a").await.unwrap();
-    fs.create_file("/sorted-3-files/A").await.unwrap();
-
-    fs.create_directory("/sorted-3-dirs/a/").await.unwrap();
-    fs.create_directory("/sorted-3-dirs/A/").await.unwrap();
-
-    let entries = fs.list_directory("/sorted-3-files").await.unwrap();
-    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(names, vec!["a", "A"]);
-
-    let entries = fs.list_directory("/sorted-3-dirs").await.unwrap();
-    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(names, vec!["a", "A"]);
-}
-
+// -- ls no longer maintains iteration order
+// the test is commented out instead of deleted
+// because I might decide to make ls maintain iteration order in the future
+// #[tokio::test]
+// async fn test_list_directory_maintains_iteration_order() {
+//     let fs = FileSystem::default();
+//
+//     // Create initial directory structure in a specific order
+//     fs.create_directory("/ordered/").await.unwrap();
+//     fs.create_directory("/ordered/apple/").await.unwrap();
+//     fs.create_directory("/ordered/banana/").await.unwrap();
+//     fs.create_directory("/ordered/cherry/").await.unwrap();
+//     fs.create_directory("/ordered/date/").await.unwrap();
+//     fs.create_directory("/ordered/elderberry/").await.unwrap();
+//
+//     // First listing
+//     let entries_before = fs.list_directory("/ordered/").await.unwrap();
+//     let names_before: Vec<String> = entries_before.iter().map(|e| e.name.clone()).collect();
+//
+//     // Should be in alphabetical order due to BTreeMap
+//     assert_eq!(
+//         names_before,
+//         vec!["apple", "banana", "cherry", "date", "elderberry"]
+//     );
+//
+//     // Add a new directory that should appear in the middle alphabetically
+//     fs.create_directory("/ordered/coconut/").await.unwrap();
+//
+//     // Second listing
+//     let entries_after = fs.list_directory("/ordered/").await.unwrap();
+//     let names_after: Vec<String> = entries_after.iter().map(|e| e.name.clone()).collect();
+//
+//     // New order should include coconut in the right position
+//     assert_eq!(
+//         names_after,
+//         vec![
+//             "apple",
+//             "banana",
+//             "cherry",
+//             "coconut", // <- New directory inserted here
+//             "date",
+//             "elderberry"
+//         ]
+//     );
+//
+//     // Verify that all original entries are still present with same metadata
+//     let original_entries_map: std::collections::HashMap<String, &DirectoryEntry> =
+//         entries_before.iter().map(|e| (e.name.clone(), e)).collect();
+//     let new_entries_map: std::collections::HashMap<String, &DirectoryEntry> =
+//         entries_after.iter().map(|e| (e.name.clone(), e)).collect();
+//
+//     for (name, original_entry) in original_entries_map {
+//         let current_entry = new_entries_map
+//             .get(&name)
+//             .unwrap_or_else(|| panic!("Original entry '{}' should still exist", name));
+//
+//         // Same ID, timestamps, and type
+//         assert_eq!(original_entry.id, current_entry.id);
+//         assert_eq!(original_entry.created_at, current_entry.created_at);
+//         assert_eq!(original_entry.modified_at, current_entry.modified_at);
+//         assert!(matches!(
+//             (&original_entry.entry_type, &current_entry.entry_type),
+//             (EntryType::File { .. }, EntryType::File { .. })
+//                 | (EntryType::Directory { .. }, EntryType::Directory { .. })
+//         ));
+//     }
+//
+//     // Verify the new entry exists and is correct
+//     let coconut_entry = new_entries_map.get("coconut").unwrap();
+//     assert!(matches!(
+//         coconut_entry.entry_type,
+//         EntryType::Directory { child_count: 0 }
+//     ));
+// }
+//
 #[tokio::test]
 async fn test_stat_fail() {
     let fs = FileSystem::default();

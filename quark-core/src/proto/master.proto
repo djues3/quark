@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package master;
+
+service MasterService {
+  // Filesystem operations
+  rpc CreateFile(CreateFileRequest) returns (CreateFileResponse);
+  rpc CreateDirectory(CreateDirectoryRequest) returns (CreateDirectoryResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Rename(RenameRequest) returns (RenameResponse);
+  rpc Stat(StatRequest) returns (StatResponse);
+  rpc ListDirectory(ListDirectoryRequest) returns (ListDirectoryResponse);
+
+  // Block allocation
+  rpc AllocateBlocks(AllocateBlocksRequest) returns (AllocateBlocksResponse);
+
+  // Slave management
+  rpc RegisterSlave(RegisterSlaveRequest) returns (RegisterSlaveResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+message CreateFileRequest {
+  string path = 1;
+}
+message CreateFileResponse {
+  bytes id = 1;
+}
+
+
+
+message CreateDirectoryRequest {
+  string path = 1;
+}
+message CreateDirectoryResponse {
+  bytes id = 1;
+}
+
+
+
+message DeleteRequest {
+  string path = 1;
+  bool recursive = 2;
+}
+
+//TODO: possibly add blocks to delete here
+message DeleteResponse {
+}
+
+
+
+message RenameRequest {
+  string from_path = 1;
+  string to_path = 2;
+}
+message RenameResponse {}
+
+
+
+message StatRequest {
+  string path = 1;
+}
+message StatResponse {
+  INode inode = 1;
+}
+
+message ListDirectoryRequest {
+  string path = 1;
+}
+
+message ListDirectoryResponse {
+  repeated INode inode = 100;
+}
+
+message INode {
+  string name = 1;
+  fixed64 id_high = 2;
+  fixed64 id_low = 3;
+  bool is_directory = 5;
+  oneof info {
+    FileInfo file_info = 6;
+    DirectoryInfo directory_info = 7;
+  }
+}
+
+message FileInfo {
+  uint64 block_count = 1;
+}
+message DirectoryInfo {
+  uint64 child_count = 1;
+}
+
+
+
+message AllocateBlocksRequest {}
+message AllocateBlocksResponse {}
+
+
+
+message RegisterSlaveRequest {}
+message RegisterSlaveResponse {}
+
+
+
+
+message HeartbeatRequest {}
+message HeartbeatResponse {}

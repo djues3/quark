@@ -22,12 +22,12 @@ pub enum FileError {
     PathError(#[from] PathNormalizationError),
     #[error("Tried to delete directory without recursive mode")]
     NonRecursiveDelete,
-    #[error("Tried to delete root is forbigged")]
+    #[error("Trying to delete root is forbidden")]
     CannotDeleteRoot,
     #[error("Tried to append blocks to a directory")]
     AppendBlocksToDirectory,
     #[error(
-        "Tried to move parent to child, this cannot be done as it would make a filesysytem cycle, or disconnect the nodes"
+        "Tried to move parent to child, this cannot be done as it would make a filesystem cycle, or disconnect the nodes"
     )]
     CannotMoveToChild,
     #[error("Invalid path provided")]

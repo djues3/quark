@@ -9,6 +9,7 @@ use dashmap::DashMap;
 use uuid::Uuid;
 
 pub mod fs;
+pub mod grpc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct INodeId(pub Uuid);
@@ -53,7 +54,7 @@ pub struct SlaveInfo {
     pub blocks: HashSet<BlockId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MasterConfig {
     pub default_replication_factor: u8,
     pub block_size: u64,
