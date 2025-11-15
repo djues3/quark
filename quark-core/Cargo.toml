@@ -6,7 +6,7 @@ edition = "2024"
 
 
 [dependencies]
-tonic = "0.14.2"
+tonic = { version = "0.14.2", features = ["channel"] }
 prost = "0.14"
 tonic-prost = "*"
 

@@ -5,9 +5,7 @@ use std::path::{Component, Path, PathBuf};
 /// Normalizes the path by removing `.`, `..`, and redundant `/`es while making sure that the path:
 /// 1) is absolute
 /// 2) doesn't contain a Windows path prefix (see ['std::path::Prefix'])
-pub fn normalize_path(
-    path: impl AsRef<Path>,
-) -> std::result::Result<PathBuf, PathNormalizationError> {
+pub fn normalize_path(path: impl AsRef<Path>) -> Result<PathBuf, PathNormalizationError> {
     let path = path.as_ref();
 
     let path_str = path.to_str().ok_or(PathNormalizationError::InvalidUtf8)?;
@@ -98,19 +96,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_filesystem_with_normalization() {
-        let fs = FileSystem::new();
+        let mut fs = FileSystem::new();
 
         // These should all work and be equivalent
-        fs.create_directory("/home").await.unwrap();
-        fs.create_directory("//home//user//").await.unwrap();
-        fs.create_file("/home/user/../user/file.txt").await.unwrap();
+        fs.create_directory("/home").unwrap();
+        fs.create_directory("//home//user//").unwrap();
+        fs.create_file("/home/user/../user/file.txt").unwrap();
 
         // Verify the file exists at the normalized path
-        let inode = fs.get_inode("/home/user/file.txt").await.unwrap();
+        let inode = fs.get_inode("/home/user/file.txt").unwrap();
         assert_eq!(inode.name, "file.txt");
 
         // Also accessible via non-normalized paths
-        let inode2 = fs.get_inode("/home//user/./file.txt").await.unwrap();
+        let inode2 = fs.get_inode("/home//user/./file.txt").unwrap();
         assert_eq!(inode.id, inode2.id);
     }
 }

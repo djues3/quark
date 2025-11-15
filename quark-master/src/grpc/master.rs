@@ -6,7 +6,6 @@ use quark_core::proto;
 use quark_core::proto::i_node::Info;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use tracing::info;
 
 #[derive(Debug, Clone)]
 pub struct MasterService {
@@ -25,7 +24,6 @@ impl proto::master_service_server::MasterService for MasterService {
         &self,
         request: Request<proto::CreateFileRequest>,
     ) -> Result<Response<proto::CreateFileResponse>, Status> {
-        info!("Received request: {request:?}");
         let path = request.into_inner().path;
         let id = self.state.fs.create_file(&path).await?;
         Ok(Response::new(proto::CreateFileResponse { id: id.into() }))
@@ -76,9 +74,7 @@ impl proto::master_service_server::MasterService for MasterService {
         request: Request<proto::StatRequest>,
     ) -> Result<Response<proto::StatResponse>, Status> {
         let entry = self.state.fs.stat(request.into_inner().path).await?;
-        info!("Received entries: {entry:?}");
         let node = entry.into();
-        info!("Converted to: {node:?}");
         Ok(Response::new(proto::StatResponse { inode: Some(node) }))
     }
 
@@ -165,7 +161,9 @@ impl From<FileError> for Status {
             | FileError::InvalidPath => Status::invalid_argument(value.to_string()),
             FileError::RootForbidden => Status::permission_denied(value.to_string()),
             FileError::NotFound => Status::not_found(value.to_string()),
-            FileError::PossibleCorruption => Status::internal(value.to_string()),
+            FileError::PossibleCorruption | FileError::WalError(_) | FileError::Corrupted(_) => {
+                Status::internal(value.to_string())
+            }
             FileError::TraversalError(e) => Status::internal(e.to_string()),
             FileError::AlreadyExists => Status::already_exists(value.to_string()),
             FileError::PathError(e) => Status::invalid_argument(e.to_string()),

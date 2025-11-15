@@ -2,24 +2,25 @@ use crate::{BlockId, INodeId};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
-use tokio::sync::RwLock;
-
-pub mod errors;
-pub mod inode;
-mod path;
 
 pub use errors::*;
 pub use inode::*;
 use path::normalize_path;
-#[cfg(test)]
-use tokio::sync::RwLockReadGuard;
 use tracing::{debug, error, info, trace};
+use uuid::Uuid;
+
 type Result<T> = std::result::Result<T, FileError>;
 
+pub mod errors;
+pub mod inode;
+
+pub mod manager;
+mod path;
+pub mod wal;
 #[derive(Debug)]
 pub struct FileSystem {
     /// Maps every `INodeId` to its corresponding `INode` data.
-    pub namespace: RwLock<HashMap<INodeId, INode>>,
+    pub namespace: HashMap<INodeId, INode>,
 
     pub root_id: INodeId,
 }
@@ -42,7 +43,7 @@ pub enum EntryType {
 pub enum FsOp {
     CreateDirectory { path: String },
     CreateFile { path: String },
-    DeleteFile { path: String },
+    DeleteFile { path: String, recursive: bool },
     Rename { from: String, to: String },
 }
 
@@ -59,21 +60,34 @@ impl FileSystem {
         let mut namespace = HashMap::new();
         namespace.insert(root_id, root);
 
-        Self {
-            namespace: RwLock::new(namespace),
-            root_id,
-        }
+        Self { namespace, root_id }
     }
+    #[inline]
     /// Creates a new directory at the specified path.
     /// The creation will fail if any part of the path doesn't exist.
-    pub async fn create_directory(&self, path: impl AsRef<Path>) -> Result<INodeId> {
-        self.create_inode(path, CreateType::Directory).await
+    pub fn create_directory(&mut self, path: impl AsRef<Path>) -> Result<INodeId> {
+        let id = Uuid::now_v7();
+        self.create_inode(path, CreateType::Directory, id)
     }
 
+    #[inline]
     /// Creates a new file at the specified path.
     /// The path must not end with a `/`
     /// The creation will fail if the parent directory, or any part of the path, doesn't exist
-    pub async fn create_file(&self, path: impl AsRef<Path>) -> Result<INodeId> {
+    pub fn create_file(&mut self, path: impl AsRef<Path>) -> Result<INodeId> {
+        let id = Uuid::now_v7();
+        self.create_file_with_id(path, INodeId(id))
+    }
+
+    pub fn create_directory_with_id(
+        &mut self,
+        path: impl AsRef<Path>,
+        id: INodeId,
+    ) -> Result<INodeId> {
+        self.create_inode(path, CreateType::Directory, id.0)
+    }
+
+    pub fn create_file_with_id(&mut self, path: impl AsRef<Path>, id: INodeId) -> Result<INodeId> {
         let path = path.as_ref();
 
         // TODO: make this nicer?
@@ -84,33 +98,38 @@ impl FileSystem {
         {
             return Err(FileError::FileError);
         }
-        self.create_inode(path, CreateType::File).await
+        self.create_inode(path, CreateType::File, id.0)
     }
 
     /// Returns the `INode` matching the provided path.
     /// Currently, it clones the INode to get around ownership constraints.
-    /// Since `BTreeMap`s can be large, use `stat` unless you need this data
-    pub async fn get_inode(&self, path: impl AsRef<Path>) -> Result<INode> {
+    pub fn get_inode(&self, path: impl AsRef<Path>) -> Result<INode> {
         let path = normalize_path(path)?;
-        let guard = self.namespace.read().await;
-        let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
-        let inode = guard.get(&inode_id).ok_or(FileError::PossibleCorruption)?;
+        let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
+        let inode = self
+            .namespace
+            .get(&inode_id)
+            .ok_or(FileError::PossibleCorruption)?;
         Ok(inode.clone())
     }
 
     /// Returns a `ls` of the specified directory
-    pub async fn list_directory(&self, path: impl AsRef<Path>) -> Result<Vec<DirectoryEntry>> {
+    pub fn list_directory(&self, path: impl AsRef<Path>) -> Result<Vec<DirectoryEntry>> {
         let path = normalize_path(path)?;
-        let guard = self.namespace.read().await;
-        let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
-        let inode = guard.get(&inode_id).ok_or(FileError::PossibleCorruption)?;
-        debug!("Got inode: {inode:?}");
+        let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
+        let inode = self
+            .namespace
+            .get(&inode_id)
+            .ok_or(FileError::PossibleCorruption)?;
         match &inode.kind {
             INodeKind::File { .. } => Err(FileError::DirectoryError),
             INodeKind::Directory { children } => {
                 let mut entries = Vec::with_capacity(children.len());
                 for (name, id) in children {
-                    let child = guard.get(id).ok_or(FileError::PossibleCorruption)?;
+                    let child = self
+                        .namespace
+                        .get(id)
+                        .ok_or(FileError::PossibleCorruption)?;
                     entries.push(DirectoryEntry::from_inode(name.clone(), child));
                 }
                 Ok(entries)
@@ -119,19 +138,22 @@ impl FileSystem {
     }
 
     /// Returns the `DirectoryEntry` matching the provided path.
-    pub async fn stat(&self, path: impl AsRef<Path>) -> Result<DirectoryEntry> {
+    pub fn stat(&self, path: impl AsRef<Path>) -> Result<DirectoryEntry> {
         let path = normalize_path(path)?;
-        let guard = self.namespace.read().await;
-        let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
-        let inode = guard.get(&inode_id).ok_or(FileError::PossibleCorruption)?;
+        let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
+        let inode = self
+            .namespace
+            .get(&inode_id)
+            .ok_or(FileError::PossibleCorruption)?;
 
         Ok(DirectoryEntry::from_inode(inode.name.clone(), inode))
     }
 
-    async fn create_inode(
-        &self,
+    fn create_inode(
+        &mut self,
         path: impl AsRef<Path>,
         create_type: CreateType,
+        id: Uuid,
     ) -> Result<INodeId> {
         let path = normalize_path(path)?;
         debug!("Creating inode at path: {path:?} with type: {create_type:?}");
@@ -144,14 +166,12 @@ impl FileSystem {
             .ok_or(FileError::NotFound)?
             .to_string();
 
-        let mut guard = self.namespace.write().await;
+        let parent_id = walk_inode_tree(&self.namespace, &self.root_id, parent)?;
 
-        let parent_id = walk_inode_tree(&guard, &self.root_id, parent)?;
-
-        let parent_inode = guard
+        let parent_inode = self
+            .namespace
             .get_mut(&parent_id)
             .ok_or(FileError::PossibleCorruption)?;
-
         match &mut parent_inode.kind {
             INodeKind::File { .. } => Err(FileError::FileAsParent),
             INodeKind::Directory { children } => {
@@ -161,14 +181,16 @@ impl FileSystem {
                 }
 
                 let new_inode = match create_type {
-                    CreateType::Directory => INode::create_directory(name.clone(), parent_id.0),
-                    CreateType::File => INode::create_file(name.clone(), parent_id.0),
+                    CreateType::Directory => {
+                        INode::create_directory_with_id(name.clone(), id, parent_id.0)
+                    }
+                    CreateType::File => INode::create_file_with_id(name.clone(), id, parent_id.0),
                 };
 
                 let new_inode_id = new_inode.id;
 
                 children.insert(name, new_inode_id);
-                guard.insert(new_inode_id, new_inode);
+                self.namespace.insert(new_inode_id, new_inode);
                 Ok(new_inode_id)
             }
         }
@@ -176,7 +198,7 @@ impl FileSystem {
 
     /// Deletes the requested INode.
     /// Returns the blocks which need to be deleted, if any, or an error.
-    pub async fn delete(&self, path: impl AsRef<Path>, recursive: bool) -> Result<Vec<BlockId>> {
+    pub fn delete(&mut self, path: impl AsRef<Path>, recursive: bool) -> Result<Vec<BlockId>> {
         let path = normalize_path(path)?;
 
         if path == Path::new("/") {
@@ -185,13 +207,15 @@ impl FileSystem {
         }
         info!("Deleting path: {path:?}");
 
-        let mut guard = self.namespace.write().await;
-        let inode_id = walk_inode_tree(&guard, &self.root_id, &path)?;
+        let inode_id = walk_inode_tree(&self.namespace, &self.root_id, &path)?;
         trace!("Got inode_id: {inode_id:?}");
 
-        // get reference instead of removing from the map since errors could still occur
+        // get reference instead of removing from the map since errors could still occur,
         // so there is no need to handle rolling back transactions.
-        let inode = guard.get(&inode_id).ok_or(FileError::PossibleCorruption)?;
+        let inode = self
+            .namespace
+            .get(&inode_id)
+            .ok_or(FileError::PossibleCorruption)?;
 
         // DFS stack used to avoid recursion
         let mut stack = Vec::new();
@@ -200,15 +224,18 @@ impl FileSystem {
 
         stack.push(inode_id);
         let mut block_ids: Vec<BlockId> = Vec::new();
-        // The deleting of `INode`s is a two step process:
+        // The deleting of `INode`s is a two-step process:
         // 1) add all `INodeId`s to delete to the visited set (this also tracks all ids to delete)
-        // 2) iterate through the visited set and delete all the `INode`s this also makes the code simpler,
-        // since there is no need to rollback any deletions on an error
+        // 2) iterate through the visited set and delete all the `INode`s this also simplifies the code,
+        // since there is no need to roll back any deletions on an error
         while let Some(id) = stack.pop() {
             to_delete.push(id);
             trace!("New iterations; stack: {stack:?}, current: {}", id.0);
 
-            let inode = guard.get(&id).ok_or(FileError::PossibleCorruption)?;
+            let inode = self
+                .namespace
+                .get(&id)
+                .ok_or(FileError::PossibleCorruption)?;
             match &inode.kind {
                 // `BlockId` implements `Copy` so this will copy the ids
                 INodeKind::File { blocks } => block_ids.extend(blocks.iter()),
@@ -224,7 +251,7 @@ impl FileSystem {
 
         let parent_id = inode.parent;
         // `walk_inode_tree` checked that the parent must exist, so unwrap is fine.
-        let parent = guard.get_mut(&parent_id).unwrap();
+        let parent = self.namespace.get_mut(&parent_id).unwrap();
 
         // actually deletes the `INode`s from the filesystem
         if let INodeKind::Directory { children } = &mut parent.kind {
@@ -234,13 +261,13 @@ impl FileSystem {
             children.remove(&name.as_os_str().to_str().unwrap().to_string());
         }
         for id in to_delete {
-            guard.remove(&id);
+            self.namespace.remove(&id);
         }
 
         Ok(block_ids)
     }
 
-    pub async fn rename(&self, src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
+    pub fn rename(&mut self, src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
         let src_path = normalize_path(src)?;
         let dest_path = normalize_path(dest)?;
 
@@ -249,10 +276,8 @@ impl FileSystem {
             return Err(FileError::CannotMoveToChild);
         }
 
-        let mut guard = self.namespace.write().await;
-
-        let src_id = walk_inode_tree(&guard, &self.root_id, &src_path)?;
-        let src = get_inode(&guard, &src_id)?;
+        let src_id = walk_inode_tree(&self.namespace, &self.root_id, &src_path)?;
+        let src = get_inode(&self.namespace, &src_id)?;
         let src_parent_id = src.parent;
         let src_name = src.name.clone();
 
@@ -266,8 +291,8 @@ impl FileSystem {
                 .ok_or(FileError::InvalidPath)?
                 .to_string();
 
-            let dest_parent_id = walk_inode_tree(&guard, &self.root_id, dest_parent_path)?;
-            let dest_parent = get_inode(&guard, &dest_parent_id)?;
+            let dest_parent_id = walk_inode_tree(&self.namespace, &self.root_id, dest_parent_path)?;
+            let dest_parent = get_inode(&self.namespace, &dest_parent_id)?;
 
             match &dest_parent.kind {
                 INodeKind::File { .. } => {
@@ -275,7 +300,7 @@ impl FileSystem {
                 }
                 INodeKind::Directory { children } => {
                     if let Some(&dest_id) = children.get(&dest_name) {
-                        let dest_inode = get_inode(&guard, &dest_id)?;
+                        let dest_inode = get_inode(&self.namespace, &dest_id)?;
                         match &dest_inode.kind {
                             INodeKind::File { .. } => {
                                 return Err(FileError::AlreadyExists);
@@ -290,7 +315,7 @@ impl FileSystem {
         };
 
         // Check if target already exists
-        let dest_parent = get_inode(&guard, &dest_parent_id)?;
+        let dest_parent = get_inode(&self.namespace, &dest_parent_id)?;
         if let INodeKind::Directory { children } = &dest_parent.kind
             && children.contains_key(&new_name)
         {
@@ -298,48 +323,41 @@ impl FileSystem {
         }
 
         if let INodeKind::Directory { children } =
-            &mut get_inode_mut(&mut guard, &src_parent_id)?.kind
+            &mut get_inode_mut(&mut self.namespace, &src_parent_id)?.kind
         {
             children.remove(src_path.file_name().unwrap().to_str().unwrap());
         }
 
         if let INodeKind::Directory { children } =
-            &mut get_inode_mut(&mut guard, &dest_parent_id)?.kind
+            &mut get_inode_mut(&mut self.namespace, &dest_parent_id)?.kind
         {
             children.insert(new_name.clone(), src_id);
         }
 
-        let src_inode = get_inode_mut(&mut guard, &src_id)?;
+        let src_inode = get_inode_mut(&mut self.namespace, &src_id)?;
         src_inode.parent = dest_parent_id;
         src_inode.name = new_name;
 
         Ok(())
     }
     #[inline]
-    pub async fn mv(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-        self.rename(from, to).await
+    pub fn mv(&mut self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+        self.rename(from, to)
     }
 
     pub async fn allocate_blocks(
-        &self,
+        &mut self,
         path: impl AsRef<Path>,
         blocks: impl IntoIterator<Item = BlockId>,
     ) -> Result<()> {
         let path = normalize_path(path)?;
-        let mut guard = self.namespace.write().await;
-        let inode_id = walk_inode_tree(&guard, &self.root_id, path)?;
-        let inode = get_inode_mut(&mut guard, &inode_id)?;
+        let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
+        let inode = get_inode_mut(&mut self.namespace, &inode_id)?;
         inode
             .append_blocks(blocks)
             .map_err(|_| FileError::AppendBlocksToDirectory)?;
 
         Ok(())
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub async fn read(&self) -> RwLockReadGuard<'_, HashMap<INodeId, INode>> {
-        self.namespace.read().await
     }
 }
 
@@ -351,7 +369,9 @@ fn walk_inode_tree(
     path: impl AsRef<Path>,
 ) -> Result<INodeId> {
     let path = path.as_ref();
+    debug!("Walking inode tree with path: {path:?}");
     if path == Path::new("/") {
+        debug!("Root path");
         return Ok(*root_id);
     }
 
@@ -417,51 +437,51 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn test_delete_nested_directories() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/a/").await.unwrap();
-        fs.create_directory("/a/b/").await.unwrap();
-        fs.create_directory("/a/b/c/").await.unwrap();
-        fs.create_file("/a/b/c/file.txt").await.unwrap();
-        fs.create_file("/a/file1.txt").await.unwrap();
+        fs.create_directory("/a/").unwrap();
+        fs.create_directory("/a/b/").unwrap();
+        fs.create_directory("/a/b/c/").unwrap();
+        fs.create_file("/a/b/c/file.txt").unwrap();
+        fs.create_file("/a/file1.txt").unwrap();
 
-        let id = fs.get_inode("/a/").await.unwrap().id;
+        let id = fs.get_inode("/a/").unwrap().id;
 
-        fs.delete("/a/", true).await.unwrap();
+        fs.delete("/a/", true).unwrap();
         // Verify entire tree is gone
-        assert!(fs.get_inode("/a/").await.is_err());
-        assert!(fs.get_inode("/a/b/").await.is_err());
-        assert!(fs.get_inode("/a/b/c/").await.is_err());
-        assert!(fs.get_inode("/a/b/c/file.txt").await.is_err());
-        assert!(fs.get_inode("/a/file1.txt").await.is_err());
-        let read = fs.read().await;
+        assert!(fs.get_inode("/a/").is_err());
+        assert!(fs.get_inode("/a/b/").is_err());
+        assert!(fs.get_inode("/a/b/c/").is_err());
+        assert!(fs.get_inode("/a/b/c/file.txt").is_err());
+        assert!(fs.get_inode("/a/file1.txt").is_err());
+        let read = fs.namespace;
         let inode = read.get(&id);
         assert!(inode.is_none());
     }
 
     #[tokio::test]
     async fn test_delete_returns_correct_blocks() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/a/").await.unwrap();
-        fs.create_directory("/a/b/").await.unwrap();
-        fs.create_directory("/a/b/c/").await.unwrap();
-        fs.create_file("/a/b/c/file.txt").await.unwrap();
-        fs.create_file("/a/file1.txt").await.unwrap();
+        fs.create_directory("/a/").unwrap();
+        fs.create_directory("/a/b/").unwrap();
+        fs.create_directory("/a/b/c/").unwrap();
+        fs.create_file("/a/b/c/file.txt").unwrap();
+        fs.create_file("/a/file1.txt").unwrap();
         let blocks = [BlockId(1), BlockId(2), BlockId(3)];
         fs.allocate_blocks("/a/file1.txt", blocks).await.unwrap();
         let blocks = [BlockId(4), BlockId(5), BlockId(6)];
         fs.allocate_blocks("/a/b/c/file.txt", blocks).await.unwrap();
 
-        let id = fs.get_inode("/a/").await.unwrap().id;
+        let id = fs.get_inode("/a/").unwrap().id;
 
-        let returned_blocks = fs.delete("/a/", true).await.unwrap();
+        let returned_blocks = fs.delete("/a/", true).unwrap();
         // verify entire tree is gone
-        assert!(fs.get_inode("/a/").await.is_err());
-        assert!(fs.get_inode("/a/b/").await.is_err());
-        assert!(fs.get_inode("/a/b/c/").await.is_err());
-        assert!(fs.get_inode("/a/b/c/file.txt").await.is_err());
-        assert!(fs.get_inode("/a/file1.txt").await.is_err());
+        assert!(fs.get_inode("/a/").is_err());
+        assert!(fs.get_inode("/a/b/").is_err());
+        assert!(fs.get_inode("/a/b/c/").is_err());
+        assert!(fs.get_inode("/a/b/c/file.txt").is_err());
+        assert!(fs.get_inode("/a/file1.txt").is_err());
 
         // verify all blocks are returned by delete so that they can be deallocated
         let check = [
@@ -475,187 +495,187 @@ mod tests {
         assert!(check.iter().all(|b| returned_blocks.contains(b)));
 
         // verify deleted `INode` is not in the namsepace
-        let read = fs.read().await;
+        let read = fs.namespace;
         let inode = read.get(&id);
         assert!(inode.is_none());
     }
     #[tokio::test]
     async fn test_rename_file() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_file("/old.txt").await.unwrap();
+        fs.create_file("/old.txt").unwrap();
 
-        fs.rename("/old.txt", "/new.txt").await.unwrap();
+        fs.rename("/old.txt", "/new.txt").unwrap();
 
         // Old name shouldn't exist
-        assert!(fs.get_inode("/old.txt").await.is_err());
+        assert!(fs.get_inode("/old.txt").is_err());
 
         // New name should exist
-        let inode = fs.get_inode("/new.txt").await.unwrap();
+        let inode = fs.get_inode("/new.txt").unwrap();
         assert_eq!(inode.name, "new.txt");
     }
 
     #[tokio::test]
     async fn test_rename_directory() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/olddir/").await.unwrap();
-        fs.create_file("/olddir/file.txt").await.unwrap();
+        fs.create_directory("/olddir/").unwrap();
+        fs.create_file("/olddir/file.txt").unwrap();
 
-        fs.rename("/olddir", "/newdir").await.unwrap();
+        fs.rename("/olddir", "/newdir").unwrap();
 
         // Old path shouldn't exist
-        assert!(fs.get_inode("/olddir/").await.is_err());
+        assert!(fs.get_inode("/olddir/").is_err());
 
         // New path should exist with contents preserved
-        assert!(fs.get_inode("/newdir/").await.is_ok());
-        assert!(fs.get_inode("/newdir/file.txt").await.is_ok());
+        assert!(fs.get_inode("/newdir/").is_ok());
+        assert!(fs.get_inode("/newdir/file.txt").is_ok());
     }
 
     #[tokio::test]
     async fn test_move_file_into_directory() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_file("/file.txt").await.unwrap();
-        fs.create_directory("/docs/").await.unwrap();
+        fs.create_file("/file.txt").unwrap();
+        fs.create_directory("/docs/").unwrap();
 
-        fs.rename("/file.txt", "/docs").await.unwrap();
+        fs.rename("/file.txt", "/docs").unwrap();
 
         // Should move INTO the directory
-        assert!(fs.get_inode("/file.txt").await.is_err());
-        assert!(fs.get_inode("/docs/file.txt").await.is_ok());
+        assert!(fs.get_inode("/file.txt").is_err());
+        assert!(fs.get_inode("/docs/file.txt").is_ok());
     }
 
     #[tokio::test]
     async fn test_move_directory_into_directory() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/source/").await.unwrap();
-        fs.create_file("/source/data.txt").await.unwrap();
-        fs.create_directory("/target/").await.unwrap();
+        fs.create_directory("/source/").unwrap();
+        fs.create_file("/source/data.txt").unwrap();
+        fs.create_directory("/target/").unwrap();
 
-        fs.rename("/source", "/target").await.unwrap();
+        fs.rename("/source", "/target").unwrap();
 
         // Should move INTO target
-        assert!(fs.get_inode("/source/").await.is_err());
-        assert!(fs.get_inode("/target/source/").await.is_ok());
-        assert!(fs.get_inode("/target/source/data.txt").await.is_ok());
+        assert!(fs.get_inode("/source/").is_err());
+        assert!(fs.get_inode("/target/source/").is_ok());
+        assert!(fs.get_inode("/target/source/data.txt").is_ok());
     }
 
     #[tokio::test]
     async fn test_move_to_root() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/nested/").await.unwrap();
-        fs.create_file("/nested/file.txt").await.unwrap();
+        fs.create_directory("/nested/").unwrap();
+        fs.create_file("/nested/file.txt").unwrap();
 
-        fs.rename("/nested/file.txt", "/").await.unwrap();
+        fs.rename("/nested/file.txt", "/").unwrap();
 
         // Should move to root with same name
-        assert!(fs.get_inode("/nested/file.txt").await.is_err());
-        assert!(fs.get_inode("/file.txt").await.is_ok());
+        assert!(fs.get_inode("/nested/file.txt").is_err());
+        assert!(fs.get_inode("/file.txt").is_ok());
     }
 
     #[tokio::test]
     async fn test_cannot_move_to_child() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/parent/").await.unwrap();
-        fs.create_directory("/parent/child/").await.unwrap();
+        fs.create_directory("/parent/").unwrap();
+        fs.create_directory("/parent/child/").unwrap();
 
-        let result = fs.rename("/parent", "/parent/child/moved").await;
+        let result = fs.rename("/parent", "/parent/child/moved");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), FileError::CannotMoveToChild));
 
         // Verify nothing changed
-        assert!(fs.get_inode("/parent/").await.is_ok());
-        assert!(fs.get_inode("/parent/child/").await.is_ok());
+        assert!(fs.get_inode("/parent/").is_ok());
+        assert!(fs.get_inode("/parent/child/").is_ok());
     }
 
     #[tokio::test]
     async fn test_cannot_move_root() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        let result = fs.rename("/", "/newroot").await;
+        let result = fs.rename("/", "/newroot");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), FileError::CannotMoveToChild));
     }
 
     #[tokio::test]
     async fn test_rename_name_collision_in_directory() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/dir/").await.unwrap();
-        fs.create_file("/dir/existing.txt").await.unwrap();
-        fs.create_file("/other.txt").await.unwrap();
+        fs.create_directory("/dir/").unwrap();
+        fs.create_file("/dir/existing.txt").unwrap();
+        fs.create_file("/other.txt").unwrap();
 
         // Try to move other.txt into dir where existing.txt already exists
         // (This would work if we rename, but not if it tries to use the same name)
-        fs.rename("/other.txt", "/dir/new.txt").await.unwrap();
-        assert!(fs.get_inode("/dir/new.txt").await.is_ok());
+        fs.rename("/other.txt", "/dir/new.txt").unwrap();
+        assert!(fs.get_inode("/dir/new.txt").is_ok());
 
         // Now try to move another file with colliding name
-        fs.create_file("/another.txt").await.unwrap();
-        let result = fs.rename("/another.txt", "/dir/new.txt").await;
+        fs.create_file("/another.txt").unwrap();
+        let result = fs.rename("/another.txt", "/dir/new.txt");
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_cannot_rename_to_nonexistent_parent() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_file("/file.txt").await.unwrap();
+        fs.create_file("/file.txt").unwrap();
 
         // /does/not/exist parent doesn't exist
-        let result = fs.rename("/file.txt", "/does/not/exist/file.txt").await;
+        let result = fs.rename("/file.txt", "/does/not/exist/file.txt");
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_move_preserves_siblings() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/parent/").await.unwrap();
-        fs.create_file("/parent/file1.txt").await.unwrap();
-        fs.create_file("/parent/file2.txt").await.unwrap();
-        fs.create_directory("/dest/").await.unwrap();
+        fs.create_directory("/parent/").unwrap();
+        fs.create_file("/parent/file1.txt").unwrap();
+        fs.create_file("/parent/file2.txt").unwrap();
+        fs.create_directory("/dest/").unwrap();
 
-        fs.rename("/parent/file1.txt", "/dest").await.unwrap();
+        fs.rename("/parent/file1.txt", "/dest").unwrap();
 
         // file1 moved, file2 stays
-        assert!(fs.get_inode("/parent/file2.txt").await.is_ok());
-        assert!(fs.get_inode("/parent/file1.txt").await.is_err());
-        assert!(fs.get_inode("/dest/file1.txt").await.is_ok());
+        assert!(fs.get_inode("/parent/file2.txt").is_ok());
+        assert!(fs.get_inode("/parent/file1.txt").is_err());
+        assert!(fs.get_inode("/dest/file1.txt").is_ok());
     }
 
     #[tokio::test]
     async fn test_rename_updates_inode_metadata() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_file("/old.txt").await.unwrap();
+        fs.create_file("/old.txt").unwrap();
 
-        fs.rename("/old.txt", "/new.txt").await.unwrap();
+        fs.rename("/old.txt", "/new.txt").unwrap();
 
-        let inode = fs.get_inode("/new.txt").await.unwrap();
+        let inode = fs.get_inode("/new.txt").unwrap();
         assert_eq!(inode.name, "new.txt");
         assert_eq!(inode.parent, fs.root_id);
     }
 
     #[tokio::test]
     async fn test_move_deep_nested_structure() {
-        let fs = FileSystem::default();
+        let mut fs = FileSystem::default();
 
-        fs.create_directory("/a/").await.unwrap();
-        fs.create_directory("/a/b/").await.unwrap();
-        fs.create_directory("/a/b/c/").await.unwrap();
-        fs.create_file("/a/b/c/deep.txt").await.unwrap();
-        fs.create_directory("/target/").await.unwrap();
+        fs.create_directory("/a/").unwrap();
+        fs.create_directory("/a/b/").unwrap();
+        fs.create_directory("/a/b/c/").unwrap();
+        fs.create_file("/a/b/c/deep.txt").unwrap();
+        fs.create_directory("/target/").unwrap();
 
-        fs.rename("/a", "/target/moved").await.unwrap();
+        fs.rename("/a", "/target/moved").unwrap();
 
         // Entire structure moved
-        assert!(fs.get_inode("/a/").await.is_err());
-        assert!(fs.get_inode("/target/moved/").await.is_ok());
-        assert!(fs.get_inode("/target/moved/b/c/deep.txt").await.is_ok());
+        assert!(fs.get_inode("/a/").is_err());
+        assert!(fs.get_inode("/target/moved/").is_ok());
+        assert!(fs.get_inode("/target/moved/b/c/deep.txt").is_ok());
     }
 }

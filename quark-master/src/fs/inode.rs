@@ -67,6 +67,21 @@ impl INode {
         INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
     }
 
+    pub fn create_directory_with_id(name: String, id: Uuid, parent_id: Uuid) -> Self {
+        INode::new(
+            name,
+            id,
+            parent_id,
+            INodeKind::Directory {
+                children: HashMap::new(),
+            },
+        )
+    }
+
+    pub fn create_file_with_id(name: String, id: Uuid, parent_id: Uuid) -> Self {
+        INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
+    }
+
     pub fn create_root() -> Self {
         let now = SystemTime::now();
         let id = Uuid::new_v7(now.try_into().expect("current time is after UNIX_EPOCH"));

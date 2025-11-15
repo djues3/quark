@@ -1,11 +1,11 @@
+use crate::fs::FileSystem;
+use crate::fs::manager::FsManager;
+use dashmap::DashMap;
 use std::{
     collections::HashSet,
     hash::Hash,
     time::{Duration, Instant},
 };
-
-use crate::fs::FileSystem;
-use dashmap::DashMap;
 use uuid::Uuid;
 
 pub mod fs;
@@ -62,13 +62,14 @@ pub struct MasterConfig {
     pub stale_timeout: Duration,
     pub dead_timeout: Duration,
     pub safe_mode_threshold: f32,
+    pub wal_path: Option<String>,
 }
 
 // This struct aggregates all the state required for the master to run.
 // It is designed to be wrapped in an `Arc` and shared across threads.
 #[derive(Debug)]
 pub struct MasterState {
-    pub fs: FileSystem,
+    pub fs: FsManager,
 
     /// Maps every `BlockId` to its metadata, including its locations.
     pub block_map: DashMap<BlockId, BlockInfo>,
@@ -84,9 +85,9 @@ pub struct MasterState {
 
 impl MasterState {
     /// Creates a new `MasterState`.
-    pub fn new(config: MasterConfig) -> Self {
+    pub async fn new(config: MasterConfig) -> Self {
         Self {
-            fs: FileSystem::default(),
+            fs: FsManager::new(FileSystem::default(), config.wal_path.clone()).await,
             block_map: DashMap::new(),
             slaves: DashMap::new(),
             config,

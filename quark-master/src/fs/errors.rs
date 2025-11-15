@@ -1,6 +1,7 @@
+use std::io::Error;
 use thiserror::Error;
 
-#[derive(Debug, Error, PartialEq)]
+#[derive(Debug, Error)]
 pub enum FileError {
     #[error("Tried to create directory with non directory path")]
     DirectoryError,
@@ -32,6 +33,10 @@ pub enum FileError {
     CannotMoveToChild,
     #[error("Invalid path provided")]
     InvalidPath,
+    #[error("Failed to append to write-ahead-log: {0}")]
+    WalError(#[from] Error),
+    #[error("Corrupted format: {0}")]
+    Corrupted(String),
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -45,7 +50,7 @@ pub enum TraversalError {
 pub enum PathNormalizationError {
     #[error("Path must be absolute (start with '/')")]
     NotAbsolute,
-    #[error("Invalid UTF-9 character in path")]
+    #[error("Invalid UTF-8 character in path")]
     InvalidUtf8,
     #[error("Path cannot be empty")]
     EmptyPath,
