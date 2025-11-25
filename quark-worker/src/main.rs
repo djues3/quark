@@ -8,8 +8,11 @@ use quark_core::proto::{
     worker_service_server::WorkerServiceServer,
 };
 use quark_worker::grpc::*;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, transport::Server};
 use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
 
 /// Worker for Quark
 #[derive(Parser)]
@@ -28,7 +31,9 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
 
     let listener = TcpListener::bind(args.listen_addr).await?;
     let addr = listener.local_addr()?;
@@ -36,25 +41,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let builder = opendal::services::Fs::default().root(&args.data_dir);
     let operator = Operator::new(builder)?.finish();
 
-    let endpoint = connect_grpc(format!("http://{}", args.coordinator_addr)).await?;
-    let mut coordinator_client = CoordinatorServiceClient::new(endpoint);
+    let channel = connect_grpc(format!("http://{}", args.coordinator_addr)).await?;
+    let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
 
     let res = coordinator_client
         .register_worker(RegisterWorkerRequest {
             advertise_addr: addr.to_string(),
         })
-        .await;
+        .await?;
+    info!("Successfully registered with coordinator.");
 
-    if res.is_ok() {
-        info!("Successfully registered with coordinator.")
-    }
+    let name = res.into_inner().node_name;
+
+    let token = MetadataValue::try_from(&name).expect("Name should be ASCII");
 
     tokio::spawn(async move {
+        let mut client = CoordinatorServiceClient::with_interceptor(
+            channel.clone(),
+            move |mut req: Request<()>| {
+                req.metadata_mut().insert("x-worker-name", token.clone());
+                Ok(req)
+            },
+        );
+
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let res = coordinator_client
-                .heartbeat(Request::new(HeartbeatRequest {}))
-                .await;
+            let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
             if let Err(err) = res {
                 warn!("Error while sending heartbeat to coordinator: {err}")
             }
@@ -65,9 +77,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Quark worker listening on {}", addr);
 
-    let router = Server::builder().add_service(WorkerServiceServer::new(worker));
+    let _router = Server::builder()
+        .add_service(WorkerServiceServer::new(worker))
+        .serve_with_incoming(TcpListenerStream::new(listener))
+        .await?;
 
-    quark_core::net::serve_grpc(addr, router).await?;
+    // quark_core::net::serve_grpc(addr, router).await?;
 
     Ok(())
 }

@@ -123,11 +123,21 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         &self,
         request: Request<proto::HeartbeatRequest>,
     ) -> Result<Response<proto::HeartbeatResponse>, Status> {
-        if let Some(addr) = request.remote_addr() {
-            debug!("Received heartbeat from {addr}");
-        }
+        let name = self.get_worker_name(&request)?;
+
+        debug!("Received heartbeat from {name}");
 
         Ok(Response::new(proto::HeartbeatResponse {}))
+    }
+}
+
+impl CoordinatorService {
+    fn get_worker_name<'a, T>(&self, req: &'a Request<T>) -> Result<&'a str, Status> {
+        req.metadata()
+            .get("x-worker-name")
+            .ok_or_else(|| Status::unauthenticated("Missing name"))?
+            .to_str()
+            .map_err(|_| Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported"))
     }
 }
 
