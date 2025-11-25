@@ -1,5 +1,5 @@
 use crate::{
-    INodeId, MasterState,
+    CoordinatorState, INodeId,
     fs::{DirectoryEntry, EntryType, FileError},
 };
 use quark_core::proto;
@@ -9,18 +9,18 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, info};
 
 #[derive(Debug, Clone)]
-pub struct MasterService {
-    state: Arc<MasterState>,
+pub struct CoordinatorService {
+    state: Arc<CoordinatorState>,
 }
 
-impl MasterService {
-    pub fn new(state: Arc<MasterState>) -> Self {
+impl CoordinatorService {
+    pub fn new(state: Arc<CoordinatorState>) -> Self {
         Self { state }
     }
 }
 
 #[tonic::async_trait]
-impl proto::master_service_server::MasterService for MasterService {
+impl proto::coordinator_service_server::CoordinatorService for CoordinatorService {
     async fn create_file(
         &self,
         request: Request<proto::CreateFileRequest>,
@@ -102,18 +102,18 @@ impl proto::master_service_server::MasterService for MasterService {
         todo!()
     }
 
-    async fn register_slave(
+    async fn register_worker(
         &self,
-        request: Request<proto::RegisterSlaveRequest>,
-    ) -> Result<Response<proto::RegisterSlaveResponse>, Status> {
+        request: Request<proto::RegisterWorkerRequest>,
+    ) -> Result<Response<proto::RegisterWorkerResponse>, Status> {
         let inner = request.into_inner();
 
-        let (id, node_name) = self.state.insert_slave(inner.advertise_addr.clone());
+        let (id, node_name) = self.state.insert_worker(inner.advertise_addr.clone());
         info!(
-            "Registered slave: ({id},{node_name}) on address: {}",
+            "Registered worker: ({id},{node_name}) on address: {}",
             inner.advertise_addr
         );
-        Ok(Response::new(proto::RegisterSlaveResponse {
+        Ok(Response::new(proto::RegisterWorkerResponse {
             id,
             node_name,
         }))

@@ -4,24 +4,24 @@ use clap::Parser;
 use opendal::Operator;
 use quark_core::net::{TcpListener, connect_grpc};
 use quark_core::proto::{
-    HeartbeatRequest, RegisterSlaveRequest, master_service_client::MasterServiceClient,
-    slave_service_server::SlaveServiceServer,
+    HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
+    worker_service_server::WorkerServiceServer,
 };
-use quark_slave::grpc::*;
+use quark_worker::grpc::*;
 use tonic::{Request, transport::Server};
 use tracing::{info, warn};
 
-/// Slave for Quark
+/// Worker for Quark
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:0")]
     listen_addr: SocketAddr,
 
-    #[arg(long, default_value = "/tmp/quarkfs-slave/slave1/")]
+    #[arg(long, default_value = "/tmp/quarkfs-worker/worker1/")]
     data_dir: String,
 
     #[arg(long, default_value = "[::1]:50000")]
-    master_addr: SocketAddr,
+    coordinator_addr: SocketAddr,
 }
 
 #[tokio::main]
@@ -36,36 +36,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let builder = opendal::services::Fs::default().root(&args.data_dir);
     let operator = Operator::new(builder)?.finish();
 
-    let endpoint = connect_grpc(format!("http://{}", args.master_addr)).await?;
-    let mut master_client = MasterServiceClient::new(endpoint);
+    let endpoint = connect_grpc(format!("http://{}", args.coordinator_addr)).await?;
+    let mut coordinator_client = CoordinatorServiceClient::new(endpoint);
 
-    let res = master_client
-        .register_slave(RegisterSlaveRequest {
+    let res = coordinator_client
+        .register_worker(RegisterWorkerRequest {
             advertise_addr: addr.to_string(),
         })
         .await;
 
     if res.is_ok() {
-        info!("Successfully registered with master.")
+        info!("Successfully registered with coordinator.")
     }
 
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let res = master_client
+            let res = coordinator_client
                 .heartbeat(Request::new(HeartbeatRequest {}))
                 .await;
             if let Err(err) = res {
-                warn!("Error while sending heartbeat to master: {err}")
+                warn!("Error while sending heartbeat to coordinator: {err}")
             }
         }
     });
 
-    let slave = slave::SlaveService { fs: operator };
+    let worker = worker::WorkerService { fs: operator };
 
-    info!("Quark slave listening on {}", addr);
+    info!("Quark worker listening on {}", addr);
 
-    let router = Server::builder().add_service(SlaveServiceServer::new(slave));
+    let router = Server::builder().add_service(WorkerServiceServer::new(worker));
 
     quark_core::net::serve_grpc(addr, router).await?;
 

@@ -1,7 +1,7 @@
-use quark_core::proto::slave_service_client::SlaveServiceClient;
 use quark_core::proto::upload_block_request::Content;
+use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, UploadBlockRequest};
-use quark_slave::grpc::slave::SlaveService;
+use quark_worker::grpc::worker::WorkerService;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -21,7 +21,7 @@ fn get_free_port() -> u16 {
 /// It initializes temp storage, starts the gRPC server on a random free port,
 /// and returns a connected client, the server address, and the storage operator.
 async fn setup_test_env() -> (
-    SlaveServiceClient<tonic::transport::Channel>,
+    WorkerServiceClient<tonic::transport::Channel>,
     String,
     opendal::Operator,
 ) {
@@ -35,10 +35,10 @@ async fn setup_test_env() -> (
     let operator = opendal::Operator::new(builder).unwrap().finish();
 
     // 2. Create our service instance with the in-memory operator
-    let service = SlaveService {
+    let service = WorkerService {
         fs: operator.clone(),
     };
-    let service = proto::slave_service_server::SlaveServiceServer::new(service);
+    let service = proto::worker_service_server::WorkerServiceServer::new(service);
 
     // 3. Bind the server to a random, free port
     let port = get_free_port();
@@ -58,7 +58,7 @@ async fn setup_test_env() -> (
 
     // 4. Create a client and connect to the server
     let uri: Uri = format!("http://[::1]:{}", port).parse().unwrap();
-    let client = SlaveServiceClient::connect(uri).await.unwrap();
+    let client = WorkerServiceClient::connect(uri).await.unwrap();
 
     (client, format!("[::1]:{}", port), operator)
 }

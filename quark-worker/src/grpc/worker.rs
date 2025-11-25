@@ -33,12 +33,12 @@ enum UploadError {
     StorageError(#[from] opendal::Error),
 }
 
-pub struct SlaveService {
+pub struct WorkerService {
     pub fs: opendal::Operator,
 }
 
 #[tonic::async_trait]
-impl proto::slave_service_server::SlaveService for SlaveService {
+impl proto::worker_service_server::WorkerService for WorkerService {
     async fn upload_block(
         &self,
         request: tonic::Request<tonic::Streaming<proto::UploadBlockRequest>>,
@@ -61,7 +61,7 @@ impl proto::slave_service_server::SlaveService for SlaveService {
     }
 }
 
-impl SlaveService {
+impl WorkerService {
     async fn handle_upload_stream(
         &self,
         stream: &mut Streaming<proto::UploadBlockRequest>,

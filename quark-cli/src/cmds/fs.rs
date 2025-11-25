@@ -1,6 +1,6 @@
 use clap::Subcommand;
+use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_core::proto::i_node::Info;
-use quark_core::proto::master_service_client::MasterServiceClient;
 use quark_core::proto::{
     CreateDirectoryRequest, CreateFileRequest, DeleteRequest, ListDirectoryRequest, RenameRequest,
     StatRequest,
@@ -44,7 +44,7 @@ impl Fs {
     pub async fn handle(self) -> anyhow::Result<()> {
         // TODO: allow specifying addresses
         let endpoint = quark_core::net::connect_grpc("http://[::1]:50000".into()).await?;
-        let mut rpc = MasterServiceClient::new(endpoint);
+        let mut rpc = CoordinatorServiceClient::new(endpoint);
         match self {
             Fs::CreateFile { path } => {
                 rpc.create_file(CreateFileRequest { path: path.clone() })

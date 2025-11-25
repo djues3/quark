@@ -1,8 +1,8 @@
 syntax = "proto3";
 
-package slave;
+package worker;
 
-service SlaveService {
+service WorkerService {
   rpc UploadBlock(stream UploadBlockRequest) returns (UploadBlockResponse) {}
 }
 

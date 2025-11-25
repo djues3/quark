@@ -1,11 +1,11 @@
 [package]
-name = "quark-slave"
+name = "quark-worker"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 clap = { version = "4.5.47", features = ["derive", "env"] }
-opendal = { version = "0.54.0", features = ["services-fs"] }
+opendal = { version = "0.55.0", features = ["services-fs"] }
 prost = "0.14"
 quark-core = { path = "../quark-core", version = "*" }
 sha2 = "0.10.9"
