@@ -1,8 +1,8 @@
 use crate::fs::FileSystem;
 use crate::fs::manager::FsManager;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
+use petname::{Generator, Petnames};
 use std::{
-    collections::HashSet,
     hash::Hash,
     time::{Duration, Instant},
 };
@@ -44,14 +44,15 @@ pub enum SlaveStatus {
 pub struct SlaveInfo {
     /// The unique ID assigned to this slave by the master upon registration.
     pub id: SlaveId,
+    pub name: String,
     pub advertise_addr: String,
     /// The last time the master received a heartbeat from this slave.
-    pub last_heartbeat: Instant,
+    pub last_heartbeat: Option<Instant>,
     pub status: SlaveStatus,
 
-    pub capacity_bytes: u64,
-    pub used_bytes: u64,
-    pub blocks: HashSet<BlockId>,
+    pub capacity_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub blocks: DashSet<BlockId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,17 +97,35 @@ impl MasterState {
         }
     }
 
-    pub fn insert_block(&mut self, block_info: BlockInfo) {
+    pub fn insert_block(&self, block_info: BlockInfo) {
         let id = self
             .next_block_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.block_map.insert(BlockId(id), block_info);
     }
 
-    pub fn insert_slave(&mut self, slave_info: SlaveInfo) {
-        let id = self
-            .next_slave_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.slaves.insert(SlaveId(id), slave_info);
+    pub fn insert_slave(&self, advertise_addr: String) -> (u64, String) {
+        let id = SlaveId(
+            self.next_slave_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+
+        let petnames = Petnames::default();
+        let name = petnames.generate_one(3, "-").expect("bug in petnames");
+
+        let info = SlaveInfo {
+            id,
+            name: name.clone(),
+            advertise_addr,
+            last_heartbeat: None,
+            status: SlaveStatus::Stale,
+            capacity_bytes: None,
+            used_bytes: None,
+            blocks: DashSet::new(),
+        };
+
+        self.slaves.insert(id, info);
+
+        (id.0, name)
     }
 }

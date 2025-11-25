@@ -6,6 +6,7 @@ use quark_core::proto;
 use quark_core::proto::i_node::Info;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
+use tracing::{debug, info};
 
 #[derive(Debug, Clone)]
 pub struct MasterService {
@@ -103,15 +104,29 @@ impl proto::master_service_server::MasterService for MasterService {
 
     async fn register_slave(
         &self,
-        _request: Request<proto::RegisterSlaveRequest>,
+        request: Request<proto::RegisterSlaveRequest>,
     ) -> Result<Response<proto::RegisterSlaveResponse>, Status> {
-        todo!()
+        let inner = request.into_inner();
+
+        let (id, node_name) = self.state.insert_slave(inner.advertise_addr.clone());
+        info!(
+            "Registered slave: ({id},{node_name}) on address: {}",
+            inner.advertise_addr
+        );
+        Ok(Response::new(proto::RegisterSlaveResponse {
+            id,
+            node_name,
+        }))
     }
 
     async fn heartbeat(
         &self,
-        _request: Request<proto::HeartbeatRequest>,
+        request: Request<proto::HeartbeatRequest>,
     ) -> Result<Response<proto::HeartbeatResponse>, Status> {
+        if let Some(addr) = request.remote_addr() {
+            debug!("Received heartbeat from {addr}");
+        }
+
         Ok(Response::new(proto::HeartbeatResponse {}))
     }
 }

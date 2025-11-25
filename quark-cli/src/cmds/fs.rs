@@ -42,8 +42,9 @@ pub(crate) enum Fs {
 
 impl Fs {
     pub async fn handle(self) -> anyhow::Result<()> {
-        // TODO: allow specifying master address
-        let mut rpc = MasterServiceClient::connect("http://[::1]:50000").await?;
+        // TODO: allow specifying addresses
+        let endpoint = quark_core::net::connect_grpc("http://[::1]:50000".into()).await?;
+        let mut rpc = MasterServiceClient::new(endpoint);
         match self {
             Fs::CreateFile { path } => {
                 rpc.create_file(CreateFileRequest { path: path.clone() })

@@ -1,5 +1,5 @@
 use quark_core::proto::master_service_server::MasterServiceServer;
-use quark_master::{MasterConfig, MasterState, grpc::MasterService};
+use quark_master::{grpc::MasterService, MasterConfig, MasterState};
 use std::{error::Error, sync::Arc};
 use tonic::transport::Server;
 use tracing::info;
@@ -24,10 +24,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let master_service = MasterService::new(state.clone());
 
     info!("Quark master listening on {addr}");
-    Server::builder()
-        .add_service(MasterServiceServer::new(master_service))
-        .serve(addr)
-        .await?;
+    let router = Server::builder()
+        .add_service(MasterServiceServer::new(master_service));
+
+    quark_core::net::serve_grpc(addr, router).await?;
+
 
     Ok(())
 }

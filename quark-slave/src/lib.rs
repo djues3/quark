@@ -1,5 +1,4 @@
-pub mod hello;
-pub mod slave;
+pub mod grpc;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {}

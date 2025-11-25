@@ -26,8 +26,6 @@ message CreateFileResponse {
   bytes id = 1;
 }
 
-
-
 message CreateDirectoryRequest {
   string path = 1;
 }
@@ -35,26 +33,19 @@ message CreateDirectoryResponse {
   bytes id = 1;
 }
 
-
-
 message DeleteRequest {
   string path = 1;
   bool recursive = 2;
 }
 
 //TODO: possibly add blocks to delete here
-message DeleteResponse {
-}
-
-
+message DeleteResponse {}
 
 message RenameRequest {
   string from_path = 1;
   string to_path = 2;
 }
 message RenameResponse {}
-
-
 
 message StatRequest {
   string path = 1;
@@ -89,18 +80,16 @@ message DirectoryInfo {
   uint64 child_count = 1;
 }
 
-
-
 message AllocateBlocksRequest {}
 message AllocateBlocksResponse {}
 
-
-
-message RegisterSlaveRequest {}
-message RegisterSlaveResponse {}
-
-
-
+message RegisterSlaveRequest {
+  string advertise_addr = 1;
+}
+message RegisterSlaveResponse {
+  fixed64 id = 1;
+  string node_name = 2;
+}
 
 message HeartbeatRequest {}
 message HeartbeatResponse {}
