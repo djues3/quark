@@ -1,21 +1,22 @@
-use std::net::SocketAddr;
-use tonic::transport::server::Router;
-use tonic::transport::{Channel, Error};
-
 #[cfg(not(feature = "simulation"))]
 pub use tokio::net::*;
 #[cfg(feature = "simulation")]
 pub use turmoil::net::*;
 
 #[cfg(not(feature = "simulation"))]
-pub async fn serve_grpc(addr: SocketAddr, router: Router) -> Result<(), Error>
+pub async fn serve_grpc(
+    addr: std::net::SocketAddr,
+    router: tonic::transport::server::Router,
+) -> Result<(), tonic::transport::Error>
 where
 {
     router.serve(addr).await
 }
 
 #[cfg(not(feature = "simulation"))]
-pub async fn connect_grpc(dst: String) -> Result<Channel, Error> {
+pub async fn connect_grpc(
+    dst: String,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     tonic::transport::Endpoint::from_shared(dst)?
         .connect()
         .await
