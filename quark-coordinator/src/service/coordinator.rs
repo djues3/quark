@@ -1,6 +1,6 @@
 use crate::{
     CoordinatorState, INodeId,
-    fs::{DirectoryEntry, EntryType, FileError},
+    storage::{DirectoryEntry, EntryType, FileError},
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
@@ -102,6 +102,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         todo!()
     }
 
+    #[tracing::instrument(skip(self, request))]
     async fn register_worker(
         &self,
         request: Request<proto::RegisterWorkerRequest>,
@@ -119,25 +120,44 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }))
     }
 
+    #[tracing::instrument(skip(self, request))]
     async fn heartbeat(
         &self,
         request: Request<proto::HeartbeatRequest>,
     ) -> Result<Response<proto::HeartbeatResponse>, Status> {
-        let name = self.get_worker_name(&request)?;
+        let (id, name) = self.get_worker_data(&request)?;
 
-        debug!("Received heartbeat from {name}");
+        debug!("Received heartbeat from ({id}, {name})");
 
-        Ok(Response::new(proto::HeartbeatResponse {}))
+        match self.state.handle_heartbeat(id) {
+            Ok(_) => Ok(Response::new(proto::HeartbeatResponse {})),
+            Err(e) => Err(Status::unauthenticated(e.to_string())),
+        }
     }
 }
 
 impl CoordinatorService {
-    fn get_worker_name<'a, T>(&self, req: &'a Request<T>) -> Result<&'a str, Status> {
-        req.metadata()
+    fn get_worker_data<'a, T>(&self, req: &'a Request<T>) -> Result<(u64, &'a str), Status> {
+        let meta = req.metadata();
+        let name = meta
             .get("x-worker-name")
             .ok_or_else(|| Status::unauthenticated("Missing name"))?
             .to_str()
-            .map_err(|_| Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported"))
+            .map_err(|_| {
+                Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported")
+            })?;
+        let id_str = meta
+            .get("x-worker-id")
+            .ok_or_else(|| Status::unauthenticated("Missing id"))?
+            .to_str()
+            .map_err(|_| {
+                Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported")
+            })?;
+        let id: u64 = id_str
+            .parse()
+            .map_err(|e| Status::failed_precondition(format!("id must be an integer, was: {e}")))?;
+
+        Ok((id, name))
     }
 }
 

@@ -11,7 +11,7 @@ use quark_worker::grpc::*;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, transport::Server};
-use tracing::{info, warn};
+use tracing::{debug_span, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Worker for Quark
@@ -51,21 +51,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     info!("Successfully registered with coordinator.");
 
-    let name = res.into_inner().node_name;
+    let inner = res.into_inner();
 
-    let token = MetadataValue::try_from(&name).expect("Name should be ASCII");
+    let name = inner.node_name;
+    let id = inner.id;
 
+    let name_token = MetadataValue::try_from(&name).expect("Name should be ASCII");
+    let id_token = MetadataValue::try_from(id).expect("numbers are valid ASCII");
     tokio::spawn(async move {
         let mut client = CoordinatorServiceClient::with_interceptor(
             channel.clone(),
             move |mut req: Request<()>| {
-                req.metadata_mut().insert("x-worker-name", token.clone());
+                let meta = req.metadata_mut();
+                meta.insert("x-worker-name", name_token.clone());
+                meta.insert("x-worker-id", id_token.clone());
                 Ok(req)
             },
         );
 
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            let _guard = debug_span!("heartbeat-loop");
+            tracing::debug!("Sending heartbeat to master...");
             let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
             if let Err(err) = res {
                 warn!("Error while sending heartbeat to coordinator: {err}")
@@ -77,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Quark worker listening on {}", addr);
 
-    let _router = Server::builder()
+    Server::builder()
         .add_service(WorkerServiceServer::new(worker))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await?;

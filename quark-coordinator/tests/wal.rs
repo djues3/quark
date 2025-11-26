@@ -1,7 +1,7 @@
-use quark_coordinator::fs::FileSystem;
-use quark_coordinator::fs::manager::FsManager;
-use quark_coordinator::fs::wal::op_envelope::Op;
-use quark_coordinator::fs::wal::{CreateDirectory, CreateFile, OpEnvelope, Wal};
+use quark_coordinator::storage::FileSystem;
+use quark_coordinator::storage::manager::FsManager;
+use quark_coordinator::storage::wal::op_envelope::Op;
+use quark_coordinator::storage::wal::{CreateDirectory, CreateFile, OpEnvelope, Wal};
 
 #[tokio::test]
 async fn wal_roundtrip_append_and_read_all() {

@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use quark_coordinator::{INodeId, fs::*};
+use quark_coordinator::{INodeId, storage::*};
 
 #[tokio::test]
 async fn test_create_directory_success() {

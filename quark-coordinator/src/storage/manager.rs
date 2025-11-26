@@ -1,9 +1,9 @@
 use super::DirectoryEntry;
 use super::errors::FileError;
 use super::path::normalize_path;
+use super::wal::Wal;
+use super::wal::op_envelope::Op;
 use super::{FileSystem, wal};
-use crate::fs::wal::Wal;
-use crate::fs::wal::op_envelope::Op;
 use crate::{BlockId, INodeId};
 use std::path::Path;
 use tokio::sync::RwLock;
@@ -148,9 +148,9 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
 }
 
 mod inner {
-    use crate::fs::wal::OpEnvelope;
-    use crate::fs::wal::op_envelope::Op;
-    use crate::fs::{FileError, FileSystem, wal};
+    use crate::storage::wal::OpEnvelope;
+    use crate::storage::wal::op_envelope::Op;
+    use crate::storage::{FileError, FileSystem, wal};
     use tracing::error;
 
     #[derive(Debug)]

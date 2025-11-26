@@ -1,4 +1,4 @@
-use crate::fs::FileError;
+use super::FileError;
 use prost::Message;
 use std::path::Path;
 use tokio::fs::{File, OpenOptions};

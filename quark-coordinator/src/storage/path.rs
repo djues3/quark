@@ -45,9 +45,8 @@ pub fn normalize_path(path: impl AsRef<Path>) -> Result<PathBuf, PathNormalizati
 }
 #[cfg(test)]
 mod tests {
-    use crate::fs::FileSystem;
-
     use super::*;
+    use crate::storage::FileSystem;
 
     #[test]
     fn test_normalize_path() {

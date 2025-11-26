@@ -1,15 +1,17 @@
-use crate::fs::FileSystem;
-use crate::fs::manager::FsManager;
+use crate::storage::FileSystem;
+use crate::storage::manager::FsManager;
 use dashmap::{DashMap, DashSet};
 use petname::{Generator, Petnames};
 use std::{
     hash::Hash,
     time::{Duration, Instant},
 };
+use thiserror::Error;
 use uuid::Uuid;
 
-pub mod fs;
-pub mod grpc;
+pub mod cluster;
+pub mod service;
+pub mod storage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct INodeId(pub Uuid);
@@ -128,4 +130,23 @@ impl CoordinatorState {
 
         (id.0, name)
     }
+
+    #[tracing::instrument(skip(self))]
+    pub fn handle_heartbeat(&self, id: u64) -> Result<(), HeartbeatError> {
+        if let Some(mut info) = self.workers.get_mut(&WorkerId(id)) {
+            info.last_heartbeat = Some(Instant::now());
+            info.status = WorkerStatus::Live;
+            tracing::debug!("Updated entry for id: {id}");
+            Ok(())
+        } else {
+            tracing::warn!("Rejecting heartbeat from unknown worker: {id}");
+            Err(HeartbeatError::UnknownWorker(id))
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum HeartbeatError {
+    #[error("Worker ID {0} not found in registry")]
+    UnknownWorker(u64),
 }

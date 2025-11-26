@@ -4,3 +4,4 @@ pub mod proto {
     tonic::include_proto!("worker");
     tonic::include_proto!("coordinator");
 }
+pub mod tracing;
