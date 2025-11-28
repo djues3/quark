@@ -1,6 +1,6 @@
 use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
 use quark_core::proto::coordinator_service_server::CoordinatorServiceServer;
-use std::{error::Error, sync::Arc};
+use std::error::Error;
 use tonic::transport::Server;
 use tracing::info;
 
@@ -17,8 +17,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
 
-    let state = Arc::new(CoordinatorState::new(config).await);
-    let coordinator_service = CoordinatorService::new(state.clone());
+    let state = CoordinatorState::new(config).await;
+    // arc clone is relatively cheap
+    state.cluster.clone().start_background_thread();
+    let coordinator_service = CoordinatorService::new(state);
 
     info!("Quark coordinator listening on {addr}");
 

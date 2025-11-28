@@ -1,7 +1,7 @@
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, UploadBlockRequest};
-use quark_worker::grpc::worker::WorkerService;
+use quark_worker::service::worker::WorkerService;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -25,8 +25,6 @@ async fn setup_test_env() -> (
     String,
     opendal::Operator,
 ) {
-    // tracing_subscriber::fmt::init();
-
     let temp_dir = TempDir::new().expect("Failed to create temp_dir");
     let dir = temp_dir.path().to_str().unwrap();
     tracing::info!("TempDir: {dir}");
@@ -34,7 +32,6 @@ async fn setup_test_env() -> (
     let builder = builder.root(temp_dir.path().to_str().unwrap());
     let operator = opendal::Operator::new(builder).unwrap().finish();
 
-    // 2. Create our service instance with the in-memory operator
     let service = WorkerService {
         fs: operator.clone(),
     };
@@ -44,7 +41,6 @@ async fn setup_test_env() -> (
     let port = get_free_port();
     let addr = format!("[::1]:{}", port).parse().unwrap();
 
-    // Run the server in a background task
     tokio::spawn(async move {
         Server::builder()
             .add_service(service)

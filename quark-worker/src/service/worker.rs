@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio_stream::StreamExt;
 use tonic::Streaming;
-use tracing::{info, info_span};
+use tracing::{info, info_span, instrument};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -62,6 +62,7 @@ impl proto::worker_service_server::WorkerService for WorkerService {
 }
 
 impl WorkerService {
+    #[instrument(skip(self, stream))]
     async fn handle_upload_stream(
         &self,
         stream: &mut Streaming<proto::UploadBlockRequest>,

@@ -12,7 +12,7 @@ pub struct Wal {
 }
 
 impl Wal {
-    pub async fn open_append(path: impl AsRef<Path>) -> Result<Self, FileError> {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, FileError> {
         info!("Initializing WAL at {:?}", path.as_ref());
         let f = OpenOptions::new()
             .create(true)

@@ -7,7 +7,7 @@ use quark_core::proto::{
     HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
-use quark_worker::grpc::*;
+use quark_worker::service::*;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, transport::Server};
@@ -47,6 +47,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res = coordinator_client
         .register_worker(RegisterWorkerRequest {
             advertise_addr: addr.to_string(),
+            id: None,
+            name: None,
         })
         .await?;
     info!("Successfully registered with coordinator.");
@@ -72,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let _guard = debug_span!("heartbeat-loop");
-            tracing::debug!("Sending heartbeat to master...");
+            tracing::debug!("Sending heartbeat to coordinator...");
             let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
             if let Err(err) = res {
                 warn!("Error while sending heartbeat to coordinator: {err}")

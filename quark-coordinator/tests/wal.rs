@@ -9,7 +9,7 @@ async fn wal_roundtrip_append_and_read_all() {
     let wal_path = dir.path().join("wal.log");
 
     // Write a few ops
-    let mut wal = Wal::open_append(&wal_path).await.expect("open wal");
+    let mut wal = Wal::open(&wal_path).await.expect("open wal");
     // Create directory /a/
     let op1 = OpEnvelope {
         op_id: wal.next_op_id(),
@@ -37,7 +37,7 @@ async fn wal_roundtrip_append_and_read_all() {
     drop(wal);
 
     // Read back
-    let mut wal = Wal::open_append(&wal_path).await.expect("reopen wal");
+    let mut wal = Wal::open(&wal_path).await.expect("reopen wal");
     let mut seen = Vec::new();
     wal.read_all(|op| seen.push(op)).await.expect("read_all");
 
@@ -57,7 +57,7 @@ async fn wal_truncates_on_corruption_and_keeps_valid_ops() {
     let wal_path = dir.path().join("wal_corrupt.log");
 
     // Write one valid op
-    let mut wal = Wal::open_append(&wal_path).await.expect("open wal");
+    let mut wal = Wal::open(&wal_path).await.expect("open wal");
     let good = OpEnvelope {
         op_id: wal.next_op_id(),
         timestamp_ms: 1,
@@ -85,7 +85,7 @@ async fn wal_truncates_on_corruption_and_keeps_valid_ops() {
 
     // Now read_all should stop at corruption and truncate the file to the last good offset
     let before_len = std::fs::metadata(&wal_path).unwrap().len();
-    let mut wal = Wal::open_append(&wal_path).await.expect("reopen wal");
+    let mut wal = Wal::open(&wal_path).await.expect("reopen wal");
     let mut seen = Vec::new();
     wal.read_all(|op| seen.push(op)).await.expect("read_all");
     let after_len = std::fs::metadata(&wal_path).unwrap().len();
@@ -98,7 +98,7 @@ async fn wal_truncates_on_corruption_and_keeps_valid_ops() {
     );
 
     // Re-reading should still see exactly one op
-    let mut wal = Wal::open_append(&wal_path).await.expect("reopen wal 2");
+    let mut wal = Wal::open(&wal_path).await.expect("reopen wal 2");
     let mut seen2 = Vec::new();
     wal.read_all(|op| seen2.push(op)).await.expect("read_all 2");
     assert_eq!(seen2.len(), 1);
@@ -110,7 +110,7 @@ async fn wal_next_op_id_is_monotonic_after_recovery() {
     let wal_path = dir.path().join("wal_ids.log");
 
     // Write N ops
-    let mut wal = Wal::open_append(&wal_path).await.expect("open wal");
+    let mut wal = Wal::open(&wal_path).await.expect("open wal");
     let n = 3u64;
     for i in 0..n {
         let env = OpEnvelope {
@@ -127,7 +127,7 @@ async fn wal_next_op_id_is_monotonic_after_recovery() {
     drop(wal);
 
     // Recover and check next_op_id
-    let mut wal = Wal::open_append(&wal_path).await.expect("reopen wal");
+    let mut wal = Wal::open(&wal_path).await.expect("reopen wal");
     wal.read_all(|_| ()).await.expect("read_all");
     let next = wal.next_op_id();
     // After writing [0, n-1], next should be n

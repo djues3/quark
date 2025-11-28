@@ -1,4 +1,4 @@
-pub mod grpc;
+pub mod service;
 pub mod worker;
 
 #[derive(Debug, Clone)]

@@ -9,14 +9,15 @@ use path::normalize_path;
 use tracing::{debug, error, info, trace};
 use uuid::Uuid;
 
-type Result<T> = std::result::Result<T, FileError>;
-
+pub mod blocks;
 pub mod errors;
 pub mod inode;
-
 pub mod manager;
 mod path;
 pub mod wal;
+
+type Result<T> = std::result::Result<T, FileError>;
+
 #[derive(Debug)]
 pub struct FileSystem {
     /// Maps every `INodeId` to its corresponding `INode` data.

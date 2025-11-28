@@ -4,17 +4,16 @@ use crate::{
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
-use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
 pub struct CoordinatorService {
-    state: Arc<CoordinatorState>,
+    state: CoordinatorState,
 }
 
 impl CoordinatorService {
-    pub fn new(state: Arc<CoordinatorState>) -> Self {
+    pub fn new(state: CoordinatorState) -> Self {
         Self { state }
     }
 }
@@ -109,15 +108,37 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::RegisterWorkerResponse>, Status> {
         let inner = request.into_inner();
 
-        let (id, node_name) = self.state.insert_worker(inner.advertise_addr.clone());
-        info!(
-            "Registered worker: ({id},{node_name}) on address: {}",
-            inner.advertise_addr
-        );
-        Ok(Response::new(proto::RegisterWorkerResponse {
-            id,
-            node_name,
-        }))
+        match (inner.id, inner.name) {
+            // Do nothing - worker will be put into alive state when sending the next heartbeat
+            (Some(id), Some(name)) => {
+                info!("Worker ({id}, {name}) is re-registering");
+                Ok(Response::new(proto::RegisterWorkerResponse {
+                    id,
+                    node_name: name,
+                }))
+            }
+            // Add new worker to cluster
+            (None, None) => {
+                let (id, node_name) = self
+                    .state
+                    .cluster
+                    .insert_worker(inner.advertise_addr.clone());
+                info!(
+                    "Registered worker: ({id},{node_name}) on address: {}",
+                    inner.advertise_addr
+                );
+                Ok(Response::new(proto::RegisterWorkerResponse {
+                    id,
+                    node_name,
+                }))
+            }
+            _ => {
+                warn!("Worker sent invalid register worker request");
+                Err(Status::invalid_argument(
+                    "Must send both id and name to re-register",
+                ))
+            }
+        }
     }
 
     #[tracing::instrument(skip(self, request))]
@@ -129,7 +150,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
         debug!("Received heartbeat from ({id}, {name})");
 
-        match self.state.handle_heartbeat(id) {
+        match self.state.cluster.handle_heartbeat(id) {
             Ok(_) => Ok(Response::new(proto::HeartbeatResponse {})),
             Err(e) => Err(Status::unauthenticated(e.to_string())),
         }

@@ -21,9 +21,7 @@ impl FsManager {
             return Self { inner };
         }
         let wal_path = wal_path.unwrap();
-        let mut wal = Wal::open_append(wal_path)
-            .await
-            .expect("Failed to open WAL");
+        let mut wal = Wal::open(wal_path).await.expect("Failed to open WAL");
 
         // TODO: load snapshot
 

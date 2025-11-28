@@ -38,7 +38,6 @@ message DeleteRequest {
   bool recursive = 2;
 }
 
-//TODO: possibly add blocks to delete here
 message DeleteResponse {}
 
 message RenameRequest {
@@ -85,6 +84,8 @@ message AllocateBlocksResponse {}
 
 message RegisterWorkerRequest {
   string advertise_addr = 1;
+  optional uint64 id = 2;
+  optional string name = 3;
 }
 message RegisterWorkerResponse {
   fixed64 id = 1;
