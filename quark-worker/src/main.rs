@@ -7,12 +7,14 @@ use quark_core::proto::{
     HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
+use quark_core::tracing::grpc::send_trace;
 use quark_worker::service::*;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataValue;
+use tonic::service::InterceptorLayer;
 use tonic::{Request, transport::Server};
-use tracing::{debug_span, info, warn};
-use tracing_subscriber::EnvFilter;
+use tower::ServiceBuilder;
+use tracing::{Instrument, debug, info, warn};
 
 /// Worker for Quark
 #[derive(Parser)]
@@ -25,18 +27,19 @@ struct Args {
 
     #[arg(long, default_value = "[::1]:50000")]
     coordinator_addr: SocketAddr,
+
+    #[arg(long, default_value = "quark_worker")]
+    log_name: String,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
     let listener = TcpListener::bind(args.listen_addr).await?;
     let addr = listener.local_addr()?;
+
+    let _guard = quark_core::tracing::init_tracing_subscriber(args.log_name);
 
     let builder = opendal::services::Fs::default().root(&args.data_dir);
     let operator = Operator::new(builder)?.finish();
@@ -59,26 +62,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = inner.id;
 
     let name_token = MetadataValue::try_from(&name).expect("Name should be ASCII");
-    let id_token = MetadataValue::try_from(id).expect("numbers are valid ASCII");
+    let id_token = MetadataValue::from(id);
     tokio::spawn(async move {
-        let mut client = CoordinatorServiceClient::with_interceptor(
-            channel.clone(),
-            move |mut req: Request<()>| {
+        let channel = ServiceBuilder::new()
+            .layer(InterceptorLayer::new(send_trace))
+            .layer(InterceptorLayer::new(|mut req: Request<()>| {
                 let meta = req.metadata_mut();
                 meta.insert("x-worker-name", name_token.clone());
                 meta.insert("x-worker-id", id_token.clone());
                 Ok(req)
-            },
-        );
+            }))
+            .service(channel.clone());
+
+        let mut client = CoordinatorServiceClient::new(channel);
 
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let _guard = debug_span!("heartbeat-loop");
-            tracing::debug!("Sending heartbeat to coordinator...");
-            let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
-            if let Err(err) = res {
-                warn!("Error while sending heartbeat to coordinator: {err}")
+            async {
+                tracing::debug!("Sending heartbeat to coordinator...");
+                let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
+                if let Err(err) = res {
+                    warn!("Error while sending heartbeat to coordinator: {err}")
+                } else {
+                    debug!("Heartbeat ok")
+                }
             }
+            .instrument(tracing::info_span!("heartbeat"))
+            .await;
         }
     });
 

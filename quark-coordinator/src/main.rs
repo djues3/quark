@@ -1,7 +1,14 @@
+use opentelemetry_http::HeaderExtractor;
 use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
-use quark_core::proto::coordinator_service_server::CoordinatorServiceServer;
-use std::error::Error;
+use quark_core::{
+    proto::coordinator_service_server::CoordinatorServiceServer,
+    tracing::{accept_trace, record_trace_id},
+};
+use std::{error::Error, fmt::Debug};
+use tower_http::trace::TraceLayer;
+
 use tonic::transport::Server;
+use tower::ServiceBuilder;
 use tracing::info;
 
 // TODO: add config to coordinator
@@ -25,9 +32,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!("Quark coordinator listening on {addr}");
 
     Server::builder()
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_grpc().make_span_with(make_span))
+                .map_request(record_trace_id)
+                .map_request(accept_trace),
+        )
         .add_service(CoordinatorServiceServer::new(coordinator_service))
         .serve(addr)
         .await?;
 
     Ok(())
+}
+
+fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
+    let parent_context = opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderExtractor(request.headers()))
+    });
+
+    // Attach it as the current context BEFORE creating the span
+    let _guard = parent_context.attach();
+
+    tracing::info_span!("incoming request", trace_id = tracing::field::Empty)
 }

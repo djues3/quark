@@ -124,6 +124,12 @@ impl Registry {
     }
 }
 
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HeartbeatError {
     #[error("Worker ID {0} not found in registry")]

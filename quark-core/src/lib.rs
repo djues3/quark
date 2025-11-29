@@ -5,3 +5,5 @@ pub mod proto {
     tonic::include_proto!("coordinator");
 }
 pub mod tracing;
+
+pub mod error;

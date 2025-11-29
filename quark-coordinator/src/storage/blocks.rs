@@ -32,3 +32,9 @@ impl Manager {
         self.blocks.insert(BlockId(id), block_info);
     }
 }
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self::new()
+    }
+}

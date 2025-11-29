@@ -1,73 +1,99 @@
+use anyhow::bail;
+use clap::Parser;
 use colored::*;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-const WORKER_COUNT: usize = 3;
-const COLORS: [Color; WORKER_COUNT] = [Color::Magenta, Color::Green, Color::Red];
+const TEMP_DIR: &str = "/tmp/quark";
+const DEFAULT_WORKERS: u32 = 4;
+
+#[derive(Debug, Parser)]
+struct CliArgs {
+    /// Number of workers to start
+    #[arg(short, long, default_value_t = DEFAULT_WORKERS)]
+    workers: u32,
+
+    /// Use release builds
+    #[arg(long)]
+    release: bool,
+}
+
+struct ProcessConfig {
+    name: String,
+    bin_name: &'static str,
+    args: Vec<String>,
+    color: Color,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if std::path::Path::new("/tmp/quark").exists() {
-        let _ = std::fs::remove_dir_all("/tmp/quark");
+    let args = CliArgs::parse();
+
+    let _ = std::fs::remove_dir_all(TEMP_DIR);
+
+    // Pre-build binaries to avoid cargo lock contention during startup
+    println!("{}", "Building binaries...".bold().yellow());
+    let mut build_args = vec![
+        "build",
+        "--bin",
+        "quark-coordinator",
+        "--bin",
+        "quark-worker",
+    ];
+    if args.release {
+        build_args.push("--release");
     }
 
-    // 1. Pre-build binaries to avoid cargo lock contention during startup
-    println!("{}", "Building binaries...".bold().yellow());
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--bin",
-            "quark-coordinator",
-            "--bin",
-            "quark-worker",
-        ])
-        .status()
-        .await?;
+    let status = Command::new("cargo").args(build_args).status().await?;
 
     if !status.success() {
-        eprintln!("Build failed");
-        return Ok(());
+        bail!("Build failed");
     }
 
     println!("{}", "Starting Cluster...".bold().green());
 
-    // Channel for log messages: (Process Name, Log Line, Color)
-    let (tx, mut rx) = mpsc::channel::<(String, String, Color)>(100);
+    // Build process configurations
+    let mut processes = vec![ProcessConfig {
+        name: "COORDINATOR".into(),
+        bin_name: "quark-coordinator",
+        args: vec![],
+        color: Color::Cyan,
+    }];
 
-    // 2. Start Coordinator
-    spawn_process(
-        "COORDINATOR",
-        "quark-coordinator",
-        vec![], // Add args if needed
-        Color::Cyan,
-        tx.clone(),
-    );
-
-    // Wait for coordinator to be ready (naive sleep, better to check for "Listening" log)
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-    // 3. Start Workers
-    for i in 1..=WORKER_COUNT {
-        spawn_process(
-            &format!("WORKER-{}   ", i),
-            "quark-worker",
-            vec![
-                "--listen-addr".to_string(),
-                "127.0.0.1:0".to_string(),
-                "--data-dir".to_string(),
-                format!("/tmp/quark/node_{}", i),
+    for i in 1..=args.workers {
+        processes.push(ProcessConfig {
+            name: format!("WORKER-{i}"),
+            bin_name: "quark-worker",
+            args: vec![
+                "--listen-addr".into(),
+                "127.0.0.1:0".into(),
+                "--data-dir".into(),
+                format!("{TEMP_DIR}/node_{i}"),
+                "--log-name".into(),
+                format!("quark-worker-{i}"),
             ],
-            COLORS[i - 1],
-            tx.clone(),
-        );
+            color: worker_color(i),
+        });
     }
 
-    // Drop our sender so the channel closes when all children die (optional)
+    let name_width = processes.iter().map(|p| p.name.len()).max().unwrap_or(0);
+
+    let (tx, mut rx) = mpsc::channel::<(String, String, Color)>(400);
+
+    let profile = if args.release { "release" } else { "debug" };
+
+    spawn_process(&processes[0], name_width, tx.clone(), profile);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    // Start workers
+    for process in &processes[1..] {
+        spawn_process(process, name_width, tx.clone(), profile);
+    }
+
     drop(tx);
 
-    // 4. Log Loop
     while let Some((name, line, color)) = rx.recv().await {
         println!("{} | {}", name.color(color).bold(), line);
     }
@@ -76,34 +102,31 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn spawn_process(
-    name: &str,
-    bin_name: &str,
-    args: Vec<String>,
-    color: Color,
+    config: &ProcessConfig,
+    name_width: usize,
     tx: mpsc::Sender<(String, String, Color)>,
+    profile: &str,
 ) {
-    let name = name.to_string();
-    let bin_name = bin_name.to_string();
+    let name = format!("{:width$}", config.name, width = name_width);
+    let bin_name = format!("target/{profile}/{}", config.bin_name);
+    let args = config.args.clone();
+    let color = config.color;
 
     tokio::spawn(async move {
-        // IMPORTANT: kill_on_drop(true) ensures that if this task is cancelled
-        // (e.g. main panics or we implement Ctrl+C handling), the child process dies.
-        let mut cmd = Command::new("cargo");
-        cmd.arg("run")
-            .arg("--quiet") // Don't print "Running `target/...`"
-            .arg("--bin")
-            .arg(&bin_name)
-            .arg("--")
-            .args(args)
+        let mut child = match Command::new(&bin_name)
+            .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env("RUST_LOG", "quark_coordinator=debug,quark_worker=debug")
-            .kill_on_drop(true);
-
-        let mut child = match cmd.spawn() {
+            .env(
+                "RUST_LOG",
+                "quark_coordinator=debug,quark_worker=debug,quark_core=debug,info",
+            )
+            .kill_on_drop(true)
+            .spawn()
+        {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("Failed to spawn {}: {}", name, e);
+                eprintln!("Failed to spawn {}: {e}", name.trim());
                 return;
             }
         };
@@ -111,32 +134,40 @@ fn spawn_process(
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
 
-        // Stream STDOUT
-        let tx_out = tx.clone();
-        let name_out = name.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx_out.send((name_out.clone(), line, color)).await;
-            }
-        });
-
-        // Stream STDERR (Red text)
-        let tx_err = tx.clone();
-        let name_err = name.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx_err.send((name_err.clone(), line, Color::Red)).await;
-            }
-        });
+        stream_output(stdout, name.clone(), color, tx.clone());
+        stream_output(stderr, name.clone(), Color::Red, tx.clone());
 
         let _ = child.wait().await;
-
-        let _ = tx
-            .send((name, "Process exited".to_string(), Color::Red))
-            .await;
+        let _ = tx.send((name, "Process exited".into(), Color::Red)).await;
     });
+}
+
+fn stream_output<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    name: String,
+    color: Color,
+    tx: mpsc::Sender<(String, String, Color)>,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = tx.send((name.clone(), line, color)).await;
+        }
+    });
+}
+
+fn worker_color(index: u32) -> Color {
+    const COLORS: &[Color] = &[
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::BrightGreen,
+        Color::BrightYellow,
+        Color::BrightBlue,
+        Color::BrightMagenta,
+        Color::BrightCyan,
+        Color::BrightWhite,
+    ];
+    COLORS[(index as usize - 1) % COLORS.len()]
 }

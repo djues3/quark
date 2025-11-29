@@ -2,11 +2,16 @@ use opentelemetry::{KeyValue, global, trace::TracerProvider as _};
 use opentelemetry_sdk::{
     Resource,
     metrics::{MeterProviderBuilder, PeriodicReader, SdkMeterProvider},
+    propagation::TraceContextPropagator,
     trace::{RandomIdGenerator, Sampler, SdkTracerProvider},
 };
 use opentelemetry_semantic_conventions::{SCHEMA_URL, attribute::SERVICE_VERSION};
+
+mod otel;
+
+pub use otel::*;
 use tracing_opentelemetry::{MetricsLayer, OpenTelemetryLayer};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{filter::EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 // Create a Resource that captures information about the entity for which telemetry is recorded.
 fn resource(service_name: String) -> Resource {
@@ -50,6 +55,7 @@ fn init_meter_provider(service_name: String) -> SdkMeterProvider {
 fn init_tracer_provider(service_name: String) -> SdkTracerProvider {
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
+        // TODO: make OTLP endpoint configurable
         .build()
         .unwrap();
 
@@ -72,15 +78,17 @@ pub fn init_tracing_subscriber(service_name: String) -> OtelGuard {
 
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
     tracing_subscriber::registry()
         // The global level filter prevents the exporter network stack
-        // from reentering the globally installed OpenTelemetryLayer with
+        // from reentering the globally installed OpenTelemetryLayer
         // its own spans while exporting, as the libraries should not use
         // tracing levels below DEBUG. If the OpenTelemetry layer needs to
         // trace spans and events with higher verbosity levels, consider using
         // per-layer filtering to target the telemetry layer specifically,
         // e.g. by target matching.
-        .with(tracing_subscriber::filter::EnvFilter::from_default_env())
+        .with(EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer())
         .with(MetricsLayer::new(meter_provider.clone()))
         .with(OpenTelemetryLayer::new(tracer))
@@ -92,6 +100,7 @@ pub fn init_tracing_subscriber(service_name: String) -> OtelGuard {
     }
 }
 
+#[must_use = "OtelGuard doesn't send traces and metrics if not used"]
 pub struct OtelGuard {
     tracer_provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,

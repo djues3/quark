@@ -25,6 +25,8 @@ opentelemetry-semantic-conventions = "0.31.0"
 tracing-core = "0.1.34"
 opentelemetry-otlp = { version = "0.31.0", default-features = false, features = ["grpc-tonic", "trace", "metrics"] }
 opentelemetry-stdout = "0.31.0"
+opentelemetry-http = "0.31.0"
+http = "1.4.0"
 
 [build-dependencies]
 tonic-prost-build = "*"
