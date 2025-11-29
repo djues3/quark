@@ -2,13 +2,14 @@ use std::{net::SocketAddr, time::Duration};
 
 use clap::Parser;
 use opendal::Operator;
-use quark_core::net::{TcpListener, connect_grpc};
+use quark_core::net::connect_grpc;
 use quark_core::proto::{
     HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
 use quark_core::tracing::grpc::send_trace;
 use quark_worker::service::*;
+use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataValue;
 use tonic::service::InterceptorLayer;
