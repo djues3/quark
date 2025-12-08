@@ -44,7 +44,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Returns a new worker registy
+    /// Returns a new worker registry
     pub fn new() -> Self {
         Registry {
             workers: DashMap::new(),

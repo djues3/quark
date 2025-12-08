@@ -15,6 +15,7 @@ pub mod inode;
 pub mod manager;
 mod path;
 pub mod wal;
+pub mod lease;
 
 type Result<T> = std::result::Result<T, FileError>;
 

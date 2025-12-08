@@ -1,5 +1,5 @@
 use crate::storage::manager::FsManager;
-use crate::storage::{FileSystem, blocks};
+use crate::storage::{FileSystem, blocks, lease};
 use std::{hash::Hash, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -18,6 +18,9 @@ pub struct BlockId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkerId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(pub Uuid);
+
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorConfig {
     pub default_replication_factor: u8,
@@ -33,9 +36,9 @@ pub struct CoordinatorConfig {
 #[derive(Debug, Clone)]
 pub struct CoordinatorState {
     pub fs: Arc<FsManager>,
+    pub leases: Arc<lease::LeaseManager>,
     pub cluster: Arc<cluster::Registry>,
     pub blocks: Arc<blocks::Manager>,
-    /// Maps every `BlockId` to its metadata, including its locations.
     pub config: CoordinatorConfig,
 }
 
@@ -44,6 +47,7 @@ impl CoordinatorState {
     pub async fn new(config: CoordinatorConfig) -> Self {
         Self {
             fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
+            leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
             blocks: Arc::new(blocks::Manager::new()),
             config,
