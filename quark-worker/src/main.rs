@@ -80,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             async {
-                tracing::debug!("Sending heartbeat to coordinator...");
+                debug!("Sending heartbeat to coordinator...");
                 let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
                 if let Err(err) = res {
                     warn!("Error while sending heartbeat to coordinator: {err}")

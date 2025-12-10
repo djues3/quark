@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 quark-core = { version = "*", path = "../quark-core" }
+quark-client = { version = "*", path = "../quark-client" }
 tokio = { version = "1.47.1", features = ["full"] }
 tonic = { version = "0.14.2", features = ["channel"] }
 tracing = "0.1.41"

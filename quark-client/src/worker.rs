@@ -1,0 +1,225 @@
+//! High-level worker client wrapper for block operations.
+
+use bytes::Bytes;
+use crate::error::{ClientError, Result};
+use quark_core::proto::worker_service_client::WorkerServiceClient;
+use quark_core::proto::{BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
+use sha2::{Digest, Sha256};
+use tokio_stream::StreamExt;
+use tonic::transport::Channel;
+use tracing::{debug, instrument};
+
+/// Default chunk size for block uploads (256KB).
+pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
+/// High-level client for communicating with Quark workers.
+///
+/// Used for uploading and downloading data blocks.
+#[derive(Debug, Clone)]
+pub struct WorkerClient {
+    inner: WorkerServiceClient<Channel>,
+    addr: String,
+}
+
+impl WorkerClient {
+    /// Connect to a worker at the given address.
+    ///
+    #[instrument]
+    pub async fn connect(addr: impl Into<String> + std::fmt::Debug) -> Result<Self> {
+        let addr = addr.into();
+        debug!(addr = %addr, "Connecting to worker");
+        let channel = quark_core::net::connect_grpc(addr.clone()).await?;
+        Ok(Self {
+            inner: WorkerServiceClient::new(channel),
+            addr,
+        })
+    }
+
+    /// Create a new client from an existing channel.
+    pub fn from_channel(channel: Channel, addr: String) -> Self {
+        Self {
+            inner: WorkerServiceClient::new(channel),
+            addr,
+        }
+    }
+
+    /// Returns the worker address this client is connected to.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// Upload a block to the worker.
+    ///
+    /// # Arguments
+    /// * `block_id` - Unique identifier for the block
+    /// * `data` - The block data to upload
+    /// * `chunk_size` - Size of chunks to stream (defaults to 256KB)
+    ///
+    /// # Returns
+    /// The upload response containing the block ID and total size.
+    #[instrument(skip(self, data))]
+    pub async fn upload_block(
+        &mut self,
+        block_id:  u64,
+        data: Bytes,
+        chunk_size: Option<usize>,
+    ) -> Result<UploadBlockResponse> {
+        let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+        let total_size = data.len();
+
+        debug!(
+            block_id,
+            total_size,
+            chunk_size,
+            "Uploading block"
+        );
+
+        let requests = self.create_upload_stream(block_id, data, chunk_size);
+        let response = self.inner.upload_block(requests).await?.into_inner();
+
+        debug!(
+            block_id,
+            size = response.size,
+            "Block upload complete"
+        );
+
+        Ok(response)
+    }
+
+    /// Upload a block from an async reader (e.g., file).
+    ///
+    /// # Arguments
+    /// * `block_id` - Unique identifier for the block
+    /// * `reader` - Async reader to stream data from
+    /// * `chunk_size` - Size of chunks to stream (defaults to 256KB)
+    #[instrument(skip(self, reader))]
+    pub async fn upload_block_from_reader<R>(
+        &mut self,
+        block_id: u64,
+        mut reader: R,
+        chunk_size: Option<usize>,
+    ) -> Result<UploadBlockResponse>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+
+        debug!(
+            block_id,
+            chunk_size,
+            "Uploading block from reader"
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+
+        tx.send(UploadBlockRequest {
+            content: Some(quark_core::proto::upload_block_request::Content::Metadata(
+                BlockMetadata {
+                    block_id
+                },
+            )),
+        })
+        .await
+        .map_err(|_| ClientError::Io(std::io::Error::other("channel closed")))?;
+
+        let tx_clone = tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; chunk_size];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => break, // EOF
+                    Ok(n) => {
+                        let chunk_data = buf[..n].to_vec();
+                        let checksum = compute_checksum(&chunk_data);
+                        let request = UploadBlockRequest {
+                            content: Some(
+                                quark_core::proto::upload_block_request::Content::Chunk(DataChunk {
+                                    data: chunk_data,
+                                    checksum,
+                                }),
+                            ),
+                        };
+                        if tx_clone.send(request).await.is_err() {
+                            tracing::error!(
+                                block_id,
+                                "Failed to send chunk"
+                            );
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            block_id,
+                            error = %e,
+                            "Error reading from source"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let response = self.inner.upload_block(stream).await?.into_inner();
+
+        debug!(
+            block_id,
+            size = response.size,
+            "Block upload from reader complete"
+        );
+
+        Ok(response)
+    }
+
+    /// Create a stream of upload requests from data.
+    fn create_upload_stream(
+        &self,
+        block_id: u64,
+        data: Bytes,
+        chunk_size: usize,
+    ) -> impl tokio_stream::Stream<Item = UploadBlockRequest> + use<> {
+        let metadata = UploadBlockRequest {
+            content: Some(quark_core::proto::upload_block_request::Content::Metadata(
+                BlockMetadata {
+                    block_id,
+                },
+            )),
+        };
+
+        let chunks = data
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let checksum = compute_checksum(chunk);
+                UploadBlockRequest {
+                    content: Some(quark_core::proto::upload_block_request::Content::Chunk(
+                        DataChunk {
+                            data: chunk.to_vec(),
+                            checksum,
+                        },
+                    )),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        tokio_stream::once(metadata).chain(tokio_stream::iter(chunks))
+    }
+
+    // TODO: Add these methods once the worker proto is extended:
+    //
+    // /// Download a block from the worker.
+    // pub async fn download_block(&mut self, block_id: &[u8]) -> Result<Vec<u8>>
+    //
+    // /// Stream download a block to a writer.
+    // pub async fn download_block_to_writer<W>(&mut self, block_id: &[u8], writer: W) -> Result<u64>
+    // where W: tokio::io::AsyncWrite + Unpin
+}
+
+/// Compute SHA-256 checksum of data.
+fn compute_checksum(data: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().to_vec()
+}
+

@@ -1,10 +1,6 @@
 use clap::Subcommand;
-use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
+use quark_client::{ClientIdentity, CoordinatorClient};
 use quark_core::proto::i_node::Info;
-use quark_core::proto::{
-    CreateDirectoryRequest, CreateFileRequest, DeleteRequest, ListDirectoryRequest, RenameRequest,
-    StatRequest,
-};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Fs {
@@ -42,45 +38,30 @@ pub(crate) enum Fs {
 
 impl Fs {
     pub async fn handle(self) -> anyhow::Result<()> {
-        // TODO: allow specifying addresses
-        let endpoint = quark_core::net::connect_grpc("http://[::1]:50000".into()).await?;
-        let mut rpc = CoordinatorServiceClient::new(endpoint);
+        // TODO: allow specifying addresses and identity
+        let identity = ClientIdentity::new_client(std::process::id() as u64);
+        let mut client =
+            CoordinatorClient::connect("http://[::1]:50000", identity).await?;
+
         match self {
             Fs::CreateFile { path } => {
-                rpc.create_file(CreateFileRequest { path: path.clone() })
-                    .await?;
+                client.create_file(&path).await?;
                 println!("File created at path: {path}");
             }
             Fs::Mkdir { path } => {
-                rpc.create_directory(CreateDirectoryRequest { path: path.clone() })
-                    .await?;
+                client.create_directory(&path).await?;
                 println!("Directory created at path: {path}");
             }
             Fs::Delete { path, recursive } => {
-                let p = path.clone();
-                rpc.delete(DeleteRequest {
-                    path: path.clone(),
-                    recursive,
-                })
-                .await?;
-                println!("Deleted: {p}");
+                client.delete(&path, recursive).await?;
+                println!("Deleted: {path}");
             }
             Fs::Move { from, to } => {
-                let f = from.clone();
-                let t = to.clone();
-                rpc.rename(RenameRequest {
-                    from_path: from,
-                    to_path: to,
-                })
-                .await?;
-                println!("File moved from {f} to {t}");
+                client.rename(&from, &to).await?;
+                println!("File moved from {from} to {to}");
             }
             Fs::Stat { path } => {
-                let res = rpc
-                    .stat(StatRequest { path: path.clone() })
-                    .await?
-                    .into_inner();
-                let inode = res.inode.unwrap();
+                let inode = client.stat(&path).await?;
                 match inode.info.unwrap() {
                     Info::FileInfo(info) => {
                         let blocks = info.block_count;
@@ -93,12 +74,8 @@ impl Fs {
                 }
             }
             Fs::List { path } => {
-                let res = rpc
-                    .list_directory(ListDirectoryRequest { path })
-                    .await?
-                    .into_inner();
+                let mut inodes = client.list_directory(&path).await?;
                 // since `ls` doesn't sort the files, we sort them here
-                let mut inodes = res.inode.into_iter().collect::<Vec<_>>();
                 inodes.sort_by(|a, b| {
                     match (a.is_directory, b.is_directory) {
                         (true, false) => return std::cmp::Ordering::Less,

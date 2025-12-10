@@ -23,11 +23,12 @@ async fn main() -> anyhow::Result<()> {
         .with_thread_names(true)
         .with_max_level(tracing::Level::INFO)
         .init();
+    
     let args = CliArgs::parse();
     let result = match args {
         CliArgs::Fs(fs) => fs.handle().await,
-        CliArgs::Get { remote, local } => upload::get(remote, local).await,
-        CliArgs::Put { remote, local } => upload::put(remote, local).await,
+        CliArgs::Get { remote, local } => upload::get(local, remote).await,
+        CliArgs::Put { remote, local } => upload::put(local, remote).await,
     };
 
     if let Err(e) = result {

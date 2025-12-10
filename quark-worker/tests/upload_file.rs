@@ -65,23 +65,23 @@ async fn test_upload_block_success() {
     let (mut client, _, fs) = setup_test_env().await;
 
     // --- Prepare Data ---
-    let block_id: String = String::from("successful-upload-test");
+    let block_id = 0;
     let chunk1_data = b"Hello, ".to_vec();
     let chunk2_data = b"World!".to_vec();
     let full_content = [chunk1_data.clone(), chunk2_data.clone()].concat();
     let requests = vec![
-        proto::UploadBlockRequest {
+        UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id: block_id.as_bytes().to_vec(),
+                block_id
             })),
         },
-        proto::UploadBlockRequest {
+        UploadBlockRequest {
             content: Some(Content::Chunk(proto::DataChunk {
                 checksum: Sha256::digest(&chunk1_data).to_vec(),
                 data: chunk1_data,
             })),
         },
-        proto::UploadBlockRequest {
+        UploadBlockRequest {
             content: Some(Content::Chunk(proto::DataChunk {
                 checksum: Sha256::digest(&chunk2_data).to_vec(),
                 data: chunk2_data,
@@ -98,11 +98,11 @@ async fn test_upload_block_success() {
     let response = response.into_inner();
 
     // --- Assert Response ---
-    assert_eq!(response.block_id, block_id.as_bytes());
+    assert_eq!(response.block_id, block_id);
     assert_eq!(response.size, full_content.len() as u64);
 
     // --- Assert Side-Effect (Data was actually written) ---
-    let written_data = fs.read(&block_id).await.unwrap();
+    let written_data = fs.read(&block_id.to_string()).await.unwrap();
 
     assert_eq!(written_data.to_vec(), full_content);
 }
@@ -112,13 +112,13 @@ async fn test_upload_block_checksum_mismatch() {
     // --- Setup ---
     let (mut client, _, fs) = setup_test_env().await;
 
-    let block_id = String::from("checksum-fail-test");
+    let block_id = 0;
 
     // --- Prepare Data ---
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id: block_id.as_bytes().to_vec(),
+                block_id
             })),
         },
         UploadBlockRequest {
@@ -135,7 +135,7 @@ async fn test_upload_block_checksum_mismatch() {
     let result = client.upload_block(Request::new(request_stream)).await;
 
     let status = result.as_ref().err().unwrap();
-    let data = fs.read(&block_id).await;
+    let data = fs.read(&block_id.to_string()).await;
 
     // --- Assert ---
     assert!(result.is_err());

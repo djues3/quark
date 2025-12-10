@@ -121,6 +121,11 @@ impl FsManager {
     pub async fn stat(&self, path: impl AsRef<Path>) -> Result<DirectoryEntry, FileError> {
         self.inner.read().await.fs.stat(path)
     }
+
+    #[inline]
+    pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
+        self.stat(path).await.is_ok()
+    }
 }
 
 async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {

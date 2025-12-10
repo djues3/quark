@@ -41,8 +41,8 @@ pub struct WorkerService {
 impl proto::worker_service_server::WorkerService for WorkerService {
     async fn upload_block(
         &self,
-        request: tonic::Request<tonic::Streaming<proto::UploadBlockRequest>>,
-    ) -> Result<tonic::Response<proto::UploadBlockResponse>, tonic::Status> {
+        request: tonic::Request<Streaming<proto::UploadBlockRequest>>,
+    ) -> Result<tonic::Response<UploadBlockResponse>, tonic::Status> {
         let span = info_span!("Upload block request");
         let _guard = span.enter();
 
@@ -99,10 +99,10 @@ impl WorkerService {
             }
         }
         info!(block_id = %block_id, part_file = %part_file, total_size, "Block upload finished, commiting file.");
-        self.fs.rename(&part_file, &block_id).await?;
+        self.fs.rename(&part_file, &format!("{block_id}")).await?;
 
-        Ok(proto::UploadBlockResponse {
-            block_id: block_id.into(),
+        Ok(UploadBlockResponse {
+            block_id,
             size: total_size,
         })
     }
@@ -110,11 +110,11 @@ impl WorkerService {
     async fn handle_metadata(
         &self,
         stream: &mut Streaming<proto::UploadBlockRequest>,
-    ) -> Result<String, UploadError> {
+    ) -> Result<u64, UploadError> {
         let first = stream.next().await.ok_or(UploadError::NoInitialMessage)??;
         match first.content {
             Some(proto::upload_block_request::Content::Metadata(meta)) => {
-                Ok(String::from_utf8(meta.block_id)?)
+                Ok(meta.block_id)
             }
             Some(_) => Err(UploadError::InvalidFirstMessage),
             None => Err(UploadError::NoInitialMessage),

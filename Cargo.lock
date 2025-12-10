@@ -1332,11 +1332,27 @@ dependencies = [
  "anyhow",
  "clap",
  "colored",
+ "quark-client",
  "quark-core",
  "tokio",
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "quark-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "quark-core",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
