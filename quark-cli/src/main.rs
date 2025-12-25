@@ -1,6 +1,7 @@
 use clap::Parser;
 use cmds::{fs, upload};
 use tonic::Status;
+use tracing_subscriber::EnvFilter;
 
 mod cmds;
 #[derive(Debug, Parser)]
@@ -19,9 +20,7 @@ enum CliArgs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .pretty()
-        .with_thread_names(true)
-        .with_max_level(tracing::Level::INFO)
+        .with_env_filter(EnvFilter::from_default_env())
         .init();
     
     let args = CliArgs::parse();

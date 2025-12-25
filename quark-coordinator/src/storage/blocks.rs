@@ -25,11 +25,13 @@ impl Manager {
         }
     }
 
-    pub fn allocate_block(&self, block_info: BlockInfo) {
+    pub fn allocate_block(&self, block_info: BlockInfo) -> BlockId {
         let id = self
             .next_block_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.blocks.insert(BlockId(id), block_info);
+        let block_id = BlockId(id);
+        self.blocks.insert(block_id, block_info);
+        block_id
     }
 }
 

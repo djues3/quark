@@ -16,11 +16,10 @@ pub struct FsManager {
 
 impl FsManager {
     pub async fn new(mut fs: FileSystem, wal_path: Option<impl AsRef<Path>>) -> Self {
-        if wal_path.is_none() {
+        let Some(wal_path) = wal_path else {
             let inner = RwLock::new(inner::Inner { fs, wal: None });
             return Self { inner };
-        }
-        let wal_path = wal_path.unwrap();
+        };
         let mut wal = Wal::open(wal_path).await.expect("Failed to open WAL");
 
         // TODO: load snapshot
@@ -88,7 +87,6 @@ impl FsManager {
 
         inner.fs.rename(from, to)
     }
-    #[inline]
     pub async fn mv(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), FileError> {
         self.rename(from, to).await
     }
@@ -122,13 +120,66 @@ impl FsManager {
         self.inner.read().await.fs.stat(path)
     }
 
-    #[inline]
+    pub async fn allocate_blocks(
+        &self,
+        file_id: INodeId,
+        blocks: Vec<BlockId>,
+    ) -> Result<(), FileError> {
+        let (id_high, id_low) = file_id.0.as_u64_pair();
+        let block_ids = blocks.iter().map(|b| b.0).collect();
+
+        let mut inner = self.inner.write().await;
+
+        inner
+            .append_to_wal(Op::AllocateBlocks(wal::AllocateBlocks {
+                id_high,
+                id_low,
+                block_ids,
+            }))
+            .await?;
+
+        inner.fs.allocate_blocks_to_id(file_id, blocks)
+    }
+
+    pub async fn complete_file(&self, file_id: INodeId) -> Result<(), FileError> {
+        let (id_high, id_low) = file_id.0.as_u64_pair();
+
+        let mut inner = self.inner.write().await;
+
+        inner
+            .append_to_wal(Op::CompleteFile(wal::CompleteFile { id_high, id_low }))
+            .await?;
+
+        // For now, complete_file is a no-op on the FileSystem state itself,
+        // but we might want to check if the file exists.
+        inner
+            .fs
+            .namespace
+            .get(&file_id)
+            .ok_or(FileError::NotFound)?;
+
+        Ok(())
+    }
+
+    pub async fn fail_file(&self, file_id: INodeId) -> Result<(), FileError> {
+        let (id_high, id_low) = file_id.0.as_u64_pair();
+        let mut inner = self.inner.write().await;
+
+        // don't keep dead files alive if replay happens
+        inner
+            .append_to_wal(Op::FailFile(wal::FailFile { id_high, id_low }))
+            .await?;
+
+        inner.fs.delete_by_id(file_id)
+    }
+
     pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
         self.stat(path).await.is_ok()
     }
 }
 
 async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
+    // TODO: remove expect calls
     wal.read_all(|op| match op.op.expect("OpEnvelope should have an op") {
         Op::CreateFile(create_file) => {
             fs.create_file(create_file.path.clone())
@@ -144,6 +195,21 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
         Op::Delete(delete) => {
             fs.delete(delete.path, delete.recursive)
                 .expect("Failed to delete");
+        }
+        Op::AllocateBlocks(alloc) => {
+            let id = INodeId(uuid::Uuid::from_u64_pair(alloc.id_high, alloc.id_low));
+            let blocks = alloc.block_ids.into_iter().map(BlockId).collect::<Vec<_>>();
+            fs.allocate_blocks_to_id(id, blocks)
+                .expect("Failed to allocate blocks during replay");
+        }
+        Op::CompleteFile(complete) => {
+            let id = INodeId(uuid::Uuid::from_u64_pair(complete.id_high, complete.id_low));
+            fs.namespace.get(&id).expect("File not found during replay");
+        }
+        Op::FailFile(fail) => {
+            let id = INodeId(uuid::Uuid::from_u64_pair(fail.id_high, fail.id_low));
+            fs.delete_by_id(id)
+                .expect("Failed to delete file during replay");
         }
     })
     .await
@@ -186,5 +252,3 @@ mod inner {
         }
     }
 }
-
-mod tests {}

@@ -90,6 +90,11 @@ impl BlockWriter {
         Self::new(BlockWriterConfig::default(), identity).await
     }
 
+    /// Returns a reference to the coordinator client.
+    pub fn coordinator(&self) -> &CoordinatorClient {
+        &self.coordinator
+    }
+
     /// Upload a local file to the given remote path.
     ///
     /// # Arguments
@@ -121,16 +126,13 @@ impl BlockWriter {
         let num_blocks = file_size.div_ceil(self.config.block_size);
         debug!(num_blocks, "Blocks needed for file");
 
-        // For now, we'll upload blocks sequentially
-        // TODO: Once AllocateBlocks is implemented, we'll:
-        // 1. Call allocate_blocks to get block IDs and worker targets
-        // 2. Stream each block to the assigned workers
-        // 3. Call complete_file when done
+        let allocation = self
+            .coordinator
+            .allocate_blocks(file_id.clone(), num_blocks as u32)
+            .await?;
 
         let mut bytes_written = 0;
-        for block_idx in 0..num_blocks.max(1) {
-            let block_id = format!("{}-block-{}", uuid::Uuid::now_v7(), block_idx);
-
+        for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
             let bytes_remaining = file_size.saturating_sub(bytes_written);
             let block_size = bytes_remaining.min(self.config.block_size);
             let mut block_data = vec![0u8; block_size];
@@ -138,19 +140,47 @@ impl BlockWriter {
 
             debug!(
                 block_idx,
-                block_id = %block_id,
+                block_id = allocated_block.block_id,
                 block_size,
                 "Uploading block"
             );
 
-            // TODO: Get actual worker address from AllocateBlocks response
-            warn!(
-                block_id = %block_id,
-                "Block allocation not yet implemented - block upload skipped"
-            );
+            if let Some(worker_info) = allocated_block.workers.first() {
+                let rest = allocated_block
+                    .workers
+                    .iter()
+                    .skip(1)
+                    .map(|w| w.advertise_addr.to_string())
+                    .collect::<Vec<_>>();
+                if let Err(e) = self.upload_block_to_worker(
+                    allocated_block.block_id,
+                    Bytes::from(block_data),
+                    &worker_info.advertise_addr,
+                    rest,
+                )
+                .await {
+                    warn!(block_id = allocated_block.block_id, error = %e, "Failed to upload block, failing file");
+                    self.coordinator.fail_file(file_id.clone()).await?;
+                    return Err(e);
+                }
+            } else {
+                warn!(
+                    block_id = allocated_block.block_id,
+                    worker_info = allocated_block
+                        .workers
+                        .iter()
+                        .map(|w| w.advertise_addr.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "No workers assigned for block",
+                );
+                continue;
+            }
 
             bytes_written += block_size;
         }
+
+        self.coordinator.complete_file(file_id.clone()).await?;
 
         info!(
             remote = %remote_path,
@@ -183,25 +213,48 @@ impl BlockWriter {
         // Calculate blocks
         let num_blocks = data_size.div_ceil(self.config.block_size);
 
-        for block_idx in 0..num_blocks.max(1) {
+        // 1. Allocate blocks
+        let allocation = self
+            .coordinator
+            .allocate_blocks(file_id.clone(), num_blocks as u32)
+            .await?;
+
+        for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
             let start = block_idx * self.config.block_size;
             let end = (start + self.config.block_size).min(data_size);
             let block_data = data[start..end].to_vec();
-            let block_id = format!("{}-block-{}", uuid::Uuid::now_v7(), block_idx);
 
             debug!(
                 block_idx,
-                block_id = %block_id,
+                block_id = allocated_block.block_id,
                 block_size = block_data.len(),
                 "Uploading block"
             );
 
-            // TODO: Get actual worker address from AllocateBlocks
-            warn!(
-                block_id = %block_id,
-                "Block allocation not yet implemented - block upload skipped"
-            );
+            if let Some(worker_info) = allocated_block.workers.first() {
+                let rest = allocated_block
+                    .workers
+                    .iter()
+                    .skip(1)
+                    .map(|w| w.advertise_addr.clone())
+                    .collect::<Vec<_>>();
+                self.upload_block_to_worker(
+                    allocated_block.block_id,
+                    Bytes::from(block_data),
+                    &worker_info.advertise_addr,
+                    rest,
+                )
+                .await?;
+            } else {
+                warn!(
+                    block_id = allocated_block.block_id,
+                    "No workers assigned for block"
+                );
+            }
         }
+
+        // 2. Complete file
+        self.coordinator.complete_file(file_id.clone()).await?;
 
         info!(remote = %remote_path, "Data upload complete");
         Ok(file_id)
@@ -217,15 +270,17 @@ impl BlockWriter {
         block_id: u64,
         data: Bytes,
         worker_addr: impl Into<String> + std::fmt::Debug,
+        pipeline: Vec<String>,
     ) -> Result<u64> {
         let worker_addr = worker_addr.into();
+        info!(block_id, worker_addr = %worker_addr, "Uploading block to worker");
 
         let chunk_size = self.config.chunk_size;
-        // Get or create worker client
+
         let client = self.get_or_connect_worker(&worker_addr).await?;
 
         let response = client
-            .upload_block(block_id, data, Some(chunk_size))
+            .upload_block(block_id, data, Some(chunk_size), pipeline)
             .await?;
 
         Ok(response.size)

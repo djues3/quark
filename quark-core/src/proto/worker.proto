@@ -16,6 +16,7 @@ message UploadBlockRequest {
 
 message BlockMetadata {
   uint64 block_id = 1;
+  repeated string pipeline = 2;
 }
 
 message DataChunk {

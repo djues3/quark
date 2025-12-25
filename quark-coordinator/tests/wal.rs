@@ -158,3 +158,41 @@ async fn fsmanager_replays_wal_on_startup() {
     assert!(names.contains(&"g".to_string()));
     assert!(!names.contains(&"f".to_string()));
 }
+
+#[tokio::test]
+async fn wal_roundtrip_allocate_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal_blocks.log");
+
+    let mut wal = Wal::open(&wal_path).await.expect("open wal");
+    let file_id = uuid::Uuid::now_v7();
+    let (id_high, id_low) = file_id.as_u64_pair();
+    let block_ids = vec![1, 2, 3];
+
+    let op = OpEnvelope {
+        op_id: wal.next_op_id(),
+        timestamp_ms: 1,
+        op: Some(Op::AllocateBlocks(
+            quark_coordinator::storage::wal::AllocateBlocks {
+                id_high,
+                id_low,
+                block_ids: block_ids.clone(),
+            },
+        )),
+    };
+    wal.append(&op).await.expect("append op");
+    drop(wal);
+
+    let mut wal = Wal::open(&wal_path).await.expect("reopen wal");
+    let mut seen = Vec::new();
+    wal.read_all(|op| seen.push(op)).await.expect("read_all");
+
+    assert_eq!(seen.len(), 1);
+    if let Some(Op::AllocateBlocks(alloc)) = &seen[0].op {
+        assert_eq!(alloc.id_high, id_high);
+        assert_eq!(alloc.id_low, id_low);
+        assert_eq!(alloc.block_ids, block_ids);
+    } else {
+        panic!("Wrong op type");
+    }
+}

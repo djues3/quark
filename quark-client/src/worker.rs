@@ -1,12 +1,12 @@
 //! High-level worker client wrapper for block operations.
 
-use bytes::Bytes;
 use crate::error::{ClientError, Result};
+use bytes::Bytes;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
-use tonic::transport::Channel;
+use tonic::transport::{Channel};
 use tracing::{debug, instrument};
 
 /// Default chunk size for block uploads (256KB).
@@ -29,6 +29,7 @@ impl WorkerClient {
         let addr = addr.into();
         debug!(addr = %addr, "Connecting to worker");
         let channel = quark_core::net::connect_grpc(addr.clone()).await?;
+        println!("Connected to worker");
         Ok(Self {
             inner: WorkerServiceClient::new(channel),
             addr,
@@ -63,6 +64,7 @@ impl WorkerClient {
         block_id:  u64,
         data: Bytes,
         chunk_size: Option<usize>,
+        pipeline: Vec<String>,
     ) -> Result<UploadBlockResponse> {
         let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
         let total_size = data.len();
@@ -74,7 +76,7 @@ impl WorkerClient {
             "Uploading block"
         );
 
-        let requests = self.create_upload_stream(block_id, data, chunk_size);
+        let requests = self.create_upload_stream(block_id, data, chunk_size, pipeline);
         let response = self.inner.upload_block(requests).await?.into_inner();
 
         debug!(
@@ -92,12 +94,14 @@ impl WorkerClient {
     /// * `block_id` - Unique identifier for the block
     /// * `reader` - Async reader to stream data from
     /// * `chunk_size` - Size of chunks to stream (defaults to 256KB)
+    /// * `pipeline` - List of worker addresses to replicate the block to
     #[instrument(skip(self, reader))]
     pub async fn upload_block_from_reader<R>(
         &mut self,
         block_id: u64,
         mut reader: R,
         chunk_size: Option<usize>,
+        pipeline: Vec<String>
     ) -> Result<UploadBlockResponse>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -117,7 +121,8 @@ impl WorkerClient {
         tx.send(UploadBlockRequest {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
-                    block_id
+                    block_id,
+                    pipeline
                 },
             )),
         })
@@ -179,11 +184,13 @@ impl WorkerClient {
         block_id: u64,
         data: Bytes,
         chunk_size: usize,
+        pipeline: Vec<String>,
     ) -> impl tokio_stream::Stream<Item = UploadBlockRequest> + use<> {
         let metadata = UploadBlockRequest {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
                     block_id,
+                    pipeline
                 },
             )),
         };

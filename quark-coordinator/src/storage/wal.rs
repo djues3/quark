@@ -136,7 +136,7 @@ pub struct OpEnvelope {
     #[prost(uint64, tag = "2")]
     pub timestamp_ms: u64,
     /// The operation payload
-    #[prost(oneof = "op_envelope::Op", tags = "10, 11, 12, 13")]
+    #[prost(oneof = "op_envelope::Op", tags = "10, 11, 12, 13, 14, 15, 16")]
     pub op: Option<op_envelope::Op>,
 }
 
@@ -151,6 +151,12 @@ pub mod op_envelope {
         Rename(super::Rename),
         #[prost(message, tag = "13")]
         Delete(super::Delete),
+        #[prost(message, tag = "14")]
+        AllocateBlocks(super::AllocateBlocks),
+        #[prost(message, tag = "15")]
+        CompleteFile(super::CompleteFile),
+        #[prost(message, tag = "16")]
+        FailFile(super::FailFile),
     }
 }
 
@@ -186,4 +192,30 @@ pub struct Delete {
     pub path: String,
     #[prost(bool, tag = "2")]
     pub recursive: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AllocateBlocks {
+    #[prost(fixed64, tag = "1")]
+    pub id_high: u64,
+    #[prost(fixed64, tag = "2")]
+    pub id_low: u64,
+    #[prost(uint64, repeated, tag = "3")]
+    pub block_ids: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CompleteFile {
+    #[prost(fixed64, tag = "1")]
+    pub id_high: u64,
+    #[prost(fixed64, tag = "2")]
+    pub id_low: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FailFile {
+    #[prost(fixed64, tag = "1")]
+    pub id_high: u64,
+    #[prost(fixed64, tag = "2")]
+    pub id_low: u64,
 }

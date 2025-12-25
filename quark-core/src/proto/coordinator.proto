@@ -13,6 +13,8 @@ service CoordinatorService {
 
   // Block allocation
   rpc AllocateBlocks(AllocateBlocksRequest) returns (AllocateBlocksResponse);
+  rpc CompleteFile(CompleteFileRequest) returns (CompleteFileResponse);
+  rpc FailFile(FailFileRequest) returns (FailFileResponse);
 
   // Worker management
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
@@ -79,8 +81,40 @@ message DirectoryInfo {
   uint64 child_count = 1;
 }
 
-message AllocateBlocksRequest {}
-message AllocateBlocksResponse {}
+message AllocateBlocksRequest {
+  bytes file_id = 1;
+  uint32 count = 2;
+}
+
+message AllocateBlocksResponse {
+  repeated AllocatedBlock blocks = 1;
+}
+
+message CompleteFileRequest {
+  bytes file_id = 1;
+}
+
+message CompleteFileResponse {
+  bool success = 1;
+}
+
+message FailFileRequest {
+  bytes file_id = 1;
+}
+
+message FailFileResponse {
+  bool success = 1;
+}
+
+message AllocatedBlock {
+  uint64 block_id = 1;
+  repeated WorkerInfo workers = 2;
+}
+
+message WorkerInfo {
+  uint64 id = 1;
+  string advertise_addr = 2;
+}
 
 message RegisterWorkerRequest {
   string advertise_addr = 1;

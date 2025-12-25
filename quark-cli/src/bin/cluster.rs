@@ -119,7 +119,7 @@ fn spawn_process(
             .stderr(Stdio::piped())
             .env(
                 "RUST_LOG",
-                "quark_coordinator=debug,quark_worker=debug,quark_core=debug,info",
+                "quark_coordinator=debug,quark_worker=debug,quark_core=debug,opentelemetry_sdk=off,info",
             )
             .kill_on_drop(true)
             .spawn()

@@ -72,7 +72,8 @@ async fn test_upload_block_success() {
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id
+                block_id,
+                pipeline: vec![]
             })),
         },
         UploadBlockRequest {
@@ -118,7 +119,8 @@ async fn test_upload_block_checksum_mismatch() {
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id
+                block_id,
+                pipeline: vec![],
             })),
         },
         UploadBlockRequest {

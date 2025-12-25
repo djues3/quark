@@ -3,12 +3,36 @@
 use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
-use quark_core::proto::{
-    CreateDirectoryRequest, CreateFileRequest, DeleteRequest, INode, ListDirectoryRequest,
-    RenameRequest, StatRequest,
-};
+use quark_core::proto::{AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest, CreateFileRequest, DeleteRequest, FailFileRequest, INode, ListDirectoryRequest, RenameRequest, StatRequest};
+use tonic::service::interceptor::InterceptedService;
+use tonic::service::Interceptor;
 use tonic::transport::Channel;
+use tonic::{Request, Status};
 use tracing::{debug, instrument};
+
+/// Interceptor that adds client identity headers to all requests.
+#[derive(Debug, Clone)]
+struct ClientIdentityInterceptor {
+    identity: ClientIdentity,
+}
+
+impl Interceptor for ClientIdentityInterceptor {
+    fn call(&mut self, mut request: Request<()>) -> std::result::Result<Request<()>, Status> {
+        let id_str = self.identity.id().to_string();
+        request.metadata_mut().insert(
+            "x-client-id",
+            id_str.parse().map_err(|_| Status::internal("Invalid client ID"))?,
+        );
+        // If this is a worker acting as a client, also add the worker ID header
+        if self.identity.is_worker() {
+            request.metadata_mut().insert(
+                "x-worker-id",
+                id_str.parse().map_err(|_| Status::internal("Invalid worker ID"))?,
+            );
+        }
+        Ok(request)
+    }
+}
 
 /// High-level client for communicating with the Quark coordinator.
 ///
@@ -16,7 +40,7 @@ use tracing::{debug, instrument};
 /// automatic lease management.
 #[derive(Debug, Clone)]
 pub struct CoordinatorClient {
-    inner: CoordinatorServiceClient<Channel>,
+    inner: CoordinatorServiceClient<InterceptedService<Channel, ClientIdentityInterceptor>>,
     identity: ClientIdentity,
 }
 
@@ -31,16 +55,18 @@ impl CoordinatorClient {
         let addr = addr.into();
         debug!(addr = %addr, "Connecting to coordinator");
         let channel = quark_core::net::connect_grpc(addr).await?;
+        let interceptor = ClientIdentityInterceptor { identity };
         Ok(Self {
-            inner: CoordinatorServiceClient::new(channel),
+            inner: CoordinatorServiceClient::with_interceptor(channel, interceptor),
             identity,
         })
     }
 
     /// Create a new client from an existing channel.
     pub fn from_channel(channel: Channel, identity: ClientIdentity) -> Self {
+        let interceptor = ClientIdentityInterceptor { identity };
         Self {
-            inner: CoordinatorServiceClient::new(channel),
+            inner: CoordinatorServiceClient::with_interceptor(channel, interceptor),
             identity,
         }
     }
@@ -124,7 +150,10 @@ impl CoordinatorClient {
 
     /// List contents of a directory.
     #[instrument(skip(self))]
-    pub async fn list_directory(&mut self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<INode>> {
+    pub async fn list_directory(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<INode>> {
         let path = path.into();
         debug!(path = %path, "Listing directory");
         let response = self
@@ -135,19 +164,39 @@ impl CoordinatorClient {
         Ok(response.inode)
     }
 
-    // TODO: Add these methods once the proto is extended:
-    //
-    // /// Allocate blocks for writing to a file.
-    // /// Returns block IDs and target worker addresses.
-    // pub async fn allocate_blocks(&mut self, file_id: &[u8], count: u32) -> Result<AllocateBlocksResponse>
-    //
-    // /// Complete a file upload, releasing the write lease.
-    // pub async fn complete_file(&mut self, file_id: &[u8]) -> Result<()>
-    //
-    // /// Abandon a file upload, releasing the write lease without committing.
-    // pub async fn abandon_file(&mut self, file_id: &[u8]) -> Result<()>
-    //
-    // /// Get block locations for reading a file.
-    // pub async fn get_block_locations(&mut self, file_id: &[u8]) -> Result<Vec<BlockLocation>>
+    /// Allocate blocks for writing to a file.
+    /// Returns block IDs and target worker addresses.
+    #[instrument(skip(self, file_id))]
+    pub async fn allocate_blocks(
+        &mut self,
+        file_id: Vec<u8>,
+        count: u32,
+    ) -> Result<AllocateBlocksResponse> {
+        debug!(file_id = ?file_id, count, "Allocating blocks");
+        let response = self
+            .inner
+            .allocate_blocks(AllocateBlocksRequest { file_id, count })
+            .await?
+            .into_inner();
+        Ok(response)
+    }
+
+    /// Complete a file upload.
+    #[instrument(skip(self, file_id))]
+    pub async fn complete_file(&mut self, file_id: Vec<u8>) -> Result<()> {
+        debug!(file_id = ?file_id, "Completing file");
+        self.inner
+            .complete_file(CompleteFileRequest { file_id })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fail_file(&mut self, file_id: Vec<u8>) -> Result<()> {
+        debug!(file_id = ?file_id, "Failing file");
+        self.inner
+            .fail_file(FailFileRequest { file_id })
+            .await?;
+        Ok(())
+    }
 }
 

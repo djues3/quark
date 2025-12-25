@@ -1,11 +1,12 @@
 use crate::{
     CoordinatorState, INodeId,
-    storage::{DirectoryEntry, EntryType, FileError},
+    storage::{DirectoryEntry, EntryType, FileError, lease::{LeaseError, LeaseHolder}},
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
+use quark_core::proto::{FailFileRequest, FailFileResponse};
 
 #[derive(Debug, Clone)]
 pub struct CoordinatorService {
@@ -24,8 +25,16 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         &self,
         request: Request<proto::CreateFileRequest>,
     ) -> Result<Response<proto::CreateFileResponse>, Status> {
+        let holder = self.get_lease_holder(&request)?;
         let path = request.into_inner().path;
+
         let id = self.state.fs.create_file(&path).await?;
+
+        debug!("Created file {:?} with id {:?}", path, id);
+        // Acquire write lease for the newly created file
+        self.state.leases.acquire_write(id, holder)?;
+        debug!("Acquired write lease for file {:?} by {:?}", id, holder);
+
         Ok(Response::new(proto::CreateFileResponse { id: id.into() }))
     }
 
@@ -49,11 +58,8 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::DeleteResponse>, Status> {
         let inner = request.into_inner();
         let (path, recursive) = (inner.path, inner.recursive);
-        let result = self.state.fs.delete(path, recursive).await;
-        match result {
-            Ok(_) => Ok(Response::new(proto::DeleteResponse {})),
-            Err(e) => Err(e.into()),
-        }
+        let _result = self.state.fs.delete(path, recursive).await?;
+        Ok(Response::new(proto::DeleteResponse {}))
     }
 
     async fn rename(
@@ -62,11 +68,8 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::RenameResponse>, Status> {
         let inner = request.into_inner();
         let (from_path, to_path) = (inner.from_path, inner.to_path);
-        let result = self.state.fs.rename(from_path, to_path).await;
-        match result {
-            Ok(_) => Ok(Response::new(proto::RenameResponse {})),
-            Err(e) => Err(e.into()),
-        }
+        let _result = self.state.fs.rename(from_path, to_path).await?;
+        Ok(Response::new(proto::RenameResponse {}))
     }
 
     async fn stat(
@@ -96,9 +99,113 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
     async fn allocate_blocks(
         &self,
-        _request: Request<proto::AllocateBlocksRequest>,
+        request: Request<proto::AllocateBlocksRequest>,
     ) -> Result<Response<proto::AllocateBlocksResponse>, Status> {
-        todo!()
+        let holder = self.get_lease_holder(&request)?;
+        let inner = request.into_inner();
+        let file_id = INodeId(
+            uuid::Uuid::from_slice(&inner.file_id)
+                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
+        );
+
+        // Validate and renew the write lease (acquire_write succeeds if same owner)
+        self.state.leases.acquire_write(file_id, holder)?;
+        debug!("Validated/renewed write lease for file {:?} by {:?}", file_id, holder);
+
+        let count = inner.count as usize;
+        let mut allocated_blocks = Vec::with_capacity(count);
+
+        // Get live workers
+        let live_workers: Vec<_> = self
+            .state
+            .cluster
+            .workers
+            .iter()
+            .filter(|r| r.value().status == crate::cluster::WorkerStatus::Live)
+            .map(|r| (*r.key(), r.value().advertise_addr.clone()))
+            .collect();
+
+        info!("Live workers: {:?}", live_workers);
+
+        if live_workers.is_empty() {
+            return Err(Status::unavailable("No live workers available"));
+        }
+
+        let mut block_ids = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let num_replicas = self.state.config.default_replication_factor as usize;
+            let workers_to_use = if live_workers.len() <= num_replicas {
+                live_workers.clone()
+            } else {
+                use rand::seq::IndexedRandom;
+                live_workers
+                    .choose_multiple(&mut rand::rng(), num_replicas)
+                    .cloned()
+                    .collect()
+            };
+
+            info!("Choose {} workers for replicas", workers_to_use.len());
+
+            let block_id = self.state.blocks.allocate_block(crate::storage::blocks::BlockInfo {
+                locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
+                size: 0,
+            });
+
+            block_ids.push(block_id);
+
+            allocated_blocks.push(proto::AllocatedBlock {
+                block_id: block_id.0,
+                workers: workers_to_use
+                    .into_iter()
+                    .map(|(id, addr)| proto::WorkerInfo {
+                        id: id.0,
+                        // TODO: replace format call with something else
+                        advertise_addr: format!("http://{}", addr),
+                    })
+                    .collect(),
+            });
+        }
+
+        self.state.fs.allocate_blocks(file_id, block_ids).await?;
+
+        Ok(Response::new(proto::AllocateBlocksResponse {
+            blocks: allocated_blocks,
+        }))
+    }
+
+    async fn complete_file(
+        &self,
+        request: Request<proto::CompleteFileRequest>,
+    ) -> Result<Response<proto::CompleteFileResponse>, Status> {
+        let holder = self.get_lease_holder(&request)?;
+        let inner = request.into_inner();
+        let file_id = INodeId(
+            uuid::Uuid::from_slice(&inner.file_id)
+                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
+        );
+
+
+        self.state.fs.complete_file(file_id).await?;
+
+        self.state.leases.release_write(&file_id, holder)?;
+        debug!("Released write lease for file {:?} by {:?}", file_id, holder);
+        
+        Ok(Response::new(proto::CompleteFileResponse { success: true }))
+    }
+
+    async fn fail_file(&self, request: Request<FailFileRequest>) -> Result<Response<FailFileResponse>, Status> {
+        let holder = self.get_lease_holder(&request)?;
+        let inner = request.into_inner();
+        let file_id = INodeId(
+            uuid::Uuid::from_slice(&inner.file_id)
+                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
+        );
+
+        self.state.fs.fail_file(file_id).await?;
+
+        self.state.leases.release_write(&file_id, holder)?;
+        Ok(Response::new(proto::FailFileResponse { success: true }))
     }
 
     #[tracing::instrument(skip(self, request))]
@@ -165,20 +272,43 @@ impl CoordinatorService {
             .ok_or_else(|| Status::unauthenticated("Missing name"))?
             .to_str()
             .map_err(|_| {
-                Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported")
+                Status::invalid_argument("Invalid name encoding, UTF-8 required")
             })?;
         let id_str = meta
             .get("x-worker-id")
             .ok_or_else(|| Status::unauthenticated("Missing id"))?
             .to_str()
             .map_err(|_| {
-                Status::invalid_argument("Invalid name encoding, UTF-8 isn't supported")
+                Status::invalid_argument("Invalid name encoding, UTF-8 required")
             })?;
         let id: u64 = id_str
             .parse()
             .map_err(|e| Status::failed_precondition(format!("id must be an integer, was: {e}")))?;
 
         Ok((id, name))
+    }
+
+    /// Extracts the client identity from the request headers.
+    /// Looks for the `x-client-id` header containing the client's unique ID.
+    fn get_lease_holder<T>(&self, req: &Request<T>) -> Result<LeaseHolder, Status> {
+        let meta = req.metadata();
+        let id_str = meta
+            .get("x-client-id")
+            .ok_or_else(|| Status::unauthenticated("Missing x-client-id header"))?
+            .to_str()
+            .map_err(|_| {
+                Status::invalid_argument("Invalid x-client-id encoding, UTF-8 required")
+            })?;
+        let id: u64 = id_str.parse().map_err(|e| {
+            Status::failed_precondition(format!("x-client-id must be an integer, was: {e}"))
+        })?;
+
+        // Check if this is a worker acting as a client
+        if meta.get("x-worker-id").is_some() {
+            Ok(LeaseHolder::Worker(id))
+        } else {
+            Ok(LeaseHolder::Client(id))
+        }
     }
 }
 
@@ -233,6 +363,24 @@ impl From<FileError> for Status {
             FileError::TraversalError(e) => Status::internal(e.to_string()),
             FileError::AlreadyExists => Status::already_exists(value.to_string()),
             FileError::PathError(e) => Status::invalid_argument(e.to_string()),
+        }
+    }
+}
+
+impl From<LeaseError> for Status {
+    fn from(value: LeaseError) -> Self {
+        match value {
+            LeaseError::ReadLocked => {
+                Status::failed_precondition("File is currently being read by another client")
+            }
+            LeaseError::WriteLocked => {
+                Status::failed_precondition("File is currently being written by another client")
+            }
+            LeaseError::NotOwner => {
+                Status::permission_denied("You do not hold the lease for this file")
+            }
+            LeaseError::NotFound => Status::not_found("No lease found for this file"),
+            LeaseError::Expired => Status::deadline_exceeded("Lease has expired"),
         }
     }
 }

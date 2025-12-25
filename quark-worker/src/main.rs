@@ -1,7 +1,8 @@
 use std::{net::SocketAddr, time::Duration};
-
+use std::fmt::Debug;
 use clap::Parser;
 use opendal::Operator;
+use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
 use quark_core::proto::{
     HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
@@ -14,8 +15,11 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::metadata::MetadataValue;
 use tonic::service::InterceptorLayer;
 use tonic::{Request, transport::Server};
+use tonic::codegen::http;
 use tower::ServiceBuilder;
+use tower_http::trace::TraceLayer;
 use tracing::{Instrument, debug, info, warn};
+use quark_core::tracing::{accept_trace, record_trace_id};
 
 /// Worker for Quark
 #[derive(Parser)]
@@ -98,6 +102,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Quark worker listening on {}", addr);
 
     Server::builder()
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_grpc().make_span_with(make_span))
+                .map_request(record_trace_id)
+                .map_request(accept_trace),
+        )
         .add_service(WorkerServiceServer::new(worker))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await?;
@@ -105,4 +115,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // quark_core::net::serve_grpc(addr, router).await?;
 
     Ok(())
+}
+
+
+fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
+    let parent_context = opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderExtractor(request.headers()))
+    });
+    let path = request.uri().path();
+    let parts = path.split('/').collect::<Vec<_>>();
+    let service = parts.get(1).unwrap_or(&"");
+    let method = parts.get(2).unwrap_or(&"");
+
+    let _guard = parent_context.attach();
+
+    tracing::info_span!("incoming request",
+        rpc.system = "grpc",
+        rpc.service = %service,
+        rpc.method = %method,
+        trace_id = tracing::field::Empty)
 }

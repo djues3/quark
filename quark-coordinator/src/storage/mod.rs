@@ -12,10 +12,10 @@ use uuid::Uuid;
 pub mod blocks;
 pub mod errors;
 pub mod inode;
+pub mod lease;
 pub mod manager;
 mod path;
 pub mod wal;
-pub mod lease;
 
 type Result<T> = std::result::Result<T, FileError>;
 
@@ -40,13 +40,6 @@ pub struct DirectoryEntry {
 pub enum EntryType {
     File { block_count: usize },
     Directory { child_count: usize },
-}
-
-pub enum FsOp {
-    CreateDirectory { path: String },
-    CreateFile { path: String },
-    DeleteFile { path: String, recursive: bool },
-    Rename { from: String, to: String },
 }
 
 #[derive(Debug)]
@@ -268,6 +261,26 @@ impl FileSystem {
 
         Ok(block_ids)
     }
+    /// Deletes the inode with the specified id.
+    pub(crate) fn delete_by_id(&mut self, id: INodeId) -> Result<()> {
+        let inode = self.namespace.get_mut(&id).ok_or(FileError::NotFound)?;
+        let name = inode.name.clone();
+        let parent_id = inode.parent;
+
+        let parent = self.namespace.get_mut(&parent_id).ok_or(FileError::NotFound)?;
+        match &mut parent.kind {
+            INodeKind::File { .. } => {
+                return Err(FileError::PossibleCorruption);
+            }
+            INodeKind::Directory { children } => {
+                children.remove(&name);
+            }
+        }
+
+        self.namespace.remove(&id);
+
+        Ok(())
+    }
 
     pub fn rename(&mut self, src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
         let src_path = normalize_path(src)?;
@@ -347,13 +360,21 @@ impl FileSystem {
         self.rename(from, to)
     }
 
-    pub async fn allocate_blocks(
+    pub fn allocate_blocks(
         &mut self,
         path: impl AsRef<Path>,
         blocks: impl IntoIterator<Item = BlockId>,
     ) -> Result<()> {
         let path = normalize_path(path)?;
         let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
+        self.allocate_blocks_to_id(inode_id, blocks)
+    }
+
+    pub fn allocate_blocks_to_id(
+        &mut self,
+        inode_id: INodeId,
+        blocks: impl IntoIterator<Item = BlockId>,
+    ) -> Result<()> {
         let inode = get_inode_mut(&mut self.namespace, &inode_id)?;
         inode
             .append_blocks(blocks)
@@ -471,9 +492,9 @@ mod tests {
         fs.create_file("/a/b/c/file.txt").unwrap();
         fs.create_file("/a/file1.txt").unwrap();
         let blocks = [BlockId(1), BlockId(2), BlockId(3)];
-        fs.allocate_blocks("/a/file1.txt", blocks).await.unwrap();
+        fs.allocate_blocks("/a/file1.txt", blocks).unwrap();
         let blocks = [BlockId(4), BlockId(5), BlockId(6)];
-        fs.allocate_blocks("/a/b/c/file.txt", blocks).await.unwrap();
+        fs.allocate_blocks("/a/b/c/file.txt", blocks).unwrap();
 
         let id = fs.get_inode("/a/").unwrap().id;
 

@@ -22,6 +22,10 @@ pub struct INode {
     pub kind: INodeKind,
 }
 
+pub enum INodeStatus {
+
+}
+
 /// The specific data for either a file or a directory.
 #[derive(Debug, Clone)]
 pub enum INodeKind {

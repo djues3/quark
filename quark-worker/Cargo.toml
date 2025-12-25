@@ -21,6 +21,7 @@ tower-http = {version = "0.6.7", features = ["trace"]}
 tracing = "0.1.41"
 tracing-opentelemetry = "0.32.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+opentelemetry-http = "0.31.0"
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
