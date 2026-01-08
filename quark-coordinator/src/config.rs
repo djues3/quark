@@ -1,0 +1,75 @@
+use std::time::Duration;
+use serde::{Serialize, Deserialize};
+use clap::Parser;
+use figment::{Figment, providers::{Format, Toml, Env, Serialized}};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    pub listen_addr: String,
+    pub default_replication_factor: u8,
+    pub heartbeat_interval_secs: u64,
+    pub stale_timeout_secs: u64,
+    pub dead_timeout_secs: u64,
+    pub safe_mode_threshold: f32,
+    pub wal_path: Option<String>,
+}
+
+impl CoordinatorConfig {
+    pub fn heartbeat_interval(&self) -> Duration {
+        Duration::from_secs(self.heartbeat_interval_secs)
+    }
+    pub fn stale_timeout(&self) -> Duration {
+        Duration::from_secs(self.stale_timeout_secs)
+    }
+    pub fn dead_timeout(&self) -> Duration {
+        Duration::from_secs(self.dead_timeout_secs)
+    }
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "[::1]:50000".into(),
+            default_replication_factor: 3,
+            heartbeat_interval_secs: 10,
+            stale_timeout_secs: 30,
+            dead_timeout_secs: 60,
+            safe_mode_threshold: 0.9,
+            wal_path: None,
+        }
+    }
+}
+
+#[derive(Parser, Serialize)]
+#[command(author, version, about, long_about = None)]
+pub struct CliArgs {
+    /// Path to the configuration file
+    #[arg(long)]
+    pub config: Option<String>,
+
+    /// Address to listen on
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+
+    /// Default replication factor for new blocks
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_replication_factor: Option<u8>,
+
+    /// Path to the Write-Ahead Log directory
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wal_path: Option<String>,
+}
+
+pub fn load_config() -> CoordinatorConfig {
+    let args = CliArgs::parse();
+
+    Figment::from(Serialized::defaults(CoordinatorConfig::default()))
+        .merge(Toml::file(args.config.as_deref().unwrap_or("coordinator.toml")))
+        .merge(Env::prefixed("QUARK_COORD_"))
+        .merge(Serialized::globals(&args))
+        .extract()
+        .expect("Failed to load coordinator configuration")
+}

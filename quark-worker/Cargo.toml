@@ -23,6 +23,8 @@ tracing-opentelemetry = "0.32.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 opentelemetry-http = "0.31.0"
 uuid = { version = "1.18.1", features = ["v7"] }
+serde = { version = "1.0", features = ["derive"] }
+figment = { version = "0.10", features = ["toml", "env"] }
 
 [dev-dependencies]
 hex = "0.4.3"

@@ -1,6 +1,5 @@
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 use std::fmt::Debug;
-use clap::Parser;
 use opendal::Operator;
 use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
@@ -21,40 +20,46 @@ use tower_http::trace::TraceLayer;
 use tracing::{Instrument, debug, info, warn};
 use quark_core::tracing::{accept_trace, record_trace_id};
 
-/// Worker for Quark
-#[derive(Parser)]
-struct Args {
-    #[arg(long, default_value = "127.0.0.1:0")]
-    listen_addr: SocketAddr,
-
-    #[arg(long, default_value = "/tmp/quarkfs-worker/worker1/")]
-    data_dir: String,
-
-    #[arg(long, default_value = "[::1]:50000")]
-    coordinator_addr: SocketAddr,
-
-    #[arg(long, default_value = "quark_worker")]
-    log_name: String,
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let config = quark_worker::config::load_config();
 
-    let listener = TcpListener::bind(args.listen_addr).await?;
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
+    let log_name = if config.log_name == "quark_worker" {
+        format!("quark-worker-{}", hostname)
+    } else {
+        config.log_name.clone()
+    };
+
+    let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
 
-    let _guard = quark_core::tracing::init_tracing_subscriber(args.log_name);
+    let _guard = quark_core::tracing::init_tracing_subscriber(log_name);
 
-    let builder = opendal::services::Fs::default().root(&args.data_dir);
+    // Use a subdirectory in data_dir based on hostname to avoid conflicts between replicas
+    let data_path = std::path::Path::new(&config.data_dir).join(&hostname);
+    if let Err(e) = std::fs::create_dir_all(&data_path) {
+        warn!("Failed to create data directory {:?}: {}", data_path, e);
+    }
+    
+    let builder = opendal::services::Fs::default().root(data_path.to_str().unwrap());
     let operator = Operator::new(builder)?.finish();
 
-    let channel = connect_grpc(format!("http://{}", args.coordinator_addr)).await?;
+    let channel = connect_grpc(config.coordinator_addr.clone()).await?;
     let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
+
+    let advertise_addr = config.advertise_addr.unwrap_or_else(|| {
+        if hostname != "localhost" {
+            format!("{}:{}", hostname, addr.port())
+        } else {
+            addr.to_string()
+        }
+    });
 
     let res = coordinator_client
         .register_worker(RegisterWorkerRequest {
-            advertise_addr: addr.to_string(),
+            advertise_addr,
             id: None,
             name: None,
         })
@@ -71,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         let channel = ServiceBuilder::new()
             .layer(InterceptorLayer::new(send_trace))
-            .layer(InterceptorLayer::new(|mut req: Request<()>| {
+            .layer(InterceptorLayer::new(move |mut req: Request<()>| {
                 let meta = req.metadata_mut();
                 meta.insert("x-worker-name", name_token.clone());
                 meta.insert("x-worker-id", id_token.clone());

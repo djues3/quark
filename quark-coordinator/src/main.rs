@@ -1,5 +1,5 @@
 use opentelemetry_http::HeaderExtractor;
-use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
+use quark_coordinator::{CoordinatorState, service::CoordinatorService};
 use quark_core::{
     proto::coordinator_service_server::CoordinatorServiceServer,
     tracing::{accept_trace, record_trace_id},
@@ -14,16 +14,10 @@ use tracing::info;
 // TODO: add config to coordinator
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let config = quark_coordinator::config::load_config();
     let _guard = quark_core::tracing::init_tracing_subscriber("quark-coordinator".into());
 
-    // TODO: actually parse config from args / env-vars
-    let addr = "[::1]:50000".parse()?;
-    // TODO: remove this default impl and instead read from args / env-vars
-    let config = CoordinatorConfig {
-        //wal_path: Some("./coordinator.wal".to_string()),
-        default_replication_factor: 3,
-        ..Default::default()
-    };
+    let addr = config.listen_addr.parse()?;
 
     let state = CoordinatorState::new(config).await;
     // arc clone is relatively cheap

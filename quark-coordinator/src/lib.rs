@@ -1,11 +1,14 @@
 use crate::storage::manager::FsManager;
 use crate::storage::{FileSystem, blocks, lease};
-use std::{hash::Hash, sync::Arc, time::Duration};
+use std::{hash::Hash, sync::Arc};
 use uuid::Uuid;
 
 pub mod cluster;
+pub mod config;
 pub mod service;
 pub mod storage;
+
+pub use config::CoordinatorConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct INodeId(pub Uuid);
@@ -21,15 +24,6 @@ pub struct WorkerId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub Uuid);
 
-#[derive(Debug, Clone, Default)]
-pub struct CoordinatorConfig {
-    pub default_replication_factor: u8,
-    pub heartbeat_interval: Duration,
-    pub stale_timeout: Duration,
-    pub dead_timeout: Duration,
-    pub safe_mode_threshold: f32,
-    pub wal_path: Option<String>,
-}
 
 // This struct aggregates all the state required for the coordinator to run.
 // It is designed to be wrapped in an `Arc` and shared across threads.

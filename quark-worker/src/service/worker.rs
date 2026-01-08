@@ -4,10 +4,10 @@ use quark_core::proto::{self, BlockMetadata, UploadBlockRequest, UploadBlockResp
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::mpsc::error::SendError;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
-use tracing::{debug, info, info_span, instrument};
+use tracing::{Instrument, debug, info, info_span, instrument};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -60,25 +60,28 @@ pub struct WorkerService {
 
 #[tonic::async_trait]
 impl proto::worker_service_server::WorkerService for WorkerService {
+    #[instrument(skip(self, request))]
     async fn upload_block(
         &self,
-        request: tonic::Request<Streaming<proto::UploadBlockRequest>>,
+        request: tonic::Request<Streaming<UploadBlockRequest>>,
     ) -> Result<tonic::Response<UploadBlockResponse>, tonic::Status> {
         let span = info_span!("Upload block request");
-        let _guard = span.enter();
+        async move {
+            let mut stream = request.into_inner();
 
-        let mut stream = request.into_inner();
-
-        match self.handle_upload_stream(&mut stream).await {
-            Ok(response) => {
-                info!("Block upload successful");
-                Ok(tonic::Response::new(response))
-            }
-            Err(e) => {
-                tracing::error!("Block upload failed: {e}");
-                Err(e.into())
+            match self.handle_upload_stream(&mut stream).await {
+                Ok(response) => {
+                    info!("Block upload successful");
+                    Ok(tonic::Response::new(response))
+                }
+                Err(e) => {
+                    tracing::error!("Block upload failed: {e}");
+                    Err(e.into())
+                }
             }
         }
+        .instrument(span)
+        .await
     }
 }
 
@@ -86,7 +89,7 @@ impl WorkerService {
     #[instrument(skip(self, stream))]
     async fn handle_upload_stream(
         &self,
-        stream: &mut Streaming<proto::UploadBlockRequest>,
+        stream: &mut Streaming<UploadBlockRequest>,
     ) -> Result<UploadBlockResponse, UploadError> {
         debug!("Starting block upload stream");
         let (block_id, mut pipeline) = self.handle_metadata(stream).await?;
@@ -147,7 +150,7 @@ impl WorkerService {
             }
 
             match message.content {
-                Some(proto::upload_block_request::Content::Chunk(chunk)) => {
+                Some(Content::Chunk(chunk)) => {
                     if !verify_checksum(&chunk.data, &chunk.checksum) {
                         self.fs.delete(&part_file).await.ok();
                         return Err(UploadError::ChecksumMismatch);
@@ -161,7 +164,7 @@ impl WorkerService {
                     total_size += chunk_size as u64;
                     info!(block_id = %block_id, chunk_size, "Appended chunk to partfile");
                 }
-                Some(proto::upload_block_request::Content::Metadata(_)) => {
+                Some(Content::Metadata(_)) => {
                     return Err(UploadError::UnexpectedMetadata);
                 }
                 None => {
@@ -195,11 +198,11 @@ impl WorkerService {
 
     async fn handle_metadata(
         &self,
-        stream: &mut Streaming<proto::UploadBlockRequest>,
+        stream: &mut Streaming<UploadBlockRequest>,
     ) -> Result<(u64, Vec<String>), UploadError> {
         let first = stream.next().await.ok_or(UploadError::NoInitialMessage)??;
         match first.content {
-            Some(proto::upload_block_request::Content::Metadata(meta)) => {
+            Some(Content::Metadata(meta)) => {
                 Ok((meta.block_id, meta.pipeline))
             }
             Some(_) => Err(UploadError::InvalidFirstMessage),

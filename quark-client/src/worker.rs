@@ -129,7 +129,6 @@ impl WorkerClient {
         .await
         .map_err(|_| ClientError::Io(std::io::Error::other("channel closed")))?;
 
-        let tx_clone = tx.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; chunk_size];
             loop {
@@ -146,7 +145,7 @@ impl WorkerClient {
                                 }),
                             ),
                         };
-                        if tx_clone.send(request).await.is_err() {
+                        if tx.send(request).await.is_err() {
                             tracing::error!(
                                 block_id,
                                 "Failed to send chunk"
@@ -165,7 +164,6 @@ impl WorkerClient {
                 }
             }
         });
-
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
         let response = self.inner.upload_block(stream).await?.into_inner();
 

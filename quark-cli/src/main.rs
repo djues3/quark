@@ -11,10 +11,10 @@ enum CliArgs {
     Fs(fs::Fs),
 
     /// Download a file from the filesystem
-    Get { remote: String, local: String },
+    Get { local: String, remote: String },
 
     /// Upload a file to the filesystem
-    Put { remote: String, local: String },
+    Put { local: String, remote: String },
 }
 
 #[tokio::main]
@@ -22,12 +22,12 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
-    
+
     let args = CliArgs::parse();
     let result = match args {
         CliArgs::Fs(fs) => fs.handle().await,
-        CliArgs::Get { remote, local } => upload::get(local, remote).await,
-        CliArgs::Put { remote, local } => upload::put(local, remote).await,
+        CliArgs::Get { local, remote } => upload::get(local, remote).await,
+        CliArgs::Put { local, remote } => upload::put(local, remote).await,
     };
 
     if let Err(e) = result {

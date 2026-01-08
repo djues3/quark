@@ -28,6 +28,8 @@ http = "1.4.0"
 opentelemetry = "0.31.0"
 opentelemetry-http = "0.31.0"
 rand = "0.9.2"
+serde = { version = "1.0.228", features = ["derive"] }
+figment = { version = "0.10.19", features = ["toml", "env"] }
 
 [dev-dependencies]
 tempfile = "3.13.0"

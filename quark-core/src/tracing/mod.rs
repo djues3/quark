@@ -1,4 +1,5 @@
 use opentelemetry::{KeyValue, global, trace::TracerProvider as _};
+use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{
     Resource,
     metrics::{MeterProviderBuilder, PeriodicReader, SdkMeterProvider},
@@ -26,8 +27,12 @@ fn resource(service_name: String) -> Resource {
 
 // Construct MeterProvider for MetricsLayer
 fn init_meter_provider(service_name: String) -> SdkMeterProvider {
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .unwrap_or_else(|_| "http://localhost:4317".to_string());
+
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_tonic()
+        .with_endpoint(endpoint)
         .with_temporality(opentelemetry_sdk::metrics::Temporality::default())
         .build()
         .unwrap();
@@ -53,9 +58,12 @@ fn init_meter_provider(service_name: String) -> SdkMeterProvider {
 
 // Construct TracerProvider for OpenTelemetryLayer
 fn init_tracer_provider(service_name: String) -> SdkTracerProvider {
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .unwrap_or_else(|_| "http://localhost:4317".to_string());
+
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
-        // TODO: make OTLP endpoint configurable
+        .with_endpoint(endpoint)
         .build()
         .unwrap();
 
@@ -87,7 +95,7 @@ pub fn init_tracing_subscriber(service_name: String) -> OtelGuard {
         // tracing levels below DEBUG. If the OpenTelemetry layer needs to
         // trace spans and events with higher verbosity levels, consider using
         // per-layer filtering to target the telemetry layer specifically,
-        // e.g. by target matching.
+        // e.g., by target matching.
         .with(EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer())
         .with(MetricsLayer::new(meter_provider.clone()))
