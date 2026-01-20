@@ -112,7 +112,7 @@ impl HeartbeatDaemon {
 
     async fn send_block_report(&self, client: &mut CoordinatorServiceClient<tonic::transport::Channel>) -> Result<(), Box<dyn std::error::Error>> {
         let entries = self.fs.list("").await?;
-        let mut block_ids = Vec::new();
+        let mut blocks = Vec::new();
 
         for entry in entries {
             let name = entry.name();
@@ -120,12 +120,16 @@ impl HeartbeatDaemon {
                 continue;
             }
             if let Ok(uuid) = Uuid::parse_str(name) {
-                block_ids.push(proto::BlockId::from_uuid(uuid));
+                let meta = self.fs.stat(name).await?;
+                blocks.push(proto::ReportedBlock {
+                    block_id: Some(proto::BlockId::from_uuid(uuid)),
+                    size: meta.content_length(),
+                });
             }
         }
 
-        info!("Sending block report with {} blocks", block_ids.len());
-        let mut request = Request::new(BlockReportRequest { block_ids });
+        info!("Sending block report with {} blocks", blocks.len());
+        let mut request = Request::new(BlockReportRequest { blocks });
         let name_token = MetadataValue::try_from(&self.worker_name)?;
         let id_token = MetadataValue::from(self.worker_id);
         request.metadata_mut().insert("x-worker-name", name_token);

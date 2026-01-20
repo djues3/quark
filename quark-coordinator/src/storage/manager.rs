@@ -120,6 +120,16 @@ impl FsManager {
         self.inner.read().await.fs.stat(path)
     }
 
+    pub async fn get_inode_by_id(&self, id: INodeId) -> Result<super::INode, FileError> {
+        let inner = self.inner.read().await;
+        inner
+            .fs
+            .namespace
+            .get(&id)
+            .cloned()
+            .ok_or(FileError::NotFound)
+    }
+
     pub async fn allocate_blocks(
         &self,
         file_id: INodeId,

@@ -10,12 +10,14 @@
 mod coordinator;
 mod error;
 mod identity;
+mod reader;
 mod worker;
 mod writer;
 
 pub use coordinator::CoordinatorClient;
 pub use error::{ClientError, Result};
 pub use identity::ClientIdentity;
+pub use reader::BlockReader;
 pub use worker::WorkerClient;
 pub use writer::{BlockWriter, BlockWriterConfig};
 

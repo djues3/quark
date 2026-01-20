@@ -3,7 +3,7 @@
 use crate::error::{ClientError, Result};
 use bytes::Bytes;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
-use quark_core::proto::{BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
+use quark_core::proto::{self, BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use tonic::transport::{Channel};
@@ -212,14 +212,30 @@ impl WorkerClient {
         tokio_stream::once(metadata).chain(tokio_stream::iter(chunks))
     }
 
-    // TODO: Add these methods once the worker proto is extended:
-    //
-    // /// Download a block from the worker.
-    // pub async fn download_block(&mut self, block_id: &[u8]) -> Result<Vec<u8>>
-    //
-    // /// Stream download a block to a writer.
-    // pub async fn download_block_to_writer<W>(&mut self, block_id: &[u8], writer: W) -> Result<u64>
-    // where W: tokio::io::AsyncWrite + Unpin
+    /// Download a block from the worker.
+    ///
+    /// # Arguments
+    /// * `block_id` - Unique identifier for the block
+    ///
+    /// # Returns
+    /// A stream of block data chunks.
+    #[instrument(skip(self))]
+    pub async fn download_block(
+        &mut self,
+        block_id: quark_core::proto::BlockId,
+    ) -> Result<tonic::Streaming<proto::DownloadBlockResponse>> {
+        debug!(?block_id, "Downloading block");
+
+        let response = self
+            .inner
+            .download_block(proto::DownloadBlockRequest {
+                block_id: Some(block_id),
+            })
+            .await?
+            .into_inner();
+
+        Ok(response)
+    }
 }
 
 /// Compute SHA-256 checksum of data.

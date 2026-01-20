@@ -3,7 +3,7 @@
 use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
-use quark_core::proto::{AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest, CreateFileRequest, DeleteRequest, FailFileRequest, INode, ListDirectoryRequest, RenameRequest, StatRequest};
+use quark_core::proto::{AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest, CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse, INode, ListDirectoryRequest, RenameRequest, StatRequest};
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
 use tonic::transport::Channel;
@@ -156,12 +156,28 @@ impl CoordinatorClient {
     ) -> Result<Vec<INode>> {
         let path = path.into();
         debug!(path = %path, "Listing directory");
+        let response =
+            self.inner
+                .list_directory(ListDirectoryRequest { path })
+                .await?
+                .into_inner();
+        Ok(response.inode)
+    }
+
+    /// Get the block mapping for a file.
+    #[instrument(skip(self))]
+    pub async fn get_file_blocks(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<GetFileBlocksResponse> {
+        let path = path.into();
+        debug!(path = %path, "Getting file blocks");
         let response = self
             .inner
-            .list_directory(ListDirectoryRequest { path })
+            .get_file_blocks(GetFileBlocksRequest { path })
             .await?
             .into_inner();
-        Ok(response.inode)
+        Ok(response)
     }
 
     /// Allocate blocks for writing to a file.

@@ -13,6 +13,7 @@ service CoordinatorService {
 
   // Block allocation
   rpc AllocateBlocks(AllocateBlocksRequest) returns (AllocateBlocksResponse);
+  rpc GetFileBlocks(GetFileBlocksRequest) returns (GetFileBlocksResponse);
   rpc CompleteFile(CompleteFileRequest) returns (CompleteFileResponse);
   rpc FailFile(FailFileRequest) returns (FailFileResponse);
 
@@ -91,6 +92,20 @@ message AllocateBlocksResponse {
   repeated AllocatedBlock blocks = 1;
 }
 
+message GetFileBlocksRequest {
+  string path = 1;
+}
+
+message GetFileBlocksResponse {
+  repeated BlockLocation blocks = 1;
+}
+
+message BlockLocation {
+  BlockId block_id = 1;
+  uint64 size = 2;
+  repeated WorkerInfo workers = 3;
+}
+
 message CompleteFileRequest {
   bytes file_id = 1;
 }
@@ -144,6 +159,7 @@ message BlockStatusUpdate {
     CORRUPTED = 2;
   }
   Status status = 2;
+  uint64 size = 3;
 }
 
 message HeartbeatResponse {
@@ -168,7 +184,12 @@ message ReplicateBlockCommand {
 }
 
 message BlockReportRequest {
-  repeated BlockId block_ids = 1;
+  repeated ReportedBlock blocks = 1;
+}
+
+message ReportedBlock {
+  BlockId block_id = 1;
+  uint64 size = 2;
 }
 
 

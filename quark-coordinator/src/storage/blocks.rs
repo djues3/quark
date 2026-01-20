@@ -32,19 +32,24 @@ impl Manager {
     pub async fn handle_block_report(
         &self,
         worker_id: WorkerId,
-        block_ids: &[quark_core::proto::BlockId],
+        blocks: &[quark_core::proto::ReportedBlock],
     ) -> Result<(), Vec<BlockId>> {
         let mut unknown = Vec::new();
-        block_ids.iter().map(|&id| BlockId::from(id)).for_each(|id| {
-            if let Some(mut block_info) = self.blocks.get_mut(&id) {
-                // Blocks will have few (<10) replicas, so a linear scan is fine.
-                if !block_info.locations.contains(&worker_id) {
-                    block_info.locations.push(worker_id);
+        for reported in blocks {
+            if let Some(block_id_proto) = &reported.block_id {
+                let id = BlockId::from(*block_id_proto);
+                if let Some(mut block_info) = self.blocks.get_mut(&id) {
+                    if !block_info.locations.contains(&worker_id) {
+                        block_info.locations.push(worker_id);
+                    }
+                    if block_info.size == 0 {
+                        block_info.size = reported.size;
+                    }
+                } else {
+                    unknown.push(id);
                 }
-            } else {
-                unknown.push(id);
             }
-        });
+        }
         if unknown.is_empty() {
             Ok(())
         } else {
@@ -69,6 +74,9 @@ impl Manager {
                         quark_core::proto::block_status_update::Status::Finalized => {
                             if !block_info.locations.contains(&worker_id) {
                                 block_info.locations.push(worker_id);
+                            }
+                            if block_info.size == 0 {
+                                block_info.size = update.size;
                             }
                         }
                         quark_core::proto::block_status_update::Status::Deleted

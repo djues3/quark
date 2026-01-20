@@ -103,6 +103,7 @@ async fn test_incremental_update_e2e() {
         .send(proto::BlockStatusUpdate {
             block_id: Some(proto::BlockId::from_uuid(block_id)),
             status: proto::block_status_update::Status::Finalized as i32,
+            size: 123,
         })
         .await
         .unwrap();

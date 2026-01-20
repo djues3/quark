@@ -1,3 +1,6 @@
+use std::pin::Pin;
+use tokio_stream::Stream;
+use async_stream::try_stream;
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, UploadBlockRequest, UploadBlockResponse};
@@ -83,6 +86,50 @@ impl proto::worker_service_server::WorkerService for WorkerService {
         }
         .instrument(span)
         .await
+    }
+
+    type DownloadBlockStream = Pin<Box<dyn Stream<Item = Result<proto::DownloadBlockResponse, tonic::Status>> + Send>>;
+
+    #[instrument(skip(self, request))]
+    async fn download_block(
+        &self,
+        request: tonic::Request<proto::DownloadBlockRequest>,
+    ) -> Result<tonic::Response<Self::DownloadBlockStream>, tonic::Status> {
+        let block_id = request
+            .into_inner()
+            .block_id
+            .ok_or_else(|| tonic::Status::invalid_argument("block_id is required"))?
+            .to_uuid();
+
+        info!(%block_id, "Block download request");
+
+        let fs = self.fs.clone();
+        let stream = try_stream! {
+            let path = block_id.to_string();
+            let meta = fs.stat(&path).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let total_size = meta.content_length();
+            let reader = fs.reader(&path).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let mut offset = 0;
+            let chunk_size = 1024 * 1024; // 1MB
+
+            while offset < total_size {
+                let to_read = std::cmp::min(chunk_size as u64, total_size - offset);
+                let buffer = reader.read(offset..offset + to_read).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
+                if buffer.is_empty() {
+                    break;
+                }
+                let bytes = buffer.to_vec();
+                let checksum = Sha256::digest(&bytes).to_vec();
+                let len = bytes.len() as u64;
+                yield proto::DownloadBlockResponse {
+                    data: bytes,
+                    checksum,
+                };
+                offset += len;
+            }
+        };
+
+        Ok(tonic::Response::new(Box::pin(stream) as Self::DownloadBlockStream))
     }
 }
 
@@ -201,6 +248,7 @@ impl WorkerService {
         let _ = self.update_tx.send(proto::BlockStatusUpdate {
             block_id: Some(proto::BlockId::from_uuid(block_id)),
             status: proto::block_status_update::Status::Finalized as i32,
+            size: total_size,
         }).await;
 
         Ok(UploadBlockResponse {

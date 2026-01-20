@@ -6,6 +6,16 @@ import "coordinator.proto";
 
 service WorkerService {
   rpc UploadBlock(stream UploadBlockRequest) returns (UploadBlockResponse) {}
+  rpc DownloadBlock(DownloadBlockRequest) returns (stream DownloadBlockResponse) {}
+}
+
+message DownloadBlockRequest {
+  coordinator.BlockId block_id = 1;
+}
+
+message DownloadBlockResponse {
+  bytes data = 1;
+  bytes checksum = 2;
 }
 
 message UploadBlockRequest {

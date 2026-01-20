@@ -121,6 +121,56 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(res)
     }
 
+    async fn get_file_blocks(
+        &self,
+        request: Request<proto::GetFileBlocksRequest>,
+    ) -> Result<Response<proto::GetFileBlocksResponse>, Status> {
+        let path = request.into_inner().path;
+        let entry = self.state.fs.stat(&path).await?;
+        
+        let block_ids = match entry.entry_type {
+            EntryType::File { .. } => {
+                let inode = self.state.fs.get_inode_by_id(entry.id).await?;
+                match inode.kind {
+                    crate::storage::inode::INodeKind::File { blocks } => blocks,
+                    _ => unreachable!("stat said it's a file"),
+                }
+            }
+            EntryType::Directory { .. } => {
+                return Err(Status::invalid_argument("Cannot get blocks of a directory"));
+            }
+        };
+
+        let mut blocks = Vec::with_capacity(block_ids.len());
+        for block_id in block_ids {
+            if let Some(info) = self.state.blocks.blocks.get(&block_id) {
+                let workers = info.locations.iter().filter_map(|&worker_id| {
+                    self.state.cluster.workers.get(&worker_id).map(|w| proto::WorkerInfo {
+                        id: w.id.0,
+                        advertise_addr: format!("http://{}", w.advertise_addr),
+                    })
+                }).collect();
+
+                blocks.push(proto::BlockLocation {
+                    block_id: Some(block_id.into()),
+                    size: info.size,
+                    workers,
+                });
+            } else {
+                warn!("Block {block_id} not found in blocks manager for file {path}");
+                // We should probably still return it but with empty locations? 
+                // Or maybe it's a fatal error?
+                blocks.push(proto::BlockLocation {
+                    block_id: Some(block_id.into()),
+                    size: 0,
+                    workers: vec![],
+                });
+            }
+        }
+
+        Ok(Response::new(proto::GetFileBlocksResponse { blocks }))
+    }
+
     async fn allocate_blocks(
         &self,
         request: Request<proto::AllocateBlocksRequest>,
@@ -321,7 +371,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         if let Err(unknown) = self
             .state
             .blocks
-            .handle_block_report(WorkerId(id), &inner.block_ids)
+            .handle_block_report(WorkerId(id), &inner.blocks)
             .await
         {
             Ok(Response::new(BlockReportResponse {

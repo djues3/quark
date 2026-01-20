@@ -3,3 +3,4 @@
 benches
 *.wal
 .config
+/temp
