@@ -1,6 +1,7 @@
 use std::{
     sync::Arc,
     time::{Duration, Instant},
+    collections::VecDeque,
 };
 
 use dashmap::{DashMap, DashSet};
@@ -38,6 +39,7 @@ pub struct WorkerInfo {
 #[derive(Debug)]
 pub struct Registry {
     pub workers: DashMap<WorkerId, WorkerInfo>,
+    pub command_queue: DashMap<WorkerId, VecDeque<quark_core::proto::WorkerCommand>>,
     pub next_worker_id: std::sync::atomic::AtomicU64,
     pub stale_threshold: Duration,
     pub dead_threshold: Duration,
@@ -48,6 +50,7 @@ impl Registry {
     pub fn new() -> Self {
         Registry {
             workers: DashMap::new(),
+            command_queue: DashMap::new(),
             next_worker_id: std::sync::atomic::AtomicU64::new(0),
             stale_threshold: Duration::from_secs(10),
             dead_threshold: Duration::from_mins(2),
@@ -78,6 +81,21 @@ impl Registry {
         self.workers.insert(id, info);
 
         (id.0, name)
+    }
+
+    pub fn add_command(&self, worker_id: WorkerId, command: quark_core::proto::WorkerCommand) {
+        self.command_queue
+            .entry(worker_id)
+            .or_default()
+            .push_back(command);
+    }
+
+    pub fn pop_commands(&self, worker_id: WorkerId) -> Vec<quark_core::proto::WorkerCommand> {
+        if let Some(mut queue) = self.command_queue.get_mut(&worker_id) {
+            queue.drain(..).collect()
+        } else {
+            vec![]
+        }
     }
 }
 

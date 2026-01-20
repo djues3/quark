@@ -16,7 +16,7 @@ use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use quark_core::tracing::{accept_trace, record_trace_id};
-use quark_worker::worker::HeartbeatDaemon;
+use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -79,6 +79,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_rx,
     );
     tokio::spawn(heartbeat_daemon.run());
+
+    let sweeper = PartFileSweeper::new(
+        operator.clone(),
+        config.gc_threshold_secs,
+        config.gc_interval_secs,
+    );
+    tokio::spawn(sweeper.run());
 
     let worker = WorkerService { 
         fs: operator,

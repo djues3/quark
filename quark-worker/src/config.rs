@@ -1,6 +1,10 @@
-use serde::{Serialize, Deserialize};
 use clap::Parser;
-use figment::{Figment, providers::{Format, Toml, Env, Serialized}};
+use figment::{
+    providers::{Env, Format, Serialized, Toml},
+    Figment,
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -9,6 +13,8 @@ pub struct WorkerConfig {
     pub data_dir: String,
     pub coordinator_addr: String,
     pub log_name: String,
+    pub gc_threshold_secs: Duration,
+    pub gc_interval_secs: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -19,6 +25,8 @@ impl Default for WorkerConfig {
             data_dir: "/tmp/quarkfs-worker/worker1/".into(),
             coordinator_addr: "http://[::1]:50000".into(),
             log_name: "quark_worker".into(),
+            gc_threshold_secs: Duration::from_hours(24),
+            gc_interval_secs: Duration::from_hours(1),
         }
     }
 }

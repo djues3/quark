@@ -78,10 +78,31 @@ impl HeartbeatDaemon {
                         incremental_updates,
                     }))
                     .await;
-                if let Err(err) = res {
-                    warn!("Error while sending heartbeat to coordinator: {err}")
-                } else {
-                    debug!("Heartbeat ok")
+                match res {
+                    Ok(res) => {
+                        debug!("Heartbeat ok");
+                        let inner = res.into_inner();
+                        for command in inner.commands {
+                            if let Some(command) = command.command {
+                                match command {
+                                    proto::worker_command::Command::Delete(delete) => {
+                                        if let Some(block_id) = delete.block_id {
+                                            let uuid = block_id.to_uuid();
+                                            info!("Deleting block {} per coordinator command", uuid);
+                                            if let Err(e) = self.fs.delete(&uuid.to_string()).await {
+                                                warn!("Failed to delete block {}: {}", uuid, e);
+                                            }
+                                        }
+                                    }
+                                    proto::worker_command::Command::Replicate(_) => {
+                                        // TODO: Implement replication
+                                        warn!("Replication command received but not yet implemented");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => warn!("Error while sending heartbeat to coordinator: {err}"),
                 }
             }
                 .instrument(tracing::info_span!("heartbeat"))
@@ -110,7 +131,66 @@ impl HeartbeatDaemon {
         request.metadata_mut().insert("x-worker-name", name_token);
         request.metadata_mut().insert("x-worker-id", id_token);
 
-        client.block_report(request).await?;
+        let res = client.block_report(request).await?;
+        let inner = res.into_inner();
+        for block_id in inner.unrecognized_blocks {
+            let uuid = block_id.to_uuid();
+            info!(
+                "Deleting unrecognized block {} per coordinator response",
+                uuid
+            );
+            if let Err(e) = self.fs.delete(&uuid.to_string()).await {
+                warn!("Failed to delete unrecognized block {}: {}", uuid, e);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct PartFileSweeper {
+    fs: opendal::Operator,
+    threshold: Duration,
+    interval: Duration,
+}
+
+impl PartFileSweeper {
+    pub fn new(fs: opendal::Operator, threshold: Duration, interval: Duration) -> Self {
+        Self {
+            fs,
+            threshold,
+            interval,
+        }
+    }
+
+    pub async fn run(self) {
+        let mut interval = tokio::time::interval(self.interval);
+        loop {
+            interval.tick().await;
+            if let Err(e) = self.sweep().await {
+                warn!("Failed to sweep part files: {e}");
+            }
+        }
+    }
+
+    async fn sweep(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let entries = self.fs.list("").await?;
+        let now = std::time::SystemTime::now();
+
+        for entry in entries {
+            let name = entry.name();
+            if name.ends_with(".part") {
+                let meta = self.fs.stat(name).await?;
+                if let Some(last_modified) = meta.last_modified() {
+                    let last_modified: std::time::SystemTime = last_modified.into();
+                    if let Ok(elapsed) = now.duration_since(last_modified) {
+                        if elapsed > self.threshold {
+                            info!("Deleting abandoned part file: {}", name);
+                            self.fs.delete(name).await?;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

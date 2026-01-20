@@ -64,7 +64,25 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::DeleteResponse>, Status> {
         let inner = request.into_inner();
         let (path, recursive) = (inner.path, inner.recursive);
-        let _result = self.state.fs.delete(path, recursive).await?;
+        let block_ids = self.state.fs.delete(path, recursive).await?;
+
+        for block_id in block_ids {
+            if let Some((_, block_info)) = self.state.blocks.blocks.remove(&block_id) {
+                for worker_id in block_info.locations {
+                    self.state.cluster.add_command(
+                        worker_id,
+                        proto::WorkerCommand {
+                            command: Some(proto::worker_command::Command::Delete(
+                                proto::DeleteBlockCommand {
+                                    block_id: Some(block_id.into()),
+                                },
+                            )),
+                        },
+                    );
+                }
+            }
+        }
+
         Ok(Response::new(proto::DeleteResponse {}))
     }
 
@@ -282,10 +300,13 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             }
 
         match self.state.cluster.handle_heartbeat(id) {
-            Ok(_) => Ok(Response::new(proto::HeartbeatResponse {
-                commands: vec![],
-                request_full_report: false,
-            })),
+            Ok(_) => {
+                let commands = self.state.cluster.pop_commands(WorkerId(id));
+                Ok(Response::new(proto::HeartbeatResponse {
+                    commands,
+                    request_full_report: false,
+                }))
+            }
             Err(e) => Err(Status::unauthenticated(e.to_string())),
         }
     }
