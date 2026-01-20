@@ -77,7 +77,7 @@ async fn test_block_report_e2e() {
         },
     );
 
-    let (_, update_rx) = tokio::sync::mpsc::channel(1);
+    let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
 
     // 4. Start HeartbeatDaemon to trigger block report
     let heartbeat_daemon = HeartbeatDaemon::new(
@@ -87,6 +87,7 @@ async fn test_block_report_e2e() {
         Duration::from_secs(1),
         operator.clone(),
         update_rx,
+        update_tx,
     );
 
     // We expect the daemon to send the report on startup
@@ -174,7 +175,7 @@ async fn test_block_report_multiple_workers() {
         let worker_addr = format!("127.0.0.1:5000{}", i + 2);
         let (worker_id, worker_name) = state.cluster.insert_worker(worker_addr);
 
-        let (_, update_rx) = tokio::sync::mpsc::channel(1);
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
         let daemon = HeartbeatDaemon::new(
             worker_id,
             worker_name,
@@ -182,6 +183,7 @@ async fn test_block_report_multiple_workers() {
             Duration::from_secs(1),
             operator,
             update_rx,
+            update_tx,
         );
         worker_daemons.push(daemon);
     }

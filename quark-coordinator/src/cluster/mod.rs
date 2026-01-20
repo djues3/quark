@@ -7,7 +7,7 @@ use std::{
 use dashmap::{DashMap, DashSet};
 use petname::{Generator, Petnames};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, debug};
 
 use crate::{BlockId, WorkerId};
 
@@ -162,4 +162,99 @@ impl Default for Registry {
 pub enum HeartbeatError {
     #[error("Worker ID {0} not found in registry")]
     UnknownWorker(u64),
+}
+
+pub struct ReplicationMonitor {
+    registry: Arc<Registry>,
+    blocks: Arc<crate::storage::blocks::Manager>,
+    replication_factor: u8,
+    interval: Duration,
+}
+
+impl ReplicationMonitor {
+    pub fn new(
+        registry: Arc<Registry>,
+        blocks: Arc<crate::storage::blocks::Manager>,
+        replication_factor: u8,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            registry,
+            blocks,
+            replication_factor,
+            interval,
+        }
+    }
+
+    pub async fn run(self) {
+        let mut interval = tokio::time::interval(self.interval);
+        loop {
+            interval.tick().await;
+            self.check_replication().await;
+        }
+    }
+
+    async fn check_replication(&self) {
+        debug!("Checking for under-replicated blocks...");
+        let live_workers: Vec<_> = self
+            .registry
+            .workers
+            .iter()
+            .filter(|r| r.value().status == WorkerStatus::Live)
+            .map(|r| (*r.key(), r.value().advertise_addr.clone()))
+            .collect();
+
+        if live_workers.len() < 2 {
+            return;
+        }
+
+        for entry in self.blocks.blocks.iter() {
+            let block_id = *entry.key();
+            let info = entry.value();
+
+            if !info.locations.is_empty() && info.locations.len() < self.replication_factor as usize {
+                // Find target workers that don't have this block
+                let targets: Vec<_> = live_workers
+                    .iter()
+                    .filter(|(id, _)| !info.locations.contains(id))
+                    .collect();
+
+                if let Some(&(target_id, _)) = targets.first() {
+                    // Find source workers
+                    let sources: Vec<_> = info
+                        .locations
+                        .iter()
+                        .filter_map(|&src_id| {
+                            self.registry.workers.get(&src_id).map(|w| quark_core::proto::WorkerInfo {
+                                id: w.id.0,
+                                advertise_addr: format!("http://{}", w.advertise_addr),
+                            })
+                        })
+                        .collect();
+
+                    if !sources.is_empty() {
+                        info!(
+                            "Block {} is under-replicated ({}/{}), triggering replication to worker {}",
+                            block_id,
+                            info.locations.len(),
+                            self.replication_factor,
+                            target_id
+                        );
+
+                        self.registry.add_command(
+                            *target_id,
+                            quark_core::proto::WorkerCommand {
+                                command: Some(quark_core::proto::worker_command::Command::Replicate(
+                                    quark_core::proto::ReplicateBlockCommand {
+                                        block_id: Some(block_id.into()),
+                                        source_workers: sources,
+                                    },
+                                )),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

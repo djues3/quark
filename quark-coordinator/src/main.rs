@@ -47,6 +47,15 @@ async fn run_daemon_threads(state: Arc<CoordinatorState>) {
     // Start background monitors and loops
     tokio::spawn(LeasePurgeLoop::new(state.leases.clone(), Duration::from_secs(30)).run());
     tokio::spawn(WorkerHealthMonitor::new(state.cluster.clone()).run());
+    tokio::spawn(
+        quark_coordinator::cluster::ReplicationMonitor::new(
+            state.cluster.clone(),
+            state.blocks.clone(),
+            state.config.default_replication_factor,
+            Duration::from_secs(30),
+        )
+        .run(),
+    );
 }
 
 fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {

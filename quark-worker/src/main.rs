@@ -77,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(10),
         operator.clone(),
         update_rx,
+        update_tx.clone(),
     );
     tokio::spawn(heartbeat_daemon.run());
 

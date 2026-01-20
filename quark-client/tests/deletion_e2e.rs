@@ -47,7 +47,7 @@ async fn test_deletion_e2e() {
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
     let worker_service = WorkerService {
         fs: operator.clone(),
-        update_tx,
+        update_tx: update_tx.clone(),
     };
     let worker_addr_parsed = worker_addr.parse().unwrap();
     tokio::spawn(async move {
@@ -76,6 +76,7 @@ async fn test_deletion_e2e() {
         Duration::from_millis(200), // Fast heartbeat for test
         operator.clone(),
         update_rx,
+        update_tx,
     );
     tokio::spawn(heartbeat_daemon.run());
 

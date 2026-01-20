@@ -1,14 +1,17 @@
+use quark_core::proto;
+use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
+use quark_core::proto::worker_service_client::WorkerServiceClient;
+use quark_core::proto::{BlockReportRequest, HeartbeatRequest};
+use quark_core::tracing::grpc::send_trace;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+use tokio_stream::StreamExt;
 use tonic::metadata::MetadataValue;
-use tonic::Request;
 use tonic::service::InterceptorLayer;
+use tonic::Request;
 use tower::ServiceBuilder;
 use tracing::{debug, info, warn, Instrument};
 use uuid::Uuid;
-use quark_core::proto;
-use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
-use quark_core::proto::{BlockReportRequest, HeartbeatRequest};
-use quark_core::tracing::grpc::send_trace;
 
 pub struct HeartbeatDaemon {
     worker_id: u64,
@@ -17,6 +20,7 @@ pub struct HeartbeatDaemon {
     interval: Duration,
     fs: opendal::Operator,
     update_rx: tokio::sync::mpsc::Receiver<proto::BlockStatusUpdate>,
+    update_tx: tokio::sync::mpsc::Sender<proto::BlockStatusUpdate>,
 }
 
 impl HeartbeatDaemon {
@@ -27,6 +31,7 @@ impl HeartbeatDaemon {
         interval: Duration,
         fs: opendal::Operator,
         update_rx: tokio::sync::mpsc::Receiver<proto::BlockStatusUpdate>,
+        update_tx: tokio::sync::mpsc::Sender<proto::BlockStatusUpdate>,
     ) -> Self {
         Self {
             worker_id,
@@ -35,6 +40,7 @@ impl HeartbeatDaemon {
             interval,
             fs,
             update_rx,
+            update_tx,
         }
     }
 
@@ -94,9 +100,31 @@ impl HeartbeatDaemon {
                                             }
                                         }
                                     }
-                                    proto::worker_command::Command::Replicate(_) => {
-                                        // TODO: Implement replication
-                                        warn!("Replication command received but not yet implemented");
+                                    proto::worker_command::Command::Replicate(replicate) => {
+                                        let block_id = replicate.block_id;
+                                        let sources = replicate.source_workers;
+                                        let fs = self.fs.clone();
+                                        let update_tx = self.update_tx.clone();
+
+                                        tokio::spawn(async move {
+                                            if let Some(block_id) = block_id {
+                                                let uuid = block_id.to_uuid();
+                                                info!("Starting replication for block {} from {} sources", uuid, sources.len());
+                                                match Self::download_and_save(fs, block_id, sources).await {
+                                                    Ok(size) => {
+                                                        info!("Successfully replicated block {}, size: {}", uuid, size);
+                                                        let _ = update_tx.send(proto::BlockStatusUpdate {
+                                                            block_id: Some(block_id),
+                                                            status: proto::block_status_update::Status::Finalized as i32,
+                                                            size,
+                                                        }).await;
+                                                    }
+                                                    Err(e) => {
+                                                        warn!("Failed to replicate block {}: {}", uuid, e);
+                                                    }
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -110,7 +138,10 @@ impl HeartbeatDaemon {
         }
     }
 
-    async fn send_block_report(&self, client: &mut CoordinatorServiceClient<tonic::transport::Channel>) -> Result<(), Box<dyn std::error::Error>> {
+    async fn send_block_report(
+        &self,
+        client: &mut CoordinatorServiceClient<tonic::transport::Channel>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let entries = self.fs.list("").await?;
         let mut blocks = Vec::new();
 
@@ -149,6 +180,65 @@ impl HeartbeatDaemon {
         }
         Ok(())
     }
+
+    async fn download_and_save(
+        fs: opendal::Operator,
+        block_id: proto::BlockId,
+        sources: Vec<proto::WorkerInfo>,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let uuid = block_id.to_uuid();
+        let mut last_error = None;
+
+        for source in sources {
+            match Self::download_from_worker(fs.clone(), block_id, &source.advertise_addr).await {
+                Ok(size) => return Ok(size),
+                Err(e) => {
+                    warn!(
+                        "Failed to replicate block {} from {}: {}",
+                        uuid, source.advertise_addr, e
+                    );
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| "No sources available".into()))
+    }
+
+    async fn download_from_worker(
+        fs: opendal::Operator,
+        block_id: proto::BlockId,
+        addr: &str,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let channel = quark_core::net::connect_grpc(addr.to_string()).await?;
+        let mut client = WorkerServiceClient::new(channel);
+        let mut stream = client
+            .download_block(proto::DownloadBlockRequest {
+                block_id: Some(block_id),
+            })
+            .await?
+            .into_inner();
+
+        let uuid = block_id.to_uuid();
+        let part_file = format!("{}.{}.replicate.part", uuid, Uuid::now_v7());
+        let mut total_size = 0;
+
+        while let Some(res) = stream.next().await {
+            let chunk = res?;
+            // Verify checksum
+            let actual_checksum = Sha256::digest(&chunk.data).to_vec();
+            if actual_checksum != chunk.checksum {
+                return Err("Checksum mismatch during replication".into());
+            }
+
+            let data_len = chunk.data.len() as u64;
+            fs.write_with(&part_file, chunk.data).append(true).await?;
+            total_size += data_len;
+        }
+
+        fs.rename(&part_file, &uuid.to_string()).await?;
+        Ok(total_size)
+    }
 }
 
 pub struct PartFileSweeper {
@@ -186,11 +276,11 @@ impl PartFileSweeper {
                 let meta = self.fs.stat(name).await?;
                 if let Some(last_modified) = meta.last_modified() {
                     let last_modified: std::time::SystemTime = last_modified.into();
-                    if let Ok(elapsed) = now.duration_since(last_modified) {
-                        if elapsed > self.threshold {
-                            info!("Deleting abandoned part file: {}", name);
-                            self.fs.delete(name).await?;
-                        }
+                    if let Ok(elapsed) = now.duration_since(last_modified)
+                        && elapsed > self.threshold
+                    {
+                        info!("Deleting abandoned part file: {}", name);
+                        self.fs.delete(name).await?;
                     }
                 }
             }

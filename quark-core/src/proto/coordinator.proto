@@ -180,7 +180,7 @@ message DeleteBlockCommand {
 
 message ReplicateBlockCommand {
   BlockId block_id = 1;
-  repeated WorkerInfo target_workers = 2;
+  repeated WorkerInfo source_workers = 2;
 }
 
 message BlockReportRequest {

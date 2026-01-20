@@ -66,6 +66,7 @@ async fn test_incremental_update_e2e() {
         Duration::from_millis(200), // Short interval for test
         operator.clone(),
         update_rx,
+        update_tx.clone(),
     );
     tokio::spawn(heartbeat_daemon.run());
 
