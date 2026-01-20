@@ -15,7 +15,20 @@ pub struct INodeId(pub Uuid);
 
 /// A unique identifier for a data block (e.g., a 64MB chunk of a file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockId(pub u64);
+pub struct BlockId(pub Uuid);
+
+impl From<BlockId> for quark_core::proto::BlockId {
+    fn from(value: BlockId) -> Self {
+        let (high, low) = value.0.as_u64_pair();
+        Self { high, low }
+    }
+}
+
+impl From<quark_core::proto::BlockId> for BlockId {
+    fn from(value: quark_core::proto::BlockId) -> Self {
+        Self(Uuid::from_u64_pair(value.high, value.low))
+    }
+}
 
 /// A unique identifier for a registered worker/chunkserver node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

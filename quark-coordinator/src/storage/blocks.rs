@@ -14,22 +14,17 @@ pub struct BlockInfo {
 #[derive(Debug)]
 pub struct Manager {
     pub blocks: DashMap<BlockId, BlockInfo>,
-    next_block_id: std::sync::atomic::AtomicU64,
 }
 
 impl Manager {
     pub fn new() -> Self {
         Self {
             blocks: DashMap::new(),
-            next_block_id: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn allocate_block(&self, block_info: BlockInfo) -> BlockId {
-        let id = self
-            .next_block_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let block_id = BlockId(id);
+        let block_id = BlockId(uuid::Uuid::now_v7());
         self.blocks.insert(block_id, block_info);
         block_id
     }
@@ -37,10 +32,10 @@ impl Manager {
     pub async fn handle_block_report(
         &self,
         worker_id: WorkerId,
-        block_ids: &[u64],
+        block_ids: &[quark_core::proto::BlockId],
     ) -> Result<(), Vec<BlockId>> {
         let mut unknown = Vec::new();
-        block_ids.iter().map(|id| BlockId(*id)).for_each(|id| {
+        block_ids.iter().map(|&id| BlockId::from(id)).for_each(|id| {
             if let Some(mut block_info) = self.blocks.get_mut(&id) {
                 // Blocks will have few (<10) replicas, so a linear scan is fine.
                 if !block_info.locations.contains(&worker_id) {
@@ -50,6 +45,42 @@ impl Manager {
                 unknown.push(id);
             }
         });
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(unknown)
+        }
+    }
+
+    pub async fn handle_incremental_updates(
+        &self,
+        worker_id: WorkerId,
+        updates: &[quark_core::proto::BlockStatusUpdate],
+    ) -> Result<(), Vec<BlockId>> {
+        let mut unknown = Vec::new();
+        for update in updates {
+            if let Some(block_id_proto) = &update.block_id {
+                let id = BlockId::from(*block_id_proto);
+                if let Some(mut block_info) = self.blocks.get_mut(&id) {
+                    let status = quark_core::proto::block_status_update::Status::try_from(update.status)
+                        .unwrap_or(quark_core::proto::block_status_update::Status::Finalized);
+                    
+                    match status {
+                        quark_core::proto::block_status_update::Status::Finalized => {
+                            if !block_info.locations.contains(&worker_id) {
+                                block_info.locations.push(worker_id);
+                            }
+                        }
+                        quark_core::proto::block_status_update::Status::Deleted
+                        | quark_core::proto::block_status_update::Status::Corrupted => {
+                            block_info.locations.retain(|&w| w != worker_id);
+                        }
+                    }
+                } else {
+                    unknown.push(id);
+                }
+            }
+        }
         if unknown.is_empty() {
             Ok(())
         } else {

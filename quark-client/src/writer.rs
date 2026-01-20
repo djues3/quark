@@ -140,12 +140,12 @@ impl BlockWriter {
 
             debug!(
                 block_idx,
-                block_id = allocated_block.block_id,
+                block_id = ?allocated_block.block_id,
                 block_size,
                 "Uploading block"
             );
 
-            if let Some(worker_info) = allocated_block.workers.first() {
+            if let (Some(worker_info), Some(block_id)) = (allocated_block.workers.first(), allocated_block.block_id) {
                 let rest = allocated_block
                     .workers
                     .iter()
@@ -153,19 +153,19 @@ impl BlockWriter {
                     .map(|w| w.advertise_addr.to_string())
                     .collect::<Vec<_>>();
                 if let Err(e) = self.upload_block_to_worker(
-                    allocated_block.block_id,
+                    block_id,
                     Bytes::from(block_data),
                     &worker_info.advertise_addr,
                     rest,
                 )
                 .await {
-                    warn!(block_id = allocated_block.block_id, error = %e, "Failed to upload block, failing file");
+                    warn!(block_id = ?block_id, error = %e, "Failed to upload block, failing file");
                     self.coordinator.fail_file(file_id.clone()).await?;
                     return Err(e);
                 }
             } else {
                 warn!(
-                    block_id = allocated_block.block_id,
+                    block_id = ?allocated_block.block_id,
                     worker_info = allocated_block
                         .workers
                         .iter()
@@ -226,12 +226,12 @@ impl BlockWriter {
 
             debug!(
                 block_idx,
-                block_id = allocated_block.block_id,
+                block_id = ?allocated_block.block_id,
                 block_size = block_data.len(),
                 "Uploading block"
             );
 
-            if let Some(worker_info) = allocated_block.workers.first() {
+            if let (Some(worker_info), Some(block_id)) = (allocated_block.workers.first(), allocated_block.block_id) {
                 let rest = allocated_block
                     .workers
                     .iter()
@@ -239,7 +239,7 @@ impl BlockWriter {
                     .map(|w| w.advertise_addr.clone())
                     .collect::<Vec<_>>();
                 self.upload_block_to_worker(
-                    allocated_block.block_id,
+                    block_id,
                     Bytes::from(block_data),
                     &worker_info.advertise_addr,
                     rest,
@@ -247,7 +247,7 @@ impl BlockWriter {
                 .await?;
             } else {
                 warn!(
-                    block_id = allocated_block.block_id,
+                    block_id = ?allocated_block.block_id,
                     "No workers assigned for block"
                 );
             }
@@ -267,13 +267,13 @@ impl BlockWriter {
     #[instrument(skip(self, data))]
     pub async fn upload_block_to_worker(
         &mut self,
-        block_id: u64,
+        block_id: quark_core::proto::BlockId,
         data: Bytes,
         worker_addr: impl Into<String> + std::fmt::Debug,
         pipeline: Vec<String>,
     ) -> Result<u64> {
         let worker_addr = worker_addr.into();
-        info!(block_id, worker_addr = %worker_addr, "Uploading block to worker");
+        info!(?block_id, worker_addr = %worker_addr, "Uploading block to worker");
 
         let chunk_size = self.config.chunk_size;
 

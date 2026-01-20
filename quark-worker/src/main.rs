@@ -7,7 +7,7 @@ use quark_core::proto::{
     RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
-use quark_worker::service::worker::{HeartbeatDaemon, WorkerService};
+use quark_worker::service::worker::WorkerService;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
@@ -16,7 +16,7 @@ use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use quark_core::tracing::{accept_trace, record_trace_id};
-
+use quark_worker::worker::HeartbeatDaemon;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -68,15 +68,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = inner.node_name;
     let id = inner.id;
 
+    let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
+
     let heartbeat_daemon = HeartbeatDaemon::new(
         id,
         name,
         channel.clone(),
         Duration::from_secs(10),
+        operator.clone(),
+        update_rx,
     );
     tokio::spawn(heartbeat_daemon.run());
 
-    let worker = WorkerService { fs: operator };
+    let worker = WorkerService { 
+        fs: operator,
+        update_tx,
+    };
 
     info!("Quark worker listening on {}", addr);
 

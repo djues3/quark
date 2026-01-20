@@ -32,8 +32,10 @@ async fn setup_test_env() -> (
     let builder = builder.root(temp_dir.path().to_str().unwrap());
     let operator = opendal::Operator::new(builder).unwrap().finish();
 
+    let (update_tx, _) = tokio::sync::mpsc::channel(1);
     let service = WorkerService {
         fs: operator.clone(),
+        update_tx,
     };
     let service = proto::worker_service_server::WorkerServiceServer::new(service);
 
@@ -65,14 +67,15 @@ async fn test_upload_block_success() {
     let (mut client, _, fs) = setup_test_env().await;
 
     // --- Prepare Data ---
-    let block_id = 0;
+    let block_id = uuid::Uuid::now_v7();
+    let proto_block_id = Some(proto::BlockId::from_uuid(block_id));
     let chunk1_data = b"Hello, ".to_vec();
     let chunk2_data = b"World!".to_vec();
     let full_content = [chunk1_data.clone(), chunk2_data.clone()].concat();
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id,
+                block_id: proto_block_id.clone(),
                 pipeline: vec![]
             })),
         },
@@ -99,7 +102,7 @@ async fn test_upload_block_success() {
     let response = response.into_inner();
 
     // --- Assert Response ---
-    assert_eq!(response.block_id, block_id);
+    assert_eq!(response.block_id, proto_block_id);
     assert_eq!(response.size, full_content.len() as u64);
 
     // --- Assert Side-Effect (Data was actually written) ---
@@ -113,13 +116,14 @@ async fn test_upload_block_checksum_mismatch() {
     // --- Setup ---
     let (mut client, _, fs) = setup_test_env().await;
 
-    let block_id = 0;
+    let block_id = uuid::Uuid::now_v7();
+    let proto_block_id = Some(proto::BlockId::from_uuid(block_id));
 
     // --- Prepare Data ---
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id,
+                block_id: proto_block_id,
                 pipeline: vec![],
             })),
         },

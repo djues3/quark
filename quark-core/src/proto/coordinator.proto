@@ -107,8 +107,13 @@ message FailFileResponse {
   bool success = 1;
 }
 
+message BlockId {
+  fixed64 high = 1;
+  fixed64 low = 2;
+}
+
 message AllocatedBlock {
-  uint64 block_id = 1;
+  BlockId block_id = 1;
   repeated WorkerInfo workers = 2;
 }
 
@@ -132,7 +137,7 @@ message HeartbeatRequest {
 }
 
 message BlockStatusUpdate {
-  uint64 block_id = 1;
+  BlockId block_id = 1;
   enum Status {
     FINALIZED = 0;
     DELETED = 1;
@@ -154,19 +159,19 @@ message WorkerCommand {
 }
 
 message DeleteBlockCommand {
-  uint64 block_id = 1;
+  BlockId block_id = 1;
 }
 
 message ReplicateBlockCommand {
-  uint64 block_id = 1;
+  BlockId block_id = 1;
   repeated WorkerInfo target_workers = 2;
 }
 
 message BlockReportRequest {
-  repeated uint64 block_ids = 1;
+  repeated BlockId block_ids = 1;
 }
 
 
 message BlockReportResponse {
-  repeated uint64 unrecognized_blocks = 1;
+  repeated BlockId unrecognized_blocks = 1;
 }

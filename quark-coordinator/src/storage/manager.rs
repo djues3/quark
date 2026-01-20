@@ -126,7 +126,12 @@ impl FsManager {
         blocks: Vec<BlockId>,
     ) -> Result<(), FileError> {
         let (id_high, id_low) = file_id.0.as_u64_pair();
-        let block_ids = blocks.iter().map(|b| b.0).collect();
+        let mut block_id_pairs = Vec::with_capacity(blocks.len() * 2);
+        for b in &blocks {
+            let (high, low) = b.0.as_u64_pair();
+            block_id_pairs.push(high);
+            block_id_pairs.push(low);
+        }
 
         let mut inner = self.inner.write().await;
 
@@ -134,7 +139,7 @@ impl FsManager {
             .append_to_wal(Op::AllocateBlocks(wal::AllocateBlocks {
                 id_high,
                 id_low,
-                block_ids,
+                block_ids: block_id_pairs,
             }))
             .await?;
 
@@ -198,7 +203,12 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
         }
         Op::AllocateBlocks(alloc) => {
             let id = INodeId(uuid::Uuid::from_u64_pair(alloc.id_high, alloc.id_low));
-            let blocks = alloc.block_ids.into_iter().map(BlockId).collect::<Vec<_>>();
+            let mut blocks = Vec::with_capacity(alloc.block_ids.len() / 2);
+            for i in (0..alloc.block_ids.len()).step_by(2) {
+                let high = alloc.block_ids[i];
+                let low = alloc.block_ids[i + 1];
+                blocks.push(BlockId(uuid::Uuid::from_u64_pair(high, low)));
+            }
             fs.allocate_blocks_to_id(id, blocks)
                 .expect("Failed to allocate blocks during replay");
         }

@@ -491,10 +491,10 @@ mod tests {
         fs.create_directory("/a/b/c/").unwrap();
         fs.create_file("/a/b/c/file.txt").unwrap();
         fs.create_file("/a/file1.txt").unwrap();
-        let blocks = [BlockId(1), BlockId(2), BlockId(3)];
+        let blocks = [BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7())];
         fs.allocate_blocks("/a/file1.txt", blocks).unwrap();
-        let blocks = [BlockId(4), BlockId(5), BlockId(6)];
-        fs.allocate_blocks("/a/b/c/file.txt", blocks).unwrap();
+        let blocks2 = [BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7())];
+        fs.allocate_blocks("/a/b/c/file.txt", blocks2).unwrap();
 
         let id = fs.get_inode("/a/").unwrap().id;
 
@@ -507,15 +507,12 @@ mod tests {
         assert!(fs.get_inode("/a/file1.txt").is_err());
 
         // verify all blocks are returned by delete so that they can be deallocated
-        let check = [
-            BlockId(1),
-            BlockId(2),
-            BlockId(3),
-            BlockId(4),
-            BlockId(5),
-            BlockId(6),
-        ];
-        assert!(check.iter().all(|b| returned_blocks.contains(b)));
+        for b in blocks {
+            assert!(returned_blocks.contains(&b));
+        }
+        for b in blocks2 {
+            assert!(returned_blocks.contains(&b));
+        }
 
         // verify deleted `INode` is not in the namsepace
         let read = fs.namespace;

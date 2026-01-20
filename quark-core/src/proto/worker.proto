@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package worker;
 
+import "coordinator.proto";
+
 service WorkerService {
   rpc UploadBlock(stream UploadBlockRequest) returns (UploadBlockResponse) {}
 }
@@ -15,7 +17,7 @@ message UploadBlockRequest {
 
 
 message BlockMetadata {
-  uint64 block_id = 1;
+  coordinator.BlockId block_id = 1;
   repeated string pipeline = 2;
 }
 
@@ -26,6 +28,6 @@ message DataChunk {
 }
 
 message UploadBlockResponse {
-  uint64 block_id = 1;
+  coordinator.BlockId block_id = 1;
   uint64 size = 2; 
 }

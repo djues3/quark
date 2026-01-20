@@ -48,8 +48,10 @@ async fn test_upload_e2e() {
     let builder = opendal::services::Fs::default().root(worker_storage.to_str().unwrap());
     let operator = opendal::Operator::new(builder).unwrap().finish();
 
+    let (update_tx, _) = tokio::sync::mpsc::channel(100);
     let worker_service = WorkerService {
         fs: operator.clone(),
+        update_tx,
     };
     let worker_addr_parsed = worker_addr.parse().unwrap();
     tokio::spawn(async move {

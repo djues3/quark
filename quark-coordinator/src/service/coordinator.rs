@@ -167,7 +167,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             block_ids.push(block_id);
 
             allocated_blocks.push(proto::AllocatedBlock {
-                block_id: block_id.0,
+                block_id: Some(block_id.into()),
                 workers: workers_to_use
                     .into_iter()
                     .map(|(id, addr)| proto::WorkerInfo {
@@ -271,12 +271,19 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         request: Request<proto::HeartbeatRequest>,
     ) -> Result<Response<proto::HeartbeatResponse>, Status> {
         let (id, name) = self.get_worker_data(&request)?;
+        let name = name.to_string();
+        let inner = request.into_inner();
 
-        debug!("Received heartbeat from ({id}, {name})");
+        debug!("Received heartbeat from ({id}, {name}) with {} incremental updates", inner.incremental_updates.len());
+
+        if !inner.incremental_updates.is_empty() {
+            if let Err(unknown) = self.state.blocks.handle_incremental_updates(WorkerId(id), &inner.incremental_updates).await {
+                warn!("Received incremental updates for {} unknown blocks from worker {id}", unknown.len());
+            }
+        }
 
         match self.state.cluster.handle_heartbeat(id) {
             Ok(_) => Ok(Response::new(proto::HeartbeatResponse {
-                // do nothing for now
                 commands: vec![],
                 request_full_report: false,
             })),
@@ -298,7 +305,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             .await
         {
             Ok(Response::new(BlockReportResponse {
-                unrecognized_blocks: unknown.into_iter().map(|b| b.0).collect(),
+                unrecognized_blocks: unknown.into_iter().map(Into::into).collect(),
             }))
         } else {
             Ok(Response::new(BlockReportResponse {
@@ -354,7 +361,7 @@ impl CoordinatorService {
 
 impl From<DirectoryEntry> for proto::INode {
     fn from(value: DirectoryEntry) -> Self {
-        let (low, high) = value.id.0.as_u64_pair();
+        let (high, low) = value.id.0.as_u64_pair();
         Self {
             name: value.name,
             id_high: high,

@@ -61,7 +61,7 @@ impl WorkerClient {
     #[instrument(skip(self, data))]
     pub async fn upload_block(
         &mut self,
-        block_id:  u64,
+        block_id:  quark_core::proto::BlockId,
         data: Bytes,
         chunk_size: Option<usize>,
         pipeline: Vec<String>,
@@ -70,7 +70,7 @@ impl WorkerClient {
         let total_size = data.len();
 
         debug!(
-            block_id,
+            ?block_id,
             total_size,
             chunk_size,
             "Uploading block"
@@ -80,7 +80,7 @@ impl WorkerClient {
         let response = self.inner.upload_block(requests).await?.into_inner();
 
         debug!(
-            block_id,
+            ?block_id,
             size = response.size,
             "Block upload complete"
         );
@@ -98,7 +98,7 @@ impl WorkerClient {
     #[instrument(skip(self, reader))]
     pub async fn upload_block_from_reader<R>(
         &mut self,
-        block_id: u64,
+        block_id: quark_core::proto::BlockId,
         mut reader: R,
         chunk_size: Option<usize>,
         pipeline: Vec<String>
@@ -111,7 +111,7 @@ impl WorkerClient {
         let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
 
         debug!(
-            block_id,
+            ?block_id,
             chunk_size,
             "Uploading block from reader"
         );
@@ -121,7 +121,7 @@ impl WorkerClient {
         tx.send(UploadBlockRequest {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
-                    block_id,
+                    block_id: Some(block_id),
                     pipeline
                 },
             )),
@@ -129,6 +129,7 @@ impl WorkerClient {
         .await
         .map_err(|_| ClientError::Io(std::io::Error::other("channel closed")))?;
 
+        let b_id_clone = block_id.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; chunk_size];
             loop {
@@ -147,7 +148,7 @@ impl WorkerClient {
                         };
                         if tx.send(request).await.is_err() {
                             tracing::error!(
-                                block_id,
+                                block_id = ?b_id_clone,
                                 "Failed to send chunk"
                             );
                             break;
@@ -155,7 +156,7 @@ impl WorkerClient {
                     }
                     Err(e) => {
                         tracing::error!(
-                            block_id,
+                            block_id = ?b_id_clone,
                             error = %e,
                             "Error reading from source"
                         );
@@ -168,7 +169,7 @@ impl WorkerClient {
         let response = self.inner.upload_block(stream).await?.into_inner();
 
         debug!(
-            block_id,
+            ?block_id,
             size = response.size,
             "Block upload from reader complete"
         );
@@ -179,7 +180,7 @@ impl WorkerClient {
     /// Create a stream of upload requests from data.
     fn create_upload_stream(
         &self,
-        block_id: u64,
+        block_id: quark_core::proto::BlockId,
         data: Bytes,
         chunk_size: usize,
         pipeline: Vec<String>,
@@ -187,7 +188,7 @@ impl WorkerClient {
         let metadata = UploadBlockRequest {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
-                    block_id,
+                    block_id: Some(block_id),
                     pipeline
                 },
             )),

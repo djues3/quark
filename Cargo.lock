@@ -1483,6 +1483,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "turmoil",
+ "uuid",
 ]
 
 [[package]]
