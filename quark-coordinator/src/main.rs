@@ -5,13 +5,16 @@ use quark_core::{
     tracing::{accept_trace, record_trace_id},
 };
 use std::{error::Error, fmt::Debug};
+use std::sync::Arc;
+use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
 use tonic::transport::Server;
 use tower::ServiceBuilder;
 use tracing::info;
+use quark_coordinator::cluster::WorkerHealthMonitor;
+use quark_coordinator::storage::lease::LeasePurgeLoop;
 
-// TODO: add config to coordinator
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = quark_coordinator::config::load_config();
@@ -19,11 +22,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let addr = config.listen_addr.parse()?;
 
-    let state = CoordinatorState::new(config).await;
-    // arc clone is relatively cheap
-    state.cluster.clone().start_background_thread();
-    state.leases.clone().start_background_thread();
-    let coordinator_service = CoordinatorService::new(state);
+    let state = Arc::new(CoordinatorState::new(config).await);
+
+    let coordinator_service = CoordinatorService::new(state.clone());
+    run_daemon_threads(state).await;
 
     info!("Quark coordinator listening on {addr}");
 
@@ -39,6 +41,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await?;
 
     Ok(())
+}
+
+async fn run_daemon_threads(state: Arc<CoordinatorState>) {
+    // Start background monitors and loops
+    tokio::spawn(LeasePurgeLoop::new(state.leases.clone(), Duration::from_secs(30)).run());
+    tokio::spawn(WorkerHealthMonitor::new(state.cluster.clone()).run());
 }
 
 fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {

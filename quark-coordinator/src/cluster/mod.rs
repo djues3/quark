@@ -79,36 +79,46 @@ impl Registry {
 
         (id.0, name)
     }
+}
 
-    /// Starts a background thread that will monitor worker health.
-    pub fn start_background_thread(self: Arc<Self>) {
-        tokio::spawn(async move {
-            let this = self.clone();
-            loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                let now = Instant::now();
-                for mut entry in this.workers.iter_mut() {
-                    if entry.status == WorkerStatus::Dead {
-                        continue;
-                    }
-                    if let Some(heartbeat) = entry.last_heartbeat {
-                        let elapsed = now.duration_since(heartbeat);
-                        if elapsed > self.dead_threshold {
-                            assert_eq!(entry.status, WorkerStatus::Stale);
-                            info!("Worker ({}, {}) is dead.", entry.id, entry.name);
-                            entry.status = WorkerStatus::Dead
-                        } else if elapsed > self.stale_threshold {
-                            if entry.status == WorkerStatus::Stale {
-                                continue;
-                            }
-                            info!("Worker ({}, {}) is stale.", entry.id, entry.name);
-                            entry.status = WorkerStatus::Stale
+pub struct WorkerHealthMonitor {
+    registry: Arc<Registry>,
+}
+
+impl WorkerHealthMonitor {
+    pub fn new(registry: Arc<Registry>) -> Self {
+        Self { registry }
+    }
+
+    pub async fn run(self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            let now = Instant::now();
+            for mut entry in self.registry.workers.iter_mut() {
+                if entry.status == WorkerStatus::Dead {
+                    continue;
+                }
+                if let Some(heartbeat) = entry.last_heartbeat {
+                    let elapsed = now.duration_since(heartbeat);
+                    if elapsed > self.registry.dead_threshold {
+                        assert_eq!(entry.status, WorkerStatus::Stale);
+                        info!("Worker ({}, {}) is dead.", entry.id, entry.name);
+                        entry.status = WorkerStatus::Dead
+                    } else if elapsed > self.registry.stale_threshold {
+                        if entry.status == WorkerStatus::Stale {
+                            continue;
                         }
+                        info!("Worker ({}, {}) is stale.", entry.id, entry.name);
+                        entry.status = WorkerStatus::Stale
                     }
                 }
             }
-        });
+        }
     }
+}
+
+impl Registry {
 
     #[tracing::instrument(skip(self))]
     pub fn handle_heartbeat(&self, id: u64) -> Result<(), HeartbeatError> {

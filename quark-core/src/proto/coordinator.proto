@@ -19,6 +19,7 @@ service CoordinatorService {
   // Worker management
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc BlockReport(BlockReportRequest) returns (BlockReportResponse);
 }
 
 message CreateFileRequest {
@@ -126,5 +127,46 @@ message RegisterWorkerResponse {
   string node_name = 2;
 }
 
-message HeartbeatRequest {}
-message HeartbeatResponse {}
+message HeartbeatRequest {
+  repeated BlockStatusUpdate incremental_updates = 1;
+}
+
+message BlockStatusUpdate {
+  uint64 block_id = 1;
+  enum Status {
+    FINALIZED = 0;
+    DELETED = 1;
+    CORRUPTED = 2;
+  }
+  Status status = 2;
+}
+
+message HeartbeatResponse {
+  repeated WorkerCommand commands = 1;
+  bool request_full_report = 2;
+}
+
+message WorkerCommand {
+  oneof command {
+    DeleteBlockCommand delete = 1;
+    ReplicateBlockCommand replicate = 2;
+  }
+}
+
+message DeleteBlockCommand {
+  uint64 block_id = 1;
+}
+
+message ReplicateBlockCommand {
+  uint64 block_id = 1;
+  repeated WorkerInfo target_workers = 2;
+}
+
+message BlockReportRequest {
+  repeated uint64 block_ids = 1;
+}
+
+
+message BlockReportResponse {
+  repeated uint64 unrecognized_blocks = 1;
+}

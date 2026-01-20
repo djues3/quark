@@ -33,6 +33,29 @@ impl Manager {
         self.blocks.insert(block_id, block_info);
         block_id
     }
+
+    pub async fn handle_block_report(
+        &self,
+        worker_id: WorkerId,
+        block_ids: &[u64],
+    ) -> Result<(), Vec<BlockId>> {
+        let mut unknown = Vec::new();
+        block_ids.iter().map(|id| BlockId(*id)).for_each(|id| {
+            if let Some(mut block_info) = self.blocks.get_mut(&id) {
+                // Blocks will have few (<10) replicas, so a linear scan is fine.
+                if !block_info.locations.contains(&worker_id) {
+                    block_info.locations.push(worker_id);
+                }
+            } else {
+                unknown.push(id);
+            }
+        });
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(unknown)
+        }
+    }
 }
 
 impl Default for Manager {

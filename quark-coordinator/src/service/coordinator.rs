@@ -1,20 +1,26 @@
+use std::sync::Arc;
 use crate::{
-    CoordinatorState, INodeId,
-    storage::{DirectoryEntry, EntryType, FileError, lease::{LeaseError, LeaseHolder}},
+    CoordinatorState, INodeId, WorkerId,
+    storage::{
+        DirectoryEntry, EntryType, FileError,
+        lease::{LeaseError, LeaseHolder},
+    },
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
+use quark_core::proto::{
+    BlockReportRequest, BlockReportResponse, FailFileRequest, FailFileResponse,
+};
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
-use quark_core::proto::{FailFileRequest, FailFileResponse};
 
 #[derive(Debug, Clone)]
 pub struct CoordinatorService {
-    state: CoordinatorState,
+    state: Arc<CoordinatorState>,
 }
 
 impl CoordinatorService {
-    pub fn new(state: CoordinatorState) -> Self {
+    pub fn new(state: Arc<CoordinatorState>) -> Self {
         Self { state }
     }
 }
@@ -110,7 +116,10 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
         // Validate and renew the write lease (acquire_write succeeds if same owner)
         self.state.leases.acquire_write(file_id, holder)?;
-        debug!("Validated/renewed write lease for file {:?} by {:?}", file_id, holder);
+        debug!(
+            "Validated/renewed write lease for file {:?} by {:?}",
+            file_id, holder
+        );
 
         let count = inner.count as usize;
         let mut allocated_blocks = Vec::with_capacity(count);
@@ -147,10 +156,13 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
             info!("Choose {} workers for replicas", workers_to_use.len());
 
-            let block_id = self.state.blocks.allocate_block(crate::storage::blocks::BlockInfo {
-                locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
-                size: 0,
-            });
+            let block_id = self
+                .state
+                .blocks
+                .allocate_block(crate::storage::blocks::BlockInfo {
+                    locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
+                    size: 0,
+                });
 
             block_ids.push(block_id);
 
@@ -185,16 +197,21 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
         );
 
-
         self.state.fs.complete_file(file_id).await?;
 
         self.state.leases.release_write(&file_id, holder)?;
-        debug!("Released write lease for file {:?} by {:?}", file_id, holder);
-        
+        debug!(
+            "Released write lease for file {:?} by {:?}",
+            file_id, holder
+        );
+
         Ok(Response::new(proto::CompleteFileResponse { success: true }))
     }
 
-    async fn fail_file(&self, request: Request<FailFileRequest>) -> Result<Response<FailFileResponse>, Status> {
+    async fn fail_file(
+        &self,
+        request: Request<FailFileRequest>,
+    ) -> Result<Response<FailFileResponse>, Status> {
         let holder = self.get_lease_holder(&request)?;
         let inner = request.into_inner();
         let file_id = INodeId(
@@ -205,7 +222,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         self.state.fs.fail_file(file_id).await?;
 
         self.state.leases.release_write(&file_id, holder)?;
-        Ok(Response::new(proto::FailFileResponse { success: true }))
+        Ok(Response::new(FailFileResponse { success: true }))
     }
 
     #[tracing::instrument(skip(self, request))]
@@ -258,8 +275,35 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         debug!("Received heartbeat from ({id}, {name})");
 
         match self.state.cluster.handle_heartbeat(id) {
-            Ok(_) => Ok(Response::new(proto::HeartbeatResponse {})),
+            Ok(_) => Ok(Response::new(proto::HeartbeatResponse {
+                // do nothing for now
+                commands: vec![],
+                request_full_report: false,
+            })),
             Err(e) => Err(Status::unauthenticated(e.to_string())),
+        }
+    }
+
+    async fn block_report(
+        &self,
+        request: Request<BlockReportRequest>,
+    ) -> Result<Response<BlockReportResponse>, Status> {
+        let (id, _) = self.get_worker_data(&request)?;
+        let inner = request.into_inner();
+
+        if let Err(unknown) = self
+            .state
+            .blocks
+            .handle_block_report(WorkerId(id), &inner.block_ids)
+            .await
+        {
+            Ok(Response::new(BlockReportResponse {
+                unrecognized_blocks: unknown.into_iter().map(|b| b.0).collect(),
+            }))
+        } else {
+            Ok(Response::new(BlockReportResponse {
+                unrecognized_blocks: Vec::new(),
+            }))
         }
     }
 }
@@ -271,16 +315,12 @@ impl CoordinatorService {
             .get("x-worker-name")
             .ok_or_else(|| Status::unauthenticated("Missing name"))?
             .to_str()
-            .map_err(|_| {
-                Status::invalid_argument("Invalid name encoding, UTF-8 required")
-            })?;
+            .map_err(|_| Status::invalid_argument("Invalid name encoding, UTF-8 required"))?;
         let id_str = meta
             .get("x-worker-id")
             .ok_or_else(|| Status::unauthenticated("Missing id"))?
             .to_str()
-            .map_err(|_| {
-                Status::invalid_argument("Invalid name encoding, UTF-8 required")
-            })?;
+            .map_err(|_| Status::invalid_argument("Invalid name encoding, UTF-8 required"))?;
         let id: u64 = id_str
             .parse()
             .map_err(|e| Status::failed_precondition(format!("id must be an integer, was: {e}")))?;

@@ -4,32 +4,32 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-clap = { version = "4.5.47", features = ["derive", "env"] }
-opendal = { version = "0.55.0", default-features = false, features = ["services-fs", "services-memory"] } 
-opentelemetry = "0.31.0"
-opentelemetry_sdk = "0.31.0"
-prost = "0.14"
-quark-core = { path = "../quark-core", version = "*" }
-sha2 = "0.10.9"
-thiserror = "2.0.16"
-tokio = { version = "1.47.1", features = ["full"] }
-tokio-stream = "0.1.17"
-tonic = "0.14.2"
-tonic-prost = "*"
-tower = "0.5.2"
-tower-http = {version = "0.6.7", features = ["trace"]}
-tracing = "0.1.41"
-tracing-opentelemetry = "0.32.0"
-tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
-opentelemetry-http = "0.31.0"
-uuid = { version = "1.18.1", features = ["v7"] }
-serde = { version = "1.0", features = ["derive"] }
-figment = { version = "0.10", features = ["toml", "env"] }
+clap = { workspace = true }
+opendal = { workspace = true } 
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+prost = { workspace = true }
+quark-core = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+opentelemetry-http = { workspace = true }
+uuid = { workspace = true }
+serde = { workspace = true }
+figment = { workspace = true }
 
 [dev-dependencies]
-hex = "0.4.3"
-tempfile = "3.22.0"
+hex = { workspace = true }
+tempfile = { workspace = true }
 
 [build-dependencies]
-tonic-prost-build = "*"
+tonic-prost-build = { workspace = true }
 

@@ -235,19 +235,28 @@ impl LeaseManager {
     pub fn get_lease(&self, inode_id: &INodeId) -> Option<Ref<'_, INodeId, Lease>> {
         self.map.get(inode_id)
     }
+}
 
-    /// Starts a background task that periodically purges expired leases.
-    pub fn start_background_thread(self: Arc<Self>) {
-        tokio::spawn(async move {
-            loop {
-                // Check for expired leases every 30 seconds
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let removed = self.purge_expired();
-                if removed > 0 {
-                    debug!("Purged {} expired lease(s)", removed);
-                }
+pub struct LeasePurgeLoop {
+    manager: Arc<LeaseManager>,
+    interval: Duration,
+}
+
+impl LeasePurgeLoop {
+    pub fn new(manager: Arc<LeaseManager>, interval: Duration) -> Self {
+        Self { manager, interval }
+    }
+
+    pub async fn run(self) {
+        let mut interval = tokio::time::interval(self.interval);
+        loop {
+            // Check for expired leases
+            interval.tick().await;
+            let removed = self.manager.purge_expired();
+            if removed > 0 {
+                debug!("Purged {} expired lease(s)", removed);
             }
-        });
+        }
     }
 }
 

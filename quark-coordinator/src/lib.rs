@@ -1,5 +1,5 @@
 use crate::storage::manager::FsManager;
-use crate::storage::{FileSystem, blocks, lease};
+use crate::storage::{blocks, lease, FileSystem};
 use std::{hash::Hash, sync::Arc};
 use uuid::Uuid;
 
@@ -39,13 +39,15 @@ pub struct CoordinatorState {
 impl CoordinatorState {
     /// Creates a new `CoordinatorState`.
     pub async fn new(config: CoordinatorConfig) -> Self {
-        Self {
+        let state = Self {
             fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
             leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
             blocks: Arc::new(blocks::Manager::new()),
             config,
-        }
+        };
+
+        state
     }
 }
 

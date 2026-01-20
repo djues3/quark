@@ -54,6 +54,76 @@ enum PipelineError {
     Internal(String),
 }
 
+use tonic::metadata::MetadataValue;
+use tonic::service::InterceptorLayer;
+use tower::ServiceBuilder;
+use quark_core::tracing::grpc::send_trace;
+use std::time::Duration;
+use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
+use quark_core::proto::HeartbeatRequest;
+use tonic::Request;
+use tracing::warn;
+
+pub struct HeartbeatDaemon {
+    worker_id: u64,
+    worker_name: String,
+    channel: tonic::transport::Channel,
+    interval: Duration,
+}
+
+impl HeartbeatDaemon {
+    pub fn new(
+        worker_id: u64,
+        worker_name: String,
+        channel: tonic::transport::Channel,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            worker_id,
+            worker_name,
+            channel,
+            interval,
+        }
+    }
+
+    pub async fn run(self) {
+        let name_token = MetadataValue::try_from(&self.worker_name).expect("Name should be ASCII");
+        let id_token = MetadataValue::from(self.worker_id);
+
+        let channel = ServiceBuilder::new()
+            .layer(InterceptorLayer::new(send_trace))
+            .layer(InterceptorLayer::new(move |mut req: Request<()>| {
+                let meta = req.metadata_mut();
+                meta.insert("x-worker-name", name_token.clone());
+                meta.insert("x-worker-id", id_token.clone());
+                Ok(req)
+            }))
+            .service(self.channel.clone());
+
+        let mut client = CoordinatorServiceClient::new(channel);
+        let mut interval = tokio::time::interval(self.interval);
+
+        loop {
+            interval.tick().await;
+            async {
+                debug!("Sending heartbeat to coordinator...");
+                let res = client
+                    .heartbeat(Request::new(HeartbeatRequest {
+                        incremental_updates: vec![],
+                    }))
+                    .await;
+                if let Err(err) = res {
+                    warn!("Error while sending heartbeat to coordinator: {err}")
+                } else {
+                    debug!("Heartbeat ok")
+                }
+            }
+            .instrument(tracing::info_span!("heartbeat"))
+            .await;
+        }
+    }
+}
+
 pub struct WorkerService {
     pub fs: opendal::Operator,
 }
@@ -96,7 +166,6 @@ impl WorkerService {
         let mut downstream_tx = None;
         let mut downstream_handle = None;
         if !pipeline.is_empty() {
-            println!("Pipeline: {pipeline:?}");
             let next = pipeline.remove(0);
             let (tx, rx) = tokio::sync::mpsc::channel(16);
             match tx

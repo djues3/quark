@@ -4,20 +4,17 @@ use opendal::Operator;
 use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
 use quark_core::proto::{
-    HeartbeatRequest, RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
+    RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
-use quark_core::tracing::grpc::send_trace;
-use quark_worker::service::*;
+use quark_worker::service::worker::{HeartbeatDaemon, WorkerService};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::metadata::MetadataValue;
-use tonic::service::InterceptorLayer;
-use tonic::{Request, transport::Server};
+use tonic::transport::Server;
 use tonic::codegen::http;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
-use tracing::{Instrument, debug, info, warn};
+use tracing::{info, warn};
 use quark_core::tracing::{accept_trace, record_trace_id};
 
 
@@ -71,38 +68,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = inner.node_name;
     let id = inner.id;
 
-    let name_token = MetadataValue::try_from(&name).expect("Name should be ASCII");
-    let id_token = MetadataValue::from(id);
-    tokio::spawn(async move {
-        let channel = ServiceBuilder::new()
-            .layer(InterceptorLayer::new(send_trace))
-            .layer(InterceptorLayer::new(move |mut req: Request<()>| {
-                let meta = req.metadata_mut();
-                meta.insert("x-worker-name", name_token.clone());
-                meta.insert("x-worker-id", id_token.clone());
-                Ok(req)
-            }))
-            .service(channel.clone());
+    let heartbeat_daemon = HeartbeatDaemon::new(
+        id,
+        name,
+        channel.clone(),
+        Duration::from_secs(10),
+    );
+    tokio::spawn(heartbeat_daemon.run());
 
-        let mut client = CoordinatorServiceClient::new(channel);
-
-        loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            async {
-                debug!("Sending heartbeat to coordinator...");
-                let res = client.heartbeat(Request::new(HeartbeatRequest {})).await;
-                if let Err(err) = res {
-                    warn!("Error while sending heartbeat to coordinator: {err}")
-                } else {
-                    debug!("Heartbeat ok")
-                }
-            }
-            .instrument(tracing::info_span!("heartbeat"))
-            .await;
-        }
-    });
-
-    let worker = worker::WorkerService { fs: operator };
+    let worker = WorkerService { fs: operator };
 
     info!("Quark worker listening on {}", addr);
 
