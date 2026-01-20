@@ -1,13 +1,15 @@
-use std::sync::Arc;
-use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService, BlockId, WorkerId};
+use opendal::Operator;
+use quark_coordinator::{
+    BlockId, CoordinatorConfig, CoordinatorState, WorkerId, service::CoordinatorService,
+};
 use quark_core::proto;
-use quark_worker::worker::HeartbeatDaemon;
 use quark_worker::service::worker::WorkerService;
+use quark_worker::worker::HeartbeatDaemon;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tonic::transport::Server;
 use uuid::Uuid;
-use opendal::Operator;
 
 #[tokio::test]
 async fn test_incremental_update_e2e() {
@@ -40,7 +42,9 @@ async fn test_incremental_update_e2e() {
     // Wait for coordinator to start
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let coord_channel = quark_core::net::connect_grpc(format!("http://{}", coord_addr)).await.unwrap();
+    let coord_channel = quark_core::net::connect_grpc(format!("http://{}", coord_addr))
+        .await
+        .unwrap();
 
     // 2. Prepare Worker storage
     let worker_storage = temp_dir.path().join("worker_storage");
@@ -73,41 +77,54 @@ async fn test_incremental_update_e2e() {
 
     let block_id = Uuid::now_v7();
     // Pre-allocate block in coordinator so it's recognized
-    state.blocks.blocks.insert(BlockId(block_id), quark_coordinator::storage::blocks::BlockInfo {
-        locations: vec![],
-        size: 0,
-    });
+    state.blocks.blocks.insert(
+        BlockId(block_id),
+        quark_coordinator::storage::blocks::BlockInfo {
+            locations: vec![],
+            size: 0,
+        },
+    );
 
     // Create a dummy part file
     let part_file = format!("{}.{}.part", block_id, Uuid::now_v7());
     operator.write(&part_file, "some data").await.unwrap();
 
     // Use WorkerService to "complete" the upload (rename + send update)
-    // We can't easily call handle_upload_stream directly without complex mocking, 
+    // We can't easily call handle_upload_stream directly without complex mocking,
     // but we can simulate the part that sends the update.
     // Actually, let's just use the logic from handle_upload_stream.
-    
-    operator.rename(&part_file, &block_id.to_string()).await.unwrap();
-    worker_service.update_tx.send(proto::BlockStatusUpdate {
-        block_id: Some(proto::BlockId::from_uuid(block_id)),
-        status: proto::block_status_update::Status::Finalized as i32,
-    }).await.unwrap();
+
+    operator
+        .rename(&part_file, &block_id.to_string())
+        .await
+        .unwrap();
+    worker_service
+        .update_tx
+        .send(proto::BlockStatusUpdate {
+            block_id: Some(proto::BlockId::from_uuid(block_id)),
+            status: proto::block_status_update::Status::Finalized as i32,
+        })
+        .await
+        .unwrap();
 
     // 6. Verify coordinator state
     let mut success = false;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        
+
         let block_info = state.blocks.blocks.get(&BlockId(block_id));
-        if let Some(info) = block_info {
-            if info.locations.contains(&WorkerId(worker_id)) {
-                success = true;
-                break;
-            }
+        if let Some(info) = block_info
+            && info.locations.contains(&WorkerId(worker_id))
+        {
+            success = true;
+            break;
         }
     }
-    
-    assert!(success, "Block location was not updated by incremental heartbeat update");
+
+    assert!(
+        success,
+        "Block location was not updated by incremental heartbeat update"
+    );
 }
 
 fn get_free_port() -> u16 {

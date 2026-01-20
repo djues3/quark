@@ -5,9 +5,9 @@ use quark_worker::service::worker::WorkerService;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio_stream::{self as stream};
-use tonic::Request;
+use tokio_stream as stream;
 use tonic::transport::{Server, Uri};
+use tonic::Request;
 
 /// A helper function which gets a free port from the OS
 fn get_free_port() -> u16 {
@@ -63,10 +63,8 @@ async fn setup_test_env() -> (
 
 #[tokio::test]
 async fn test_upload_block_success() {
-    // --- Setup ---
     let (mut client, _, fs) = setup_test_env().await;
 
-    // --- Prepare Data ---
     let block_id = uuid::Uuid::now_v7();
     let proto_block_id = Some(proto::BlockId::from_uuid(block_id));
     let chunk1_data = b"Hello, ".to_vec();
@@ -75,8 +73,8 @@ async fn test_upload_block_success() {
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
-                block_id: proto_block_id.clone(),
-                pipeline: vec![]
+                block_id: proto_block_id,
+                pipeline: vec![],
             })),
         },
         UploadBlockRequest {
@@ -93,7 +91,6 @@ async fn test_upload_block_success() {
         },
     ];
 
-    // --- Act ---
     let request_stream = stream::iter(requests);
     let response = client
         .upload_block(Request::new(request_stream))
@@ -101,11 +98,9 @@ async fn test_upload_block_success() {
         .unwrap();
     let response = response.into_inner();
 
-    // --- Assert Response ---
     assert_eq!(response.block_id, proto_block_id);
     assert_eq!(response.size, full_content.len() as u64);
 
-    // --- Assert Side-Effect (Data was actually written) ---
     let written_data = fs.read(&block_id.to_string()).await.unwrap();
 
     assert_eq!(written_data.to_vec(), full_content);
@@ -113,13 +108,11 @@ async fn test_upload_block_success() {
 
 #[tokio::test]
 async fn test_upload_block_checksum_mismatch() {
-    // --- Setup ---
     let (mut client, _, fs) = setup_test_env().await;
 
     let block_id = uuid::Uuid::now_v7();
     let proto_block_id = Some(proto::BlockId::from_uuid(block_id));
 
-    // --- Prepare Data ---
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
@@ -136,14 +129,12 @@ async fn test_upload_block_checksum_mismatch() {
         },
     ];
 
-    // --- Act ---
     let request_stream = stream::iter(requests);
     let result = client.upload_block(Request::new(request_stream)).await;
 
     let status = result.as_ref().err().unwrap();
     let data = fs.read(&block_id.to_string()).await;
 
-    // --- Assert ---
     assert!(result.is_err());
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(
@@ -156,10 +147,8 @@ async fn test_upload_block_checksum_mismatch() {
 
 #[tokio::test]
 async fn test_upload_block_metadata_not_first() {
-    // --- Setup ---
     let (mut client, _, _) = setup_test_env().await;
 
-    // --- Prepare Data (Send chunk first) ---
     let requests = vec![UploadBlockRequest {
         content: Some(Content::Chunk(proto::DataChunk {
             data: b"some data".to_vec(),
@@ -167,10 +156,9 @@ async fn test_upload_block_metadata_not_first() {
         })),
     }];
     let request_stream = stream::iter(requests);
-    // --- Act ---
+
     let result = client.upload_block(Request::new(request_stream)).await;
 
-    // --- Assert ---
     assert!(result.is_err());
     let status = result.err().unwrap();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);

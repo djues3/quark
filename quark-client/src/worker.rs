@@ -129,7 +129,7 @@ impl WorkerClient {
         .await
         .map_err(|_| ClientError::Io(std::io::Error::other("channel closed")))?;
 
-        let b_id_clone = block_id.clone();
+        let b_id_clone = block_id;
         tokio::spawn(async move {
             let mut buf = vec![0u8; chunk_size];
             loop {

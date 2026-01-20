@@ -52,15 +52,15 @@ pub struct CoordinatorState {
 impl CoordinatorState {
     /// Creates a new `CoordinatorState`.
     pub async fn new(config: CoordinatorConfig) -> Self {
-        let state = Self {
+        
+
+        Self {
             fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
             leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
             blocks: Arc::new(blocks::Manager::new()),
             config,
-        };
-
-        state
+        }
     }
 }
 

@@ -276,11 +276,10 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
         debug!("Received heartbeat from ({id}, {name}) with {} incremental updates", inner.incremental_updates.len());
 
-        if !inner.incremental_updates.is_empty() {
-            if let Err(unknown) = self.state.blocks.handle_incremental_updates(WorkerId(id), &inner.incremental_updates).await {
+        if !inner.incremental_updates.is_empty()
+            && let Err(unknown) = self.state.blocks.handle_incremental_updates(WorkerId(id), &inner.incremental_updates).await {
                 warn!("Received incremental updates for {} unknown blocks from worker {id}", unknown.len());
             }
-        }
 
         match self.state.cluster.handle_heartbeat(id) {
             Ok(_) => Ok(Response::new(proto::HeartbeatResponse {
