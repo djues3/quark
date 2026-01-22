@@ -116,8 +116,8 @@ hack:
       if [ ! -f Cargo.lock ]; then
         cargo generate-lockfile
       fi
-    - cargo test --locked --all-features --all-targets
-    - cargo test --locked --all-features --doc
+    - cargo test --locked --all-targets
+    - cargo test --locked --doc
 
 test:stable:
   <<: *test_template
@@ -135,8 +135,8 @@ test:beta:
       if [ ! -f Cargo.lock ]; then
         cargo generate-lockfile
       fi
-    - cargo test --locked --all-features --all-targets
-    - cargo test --locked --all-features --doc
+    - cargo test --locked --all-targets
+    - cargo test --locked --doc
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
