@@ -1,5 +1,5 @@
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity, CoordinatorClient};
-use quark_coordinator::{service::CoordinatorService, CoordinatorConfig, CoordinatorState};
+use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
 use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};

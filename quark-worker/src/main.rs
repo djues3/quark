@@ -1,5 +1,3 @@
-use std::time::Duration;
-use std::fmt::Debug;
 use opendal::Operator;
 use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
@@ -7,16 +5,18 @@ use quark_core::proto::{
     RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
     worker_service_server::WorkerServiceServer,
 };
+use quark_core::tracing::{accept_trace, record_trace_id};
 use quark_worker::service::worker::WorkerService;
+use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};
+use std::fmt::Debug;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 use tonic::codegen::http;
+use tonic::transport::Server;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
-use quark_core::tracing::{accept_trace, record_trace_id};
-use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = std::fs::create_dir_all(&data_path) {
         warn!("Failed to create data directory {:?}: {}", data_path, e);
     }
-    
+
     let builder = opendal::services::Fs::default().root(data_path.to_str().unwrap());
     let operator = Operator::new(builder)?.finish();
 
@@ -88,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     tokio::spawn(sweeper.run());
 
-    let worker = WorkerService { 
+    let worker = WorkerService {
         fs: operator,
         update_tx,
     };
@@ -110,7 +110,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
 
 fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
     let parent_context = opentelemetry::global::get_text_map_propagator(|propagator| {

@@ -262,8 +262,8 @@ impl LeasePurgeLoop {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Barrier};
     use super::*;
+    use std::sync::{Arc, Barrier};
     use uuid::Uuid;
 
     fn inode() -> INodeId {
@@ -279,7 +279,9 @@ mod tests {
             manager.acquire_write(inode, LeaseHolder::Client(2)),
             Err(LeaseError::ReadLocked)
         );
-        manager.release_read(&inode, LeaseHolder::Client(1)).unwrap();
+        manager
+            .release_read(&inode, LeaseHolder::Client(1))
+            .unwrap();
         assert!(manager.acquire_write(inode, LeaseHolder::Client(2)).is_ok());
     }
 
@@ -287,20 +289,30 @@ mod tests {
     fn write_is_exclusive() {
         let manager = LeaseManager::default();
         let inode = inode();
-        manager.acquire_write(inode, LeaseHolder::Client(10)).unwrap();
+        manager
+            .acquire_write(inode, LeaseHolder::Client(10))
+            .unwrap();
         assert_eq!(
             manager.acquire_write(inode, LeaseHolder::Client(11)),
             Err(LeaseError::WriteLocked)
         );
-        manager.release_write(&inode, LeaseHolder::Client(10)).unwrap();
-        assert!(manager.acquire_write(inode, LeaseHolder::Client(11)).is_ok());
+        manager
+            .release_write(&inode, LeaseHolder::Client(10))
+            .unwrap();
+        assert!(
+            manager
+                .acquire_write(inode, LeaseHolder::Client(11))
+                .is_ok()
+        );
     }
 
     #[test]
     fn expired_lease_can_be_stolen() {
         let manager = LeaseManager::new(Some(Duration::from_millis(5)));
         let inode = inode();
-        manager.acquire_write(inode, LeaseHolder::Client(42)).unwrap();
+        manager
+            .acquire_write(inode, LeaseHolder::Client(42))
+            .unwrap();
         std::thread::sleep(Duration::from_millis(15));
         assert!(manager.acquire_write(inode, LeaseHolder::Client(7)).is_ok());
     }
@@ -333,7 +345,9 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait(); // Synchronize all threads
-                    manager.acquire_read(inode, LeaseHolder::Client(i as u64)).unwrap();
+                    manager
+                        .acquire_read(inode, LeaseHolder::Client(i as u64))
+                        .unwrap();
                 })
             })
             .collect();
@@ -352,7 +366,9 @@ mod tests {
         let manager = Arc::new(LeaseManager::default());
         let inode = inode();
 
-        manager.acquire_write(inode, LeaseHolder::Client(0)).unwrap();
+        manager
+            .acquire_write(inode, LeaseHolder::Client(0))
+            .unwrap();
 
         let handles: Vec<_> = (1..=5)
             .map(|i| {

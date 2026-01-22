@@ -1,12 +1,12 @@
 //! High-level block reader for file downloads.
 
-use crate::error::{Result, ClientError};
+use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
 use crate::{CoordinatorClient, WorkerClient};
 use quark_core::proto;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_stream::StreamExt;
 use tracing::{debug, info, instrument, warn};
@@ -23,8 +23,7 @@ impl BlockReader {
     /// Create a new block reader with the given coordinator address and identity.
     #[instrument(skip(identity))]
     pub async fn new(coordinator_addr: String, identity: ClientIdentity) -> Result<Self> {
-        let coordinator =
-            CoordinatorClient::connect(coordinator_addr, identity).await?;
+        let coordinator = CoordinatorClient::connect(coordinator_addr, identity).await?;
 
         Ok(Self {
             coordinator,
@@ -34,11 +33,7 @@ impl BlockReader {
 
     /// Download a file to a writer (e.g., a local file).
     #[instrument(skip(self, writer))]
-    pub async fn download_file<W>(
-        &mut self,
-        remote_path: &str,
-        mut writer: W,
-    ) -> Result<u64>
+    pub async fn download_file<W>(&mut self, remote_path: &str, mut writer: W) -> Result<u64>
     where
         W: AsyncWrite + Unpin + Send,
     {
@@ -58,7 +53,10 @@ impl BlockReader {
             let mut last_error = None;
 
             for worker in &block_location.workers {
-                match self.download_block_to_writer(block_id, &worker.advertise_addr, &mut writer).await {
+                match self
+                    .download_block_to_writer(block_id, &worker.advertise_addr, &mut writer)
+                    .await
+                {
                     Ok(bytes) => {
                         total_bytes += bytes;
                         success = true;
@@ -98,11 +96,13 @@ impl BlockReader {
 
         while let Some(res) = stream.next().await {
             let chunk = res?;
-            
+
             // Verify checksum
             let actual_checksum = Sha256::digest(&chunk.data).to_vec();
             if actual_checksum != chunk.checksum {
-                return Err(ClientError::Io(std::io::Error::other("Checksum mismatch during download")));
+                return Err(ClientError::Io(std::io::Error::other(
+                    "Checksum mismatch during download",
+                )));
             }
 
             writer.write_all(&chunk.data).await?;

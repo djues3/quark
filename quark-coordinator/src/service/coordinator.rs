@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use crate::{
     CoordinatorState, INodeId, WorkerId,
     storage::{
@@ -11,6 +10,7 @@ use quark_core::proto::i_node::Info;
 use quark_core::proto::{
     BlockReportRequest, BlockReportResponse, FailFileRequest, FailFileResponse,
 };
+use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
 
@@ -127,7 +127,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::GetFileBlocksResponse>, Status> {
         let path = request.into_inner().path;
         let entry = self.state.fs.stat(&path).await?;
-        
+
         let block_ids = match entry.entry_type {
             EntryType::File { .. } => {
                 let inode = self.state.fs.get_inode_by_id(entry.id).await?;
@@ -144,12 +144,20 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         let mut blocks = Vec::with_capacity(block_ids.len());
         for block_id in block_ids {
             if let Some(info) = self.state.blocks.blocks.get(&block_id) {
-                let workers = info.locations.iter().filter_map(|&worker_id| {
-                    self.state.cluster.workers.get(&worker_id).map(|w| proto::WorkerInfo {
-                        id: w.id.0,
-                        advertise_addr: format!("http://{}", w.advertise_addr),
+                let workers = info
+                    .locations
+                    .iter()
+                    .filter_map(|&worker_id| {
+                        self.state
+                            .cluster
+                            .workers
+                            .get(&worker_id)
+                            .map(|w| proto::WorkerInfo {
+                                id: w.id.0,
+                                advertise_addr: format!("http://{}", w.advertise_addr),
+                            })
                     })
-                }).collect();
+                    .collect();
 
                 blocks.push(proto::BlockLocation {
                     block_id: Some(block_id.into()),
@@ -158,7 +166,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 });
             } else {
                 warn!("Block {block_id} not found in blocks manager for file {path}");
-                // We should probably still return it but with empty locations? 
+                // We should probably still return it but with empty locations?
                 // Or maybe it's a fatal error?
                 blocks.push(proto::BlockLocation {
                     block_id: Some(block_id.into()),
@@ -342,12 +350,23 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         let name = name.to_string();
         let inner = request.into_inner();
 
-        debug!("Received heartbeat from ({id}, {name}) with {} incremental updates", inner.incremental_updates.len());
+        debug!(
+            "Received heartbeat from ({id}, {name}) with {} incremental updates",
+            inner.incremental_updates.len()
+        );
 
         if !inner.incremental_updates.is_empty()
-            && let Err(unknown) = self.state.blocks.handle_incremental_updates(WorkerId(id), &inner.incremental_updates).await {
-                warn!("Received incremental updates for {} unknown blocks from worker {id}", unknown.len());
-            }
+            && let Err(unknown) = self
+                .state
+                .blocks
+                .handle_incremental_updates(WorkerId(id), &inner.incremental_updates)
+                .await
+        {
+            warn!(
+                "Received incremental updates for {} unknown blocks from worker {id}",
+                unknown.len()
+            );
+        }
 
         match self.state.cluster.handle_heartbeat(id) {
             Ok(_) => {

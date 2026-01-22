@@ -267,7 +267,10 @@ impl FileSystem {
         let name = inode.name.clone();
         let parent_id = inode.parent;
 
-        let parent = self.namespace.get_mut(&parent_id).ok_or(FileError::NotFound)?;
+        let parent = self
+            .namespace
+            .get_mut(&parent_id)
+            .ok_or(FileError::NotFound)?;
         match &mut parent.kind {
             INodeKind::File { .. } => {
                 return Err(FileError::PossibleCorruption);
@@ -491,9 +494,17 @@ mod tests {
         fs.create_directory("/a/b/c/").unwrap();
         fs.create_file("/a/b/c/file.txt").unwrap();
         fs.create_file("/a/file1.txt").unwrap();
-        let blocks = [BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7())];
+        let blocks = [
+            BlockId(Uuid::now_v7()),
+            BlockId(Uuid::now_v7()),
+            BlockId(Uuid::now_v7()),
+        ];
         fs.allocate_blocks("/a/file1.txt", blocks).unwrap();
-        let blocks2 = [BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7()), BlockId(Uuid::now_v7())];
+        let blocks2 = [
+            BlockId(Uuid::now_v7()),
+            BlockId(Uuid::now_v7()),
+            BlockId(Uuid::now_v7()),
+        ];
         fs.allocate_blocks("/a/b/c/file.txt", blocks2).unwrap();
 
         let id = fs.get_inode("/a/").unwrap().id;

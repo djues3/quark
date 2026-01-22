@@ -17,11 +17,11 @@ where
 pub async fn connect_grpc(
     dst: String,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    let r= tonic::transport::Endpoint::from_shared(dst)?
+    let r = tonic::transport::Endpoint::from_shared(dst)?
         .connect()
         .await;
     tracing::debug!("Connection result: {:?}", r);
-    
+
     r
 }
 

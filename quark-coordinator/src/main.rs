@@ -4,16 +4,16 @@ use quark_core::{
     proto::coordinator_service_server::CoordinatorServiceServer,
     tracing::{accept_trace, record_trace_id},
 };
-use std::{error::Error, fmt::Debug};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{error::Error, fmt::Debug};
 use tower_http::trace::TraceLayer;
 
+use quark_coordinator::cluster::WorkerHealthMonitor;
+use quark_coordinator::storage::lease::LeasePurgeLoop;
 use tonic::transport::Server;
 use tower::ServiceBuilder;
 use tracing::info;
-use quark_coordinator::cluster::WorkerHealthMonitor;
-use quark_coordinator::storage::lease::LeasePurgeLoop;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {

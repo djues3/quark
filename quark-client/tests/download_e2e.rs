@@ -1,8 +1,8 @@
-use std::sync::Arc;
-use quark_client::{BlockWriter, BlockWriterConfig, BlockReader, ClientIdentity};
+use quark_client::{BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity};
 use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tonic::transport::Server;
@@ -95,8 +95,11 @@ async fn test_download_e2e() {
     // 5. Use BlockReader to download the file
     let mut reader = BlockReader::new(coord_uri, identity).await.unwrap();
     let mut downloaded_content = Vec::new();
-    
-    reader.download_file(remote_path, &mut downloaded_content).await.expect("Download failed");
+
+    reader
+        .download_file(remote_path, &mut downloaded_content)
+        .await
+        .expect("Download failed");
 
     // 6. Verify content
     assert_eq!(content.as_bytes(), downloaded_content.as_slice());

@@ -1,12 +1,12 @@
-use std::pin::Pin;
-use tokio_stream::Stream;
 use async_stream::try_stream;
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, UploadBlockRequest, UploadBlockResponse};
 use sha2::{Digest, Sha256};
+use std::pin::Pin;
 use thiserror::Error;
 use tokio::sync::mpsc::error::SendError;
+use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
@@ -88,7 +88,8 @@ impl proto::worker_service_server::WorkerService for WorkerService {
         .await
     }
 
-    type DownloadBlockStream = Pin<Box<dyn Stream<Item = Result<proto::DownloadBlockResponse, tonic::Status>> + Send>>;
+    type DownloadBlockStream =
+        Pin<Box<dyn Stream<Item = Result<proto::DownloadBlockResponse, tonic::Status>> + Send>>;
 
     #[instrument(skip(self, request))]
     async fn download_block(
@@ -129,7 +130,9 @@ impl proto::worker_service_server::WorkerService for WorkerService {
             }
         };
 
-        Ok(tonic::Response::new(Box::pin(stream) as Self::DownloadBlockStream))
+        Ok(tonic::Response::new(
+            Box::pin(stream) as Self::DownloadBlockStream
+        ))
     }
 }
 
@@ -245,11 +248,14 @@ impl WorkerService {
         self.fs.rename(&part_file, &block_id.to_string()).await?;
 
         // Notify HeartbeatDaemon about the new finalized block
-        let _ = self.update_tx.send(proto::BlockStatusUpdate {
-            block_id: Some(proto::BlockId::from_uuid(block_id)),
-            status: proto::block_status_update::Status::Finalized as i32,
-            size: total_size,
-        }).await;
+        let _ = self
+            .update_tx
+            .send(proto::BlockStatusUpdate {
+                block_id: Some(proto::BlockId::from_uuid(block_id)),
+                status: proto::block_status_update::Status::Finalized as i32,
+                size: total_size,
+            })
+            .await;
 
         Ok(UploadBlockResponse {
             block_id: Some(proto::BlockId::from_uuid(block_id)),
@@ -265,7 +271,10 @@ impl WorkerService {
         match first.content {
             Some(Content::Metadata(meta)) => {
                 let block_id = meta.block_id.ok_or(UploadError::MissingContent)?;
-                Ok((Uuid::from_u64_pair(block_id.high, block_id.low), meta.pipeline))
+                Ok((
+                    Uuid::from_u64_pair(block_id.high, block_id.low),
+                    meta.pipeline,
+                ))
             }
             Some(_) => Err(UploadError::InvalidFirstMessage),
             None => Err(UploadError::NoInitialMessage),

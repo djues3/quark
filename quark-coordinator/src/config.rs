@@ -1,7 +1,10 @@
-use std::time::Duration;
-use serde::{Serialize, Deserialize};
 use clap::Parser;
-use figment::{Figment, providers::{Format, Toml, Env, Serialized}};
+use figment::{
+    Figment,
+    providers::{Env, Format, Serialized, Toml},
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoordinatorConfig {
@@ -67,7 +70,9 @@ pub fn load_config() -> CoordinatorConfig {
     let args = CliArgs::parse();
 
     Figment::from(Serialized::defaults(CoordinatorConfig::default()))
-        .merge(Toml::file(args.config.as_deref().unwrap_or("coordinator.toml")))
+        .merge(Toml::file(
+            args.config.as_deref().unwrap_or("coordinator.toml"),
+        ))
         .merge(Env::prefixed("QUARK_COORD_"))
         .merge(Serialized::globals(&args))
         .extract()

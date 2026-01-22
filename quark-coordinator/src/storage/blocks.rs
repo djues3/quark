@@ -67,9 +67,10 @@ impl Manager {
             if let Some(block_id_proto) = &update.block_id {
                 let id = BlockId::from(*block_id_proto);
                 if let Some(mut block_info) = self.blocks.get_mut(&id) {
-                    let status = quark_core::proto::block_status_update::Status::try_from(update.status)
-                        .unwrap_or(quark_core::proto::block_status_update::Status::Finalized);
-                    
+                    let status =
+                        quark_core::proto::block_status_update::Status::try_from(update.status)
+                            .unwrap_or(quark_core::proto::block_status_update::Status::Finalized);
+
                     match status {
                         quark_core::proto::block_status_update::Status::Finalized => {
                             if !block_info.locations.contains(&worker_id) {

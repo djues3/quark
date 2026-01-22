@@ -1,8 +1,8 @@
-use std::sync::Arc;
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
 use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tonic::transport::Server;
@@ -22,7 +22,7 @@ async fn test_upload_e2e() {
     let config = CoordinatorConfig {
         default_replication_factor: 1,
         heartbeat_interval_secs: 1,
-        stale_timeout_secs:5,
+        stale_timeout_secs: 5,
         dead_timeout_secs: 10,
         wal_path: Some(wal_path.to_str().unwrap().to_string()),
         ..Default::default()

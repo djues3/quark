@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio_stream as stream;
-use tonic::transport::{Server, Uri};
 use tonic::Request;
+use tonic::transport::{Server, Uri};
 
 /// A helper function which gets a free port from the OS
 fn get_free_port() -> u16 {

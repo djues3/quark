@@ -6,11 +6,11 @@ use quark_core::tracing::grpc::send_trace;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio_stream::StreamExt;
+use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::service::InterceptorLayer;
-use tonic::Request;
 use tower::ServiceBuilder;
-use tracing::{debug, info, warn, Instrument};
+use tracing::{Instrument, debug, info, warn};
 use uuid::Uuid;
 
 pub struct HeartbeatDaemon {

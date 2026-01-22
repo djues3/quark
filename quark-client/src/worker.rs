@@ -6,7 +6,7 @@ use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
-use tonic::transport::{Channel};
+use tonic::transport::Channel;
 use tracing::{debug, instrument};
 
 /// Default chunk size for block uploads (256KB).
@@ -61,7 +61,7 @@ impl WorkerClient {
     #[instrument(skip(self, data))]
     pub async fn upload_block(
         &mut self,
-        block_id:  quark_core::proto::BlockId,
+        block_id: quark_core::proto::BlockId,
         data: Bytes,
         chunk_size: Option<usize>,
         pipeline: Vec<String>,
@@ -69,21 +69,12 @@ impl WorkerClient {
         let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
         let total_size = data.len();
 
-        debug!(
-            ?block_id,
-            total_size,
-            chunk_size,
-            "Uploading block"
-        );
+        debug!(?block_id, total_size, chunk_size, "Uploading block");
 
         let requests = self.create_upload_stream(block_id, data, chunk_size, pipeline);
         let response = self.inner.upload_block(requests).await?.into_inner();
 
-        debug!(
-            ?block_id,
-            size = response.size,
-            "Block upload complete"
-        );
+        debug!(?block_id, size = response.size, "Block upload complete");
 
         Ok(response)
     }
@@ -101,7 +92,7 @@ impl WorkerClient {
         block_id: quark_core::proto::BlockId,
         mut reader: R,
         chunk_size: Option<usize>,
-        pipeline: Vec<String>
+        pipeline: Vec<String>,
     ) -> Result<UploadBlockResponse>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -110,11 +101,7 @@ impl WorkerClient {
 
         let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
 
-        debug!(
-            ?block_id,
-            chunk_size,
-            "Uploading block from reader"
-        );
+        debug!(?block_id, chunk_size, "Uploading block from reader");
 
         let (tx, rx) = tokio::sync::mpsc::channel(4);
 
@@ -122,7 +109,7 @@ impl WorkerClient {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
                     block_id: Some(block_id),
-                    pipeline
+                    pipeline,
                 },
             )),
         })
@@ -139,12 +126,12 @@ impl WorkerClient {
                         let chunk_data = buf[..n].to_vec();
                         let checksum = compute_checksum(&chunk_data);
                         let request = UploadBlockRequest {
-                            content: Some(
-                                quark_core::proto::upload_block_request::Content::Chunk(DataChunk {
+                            content: Some(quark_core::proto::upload_block_request::Content::Chunk(
+                                DataChunk {
                                     data: chunk_data,
                                     checksum,
-                                }),
-                            ),
+                                },
+                            )),
                         };
                         if tx.send(request).await.is_err() {
                             tracing::error!(
@@ -189,7 +176,7 @@ impl WorkerClient {
             content: Some(quark_core::proto::upload_block_request::Content::Metadata(
                 BlockMetadata {
                     block_id: Some(block_id),
-                    pipeline
+                    pipeline,
                 },
             )),
         };
@@ -244,4 +231,3 @@ fn compute_checksum(data: &[u8]) -> Vec<u8> {
     hasher.update(data);
     hasher.finalize().to_vec()
 }
-

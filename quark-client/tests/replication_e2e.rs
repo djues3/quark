@@ -1,8 +1,8 @@
 use opendal::Operator;
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
 use quark_coordinator::{
-    cluster::ReplicationMonitor, service::CoordinatorService, CoordinatorConfig, CoordinatorState,
-    WorkerId,
+    CoordinatorConfig, CoordinatorState, WorkerId, cluster::ReplicationMonitor,
+    service::CoordinatorService,
 };
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;

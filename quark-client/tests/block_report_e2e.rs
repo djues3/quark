@@ -1,6 +1,6 @@
 use opendal::Operator;
 use quark_coordinator::{
-    service::CoordinatorService, BlockId, CoordinatorConfig, CoordinatorState, WorkerId,
+    BlockId, CoordinatorConfig, CoordinatorState, WorkerId, service::CoordinatorService,
 };
 use quark_core::proto;
 use quark_worker::worker::HeartbeatDaemon;

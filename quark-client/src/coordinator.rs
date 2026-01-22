@@ -3,9 +3,13 @@
 use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
-use quark_core::proto::{AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest, CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse, INode, ListDirectoryRequest, RenameRequest, StatRequest};
-use tonic::service::interceptor::InterceptedService;
+use quark_core::proto::{
+    AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
+    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse,
+    INode, ListDirectoryRequest, RenameRequest, StatRequest,
+};
 use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use tonic::{Request, Status};
 use tracing::{debug, instrument};
@@ -21,13 +25,17 @@ impl Interceptor for ClientIdentityInterceptor {
         let id_str = self.identity.id().to_string();
         request.metadata_mut().insert(
             "x-client-id",
-            id_str.parse().map_err(|_| Status::internal("Invalid client ID"))?,
+            id_str
+                .parse()
+                .map_err(|_| Status::internal("Invalid client ID"))?,
         );
         // If this is a worker acting as a client, also add the worker ID header
         if self.identity.is_worker() {
             request.metadata_mut().insert(
                 "x-worker-id",
-                id_str.parse().map_err(|_| Status::internal("Invalid worker ID"))?,
+                id_str
+                    .parse()
+                    .map_err(|_| Status::internal("Invalid worker ID"))?,
             );
         }
         Ok(request)
@@ -80,7 +88,10 @@ impl CoordinatorClient {
     ///
     /// Returns the file's inode ID as bytes.
     #[instrument(skip(self))]
-    pub async fn create_file(&mut self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>> {
+    pub async fn create_file(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<u8>> {
         let path = path.into();
         debug!(path = %path, "Creating file");
         let response = self
@@ -95,7 +106,10 @@ impl CoordinatorClient {
     ///
     /// Returns the directory's inode ID as bytes.
     #[instrument(skip(self))]
-    pub async fn create_directory(&mut self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>> {
+    pub async fn create_directory(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<u8>> {
         let path = path.into();
         debug!(path = %path, "Creating directory");
         let response = self
@@ -112,12 +126,14 @@ impl CoordinatorClient {
     /// * `path` - The path to delete
     /// * `recursive` - If true, recursively delete directory contents
     #[instrument(skip(self))]
-    pub async fn delete(&mut self, path: impl Into<String> + std::fmt::Debug, recursive: bool) -> Result<()> {
+    pub async fn delete(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+        recursive: bool,
+    ) -> Result<()> {
         let path = path.into();
         debug!(path = %path, recursive, "Deleting");
-        self.inner
-            .delete(DeleteRequest { path, recursive })
-            .await?;
+        self.inner.delete(DeleteRequest { path, recursive }).await?;
         Ok(())
     }
 
@@ -156,11 +172,11 @@ impl CoordinatorClient {
     ) -> Result<Vec<INode>> {
         let path = path.into();
         debug!(path = %path, "Listing directory");
-        let response =
-            self.inner
-                .list_directory(ListDirectoryRequest { path })
-                .await?
-                .into_inner();
+        let response = self
+            .inner
+            .list_directory(ListDirectoryRequest { path })
+            .await?
+            .into_inner();
         Ok(response.inode)
     }
 
@@ -209,10 +225,7 @@ impl CoordinatorClient {
 
     pub async fn fail_file(&mut self, file_id: Vec<u8>) -> Result<()> {
         debug!(file_id = ?file_id, "Failing file");
-        self.inner
-            .fail_file(FailFileRequest { file_id })
-            .await?;
+        self.inner.fail_file(FailFileRequest { file_id }).await?;
         Ok(())
     }
 }
-

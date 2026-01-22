@@ -1,13 +1,13 @@
 use std::{
+    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
-    collections::VecDeque,
 };
 
 use dashmap::{DashMap, DashSet};
 use petname::{Generator, Petnames};
 use thiserror::Error;
-use tracing::{info, debug};
+use tracing::{debug, info};
 
 use crate::{BlockId, WorkerId};
 
@@ -137,7 +137,6 @@ impl WorkerHealthMonitor {
 }
 
 impl Registry {
-
     #[tracing::instrument(skip(self))]
     pub fn handle_heartbeat(&self, id: u64) -> Result<(), HeartbeatError> {
         if let Some(mut info) = self.workers.get_mut(&WorkerId(id)) {
@@ -212,7 +211,8 @@ impl ReplicationMonitor {
             let block_id = *entry.key();
             let info = entry.value();
 
-            if !info.locations.is_empty() && info.locations.len() < self.replication_factor as usize {
+            if !info.locations.is_empty() && info.locations.len() < self.replication_factor as usize
+            {
                 // Find target workers that don't have this block
                 let targets: Vec<_> = live_workers
                     .iter()
@@ -225,9 +225,11 @@ impl ReplicationMonitor {
                         .locations
                         .iter()
                         .filter_map(|&src_id| {
-                            self.registry.workers.get(&src_id).map(|w| quark_core::proto::WorkerInfo {
-                                id: w.id.0,
-                                advertise_addr: format!("http://{}", w.advertise_addr),
+                            self.registry.workers.get(&src_id).map(|w| {
+                                quark_core::proto::WorkerInfo {
+                                    id: w.id.0,
+                                    advertise_addr: format!("http://{}", w.advertise_addr),
+                                }
                             })
                         })
                         .collect();
@@ -244,12 +246,14 @@ impl ReplicationMonitor {
                         self.registry.add_command(
                             *target_id,
                             quark_core::proto::WorkerCommand {
-                                command: Some(quark_core::proto::worker_command::Command::Replicate(
-                                    quark_core::proto::ReplicateBlockCommand {
-                                        block_id: Some(block_id.into()),
-                                        source_workers: sources,
-                                    },
-                                )),
+                                command: Some(
+                                    quark_core::proto::worker_command::Command::Replicate(
+                                        quark_core::proto::ReplicateBlockCommand {
+                                            block_id: Some(block_id.into()),
+                                            source_workers: sources,
+                                        },
+                                    ),
+                                ),
                             },
                         );
                     }

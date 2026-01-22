@@ -1,5 +1,5 @@
 use crate::storage::manager::FsManager;
-use crate::storage::{blocks, lease, FileSystem};
+use crate::storage::{FileSystem, blocks, lease};
 use std::{hash::Hash, sync::Arc};
 use uuid::Uuid;
 
@@ -37,7 +37,6 @@ pub struct WorkerId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub Uuid);
 
-
 // This struct aggregates all the state required for the coordinator to run.
 // It is designed to be wrapped in an `Arc` and shared across threads.
 #[derive(Debug, Clone)]
@@ -52,8 +51,6 @@ pub struct CoordinatorState {
 impl CoordinatorState {
     /// Creates a new `CoordinatorState`.
     pub async fn new(config: CoordinatorConfig) -> Self {
-        
-
         Self {
             fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
             leases: Arc::new(lease::LeaseManager::new(None)),

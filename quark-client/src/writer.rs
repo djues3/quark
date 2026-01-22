@@ -145,20 +145,24 @@ impl BlockWriter {
                 "Uploading block"
             );
 
-            if let (Some(worker_info), Some(block_id)) = (allocated_block.workers.first(), allocated_block.block_id) {
+            if let (Some(worker_info), Some(block_id)) =
+                (allocated_block.workers.first(), allocated_block.block_id)
+            {
                 let rest = allocated_block
                     .workers
                     .iter()
                     .skip(1)
                     .map(|w| w.advertise_addr.to_string())
                     .collect::<Vec<_>>();
-                if let Err(e) = self.upload_block_to_worker(
-                    block_id,
-                    Bytes::from(block_data),
-                    &worker_info.advertise_addr,
-                    rest,
-                )
-                .await {
+                if let Err(e) = self
+                    .upload_block_to_worker(
+                        block_id,
+                        Bytes::from(block_data),
+                        &worker_info.advertise_addr,
+                        rest,
+                    )
+                    .await
+                {
                     warn!(block_id = ?block_id, error = %e, "Failed to upload block, failing file");
                     self.coordinator.fail_file(file_id.clone()).await?;
                     return Err(e);
@@ -231,7 +235,9 @@ impl BlockWriter {
                 "Uploading block"
             );
 
-            if let (Some(worker_info), Some(block_id)) = (allocated_block.workers.first(), allocated_block.block_id) {
+            if let (Some(worker_info), Some(block_id)) =
+                (allocated_block.workers.first(), allocated_block.block_id)
+            {
                 let rest = allocated_block
                     .workers
                     .iter()

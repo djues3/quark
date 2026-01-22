@@ -51,4 +51,3 @@ impl From<ClientIdentity> for u64 {
         identity.id()
     }
 }
-
