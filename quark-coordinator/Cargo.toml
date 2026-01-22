@@ -5,7 +5,7 @@ edition = "2024"
 
 
 [features]
-simulation = ["quark-core/simulation"]
+#simulation = ["quark-core/simulation"]
 
 [dependencies]
 quark-core = { workspace = true }

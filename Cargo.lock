@@ -1476,7 +1476,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "turmoil",
  "uuid",
 ]
 
