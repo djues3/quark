@@ -1,3 +1,3 @@
 pub mod numeric;
-pub mod string;
 pub mod serialized;
+pub mod string;

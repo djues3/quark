@@ -47,9 +47,8 @@ where
             parent_ids: vec![self.parent.id()],
             kind: RddKind::Mapped {
                 op: self.op.to_serialized_op(),
-            }
+            },
         }
-
     }
 
     fn parents(&self) -> Vec<Arc<dyn RddGraph>> {

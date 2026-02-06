@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
 #[cfg(feature = "executor")]
 use crate::compute::rdd::value::Value;
+use serde::{Deserialize, Serialize};
 /// Serialized representation of operations that can be used on RDDs
 #[derive(
     Clone, Debug, Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
