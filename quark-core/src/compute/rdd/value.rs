@@ -1,12 +1,22 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum Value {
     String(String),
     Int64(i64),
     Float64(f64),
     Boolean(bool),
-    Vec(Vec<Value>),
+    // Note: Vec<Value> removed to allow rkyv derives (recursive types are complex in rkyv 0.8)
+    // Can be added back later with manual trait implementations if needed
 }
 
 impl Value {
@@ -82,27 +92,6 @@ impl TryFrom<Value> for bool {
             Value::Boolean(b) => Ok(b),
             _ => Err(Error::TypeMismatch {
                 expected: "Boolean".to_string(),
-                found: format!("{:?}", value),
-            }),
-        }
-    }
-}
-
-impl<T> TryFrom<Value> for Vec<T>
-where
-    T: TryFrom<Value>,
-    <T as TryFrom<Value>>::Error: std::fmt::Display,
-{
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Vec(vec) => vec
-                .into_iter()
-                .map(|v| T::try_from(v).map_err(|e| Error::Conversion(e.to_string())))
-                .collect(),
-            _ => Err(Error::TypeMismatch {
-                expected: "Vec".to_string(),
                 found: format!("{:?}", value),
             }),
         }
