@@ -1,5 +1,8 @@
+pub mod compute;
+pub mod error;
 pub mod net;
-#[allow(clippy::pedantic)]
+pub mod tracing;
+
 pub mod proto {
     pub mod coordinator {
         tonic::include_proto!("coordinator");
@@ -22,6 +25,3 @@ pub mod proto {
     pub use coordinator::*;
     pub use worker::*;
 }
-pub mod tracing;
-
-pub mod error;

@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-quark-core = { workspace = true }
 bytes = { workspace = true }
-tonic = { workspace = true, features = ["channel"] }
-tokio = { workspace = true }
-tokio-stream = { workspace = true }
+quark-core = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
