@@ -92,7 +92,6 @@ where
         R::Item: TryFrom<Value, Error = crate::compute::rdd::value::Error>,
     {
         let plan = build_execution_plan(self);
-
         let plan_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&plan)
             .map_err(|e| {
                 Box::new(crate::compute::context::ContextError::SerializationError(

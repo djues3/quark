@@ -12,7 +12,7 @@ where
     pub id: RddId,
     pub parent: Arc<dyn RddBase<Item = T>>,
     pub op: Op,
-    pub _phantom: PhantomData<(T, U)>,
+    pub _phantom: PhantomData<U>,
 }
 
 impl<T, U, Op> MappedRdd<T, U, Op>

@@ -110,7 +110,7 @@ impl SerializedOp {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Clone)]
 pub enum ExecutionError {
     #[error("Tried to use incompatible method: {0}")]
     WrongMethod(&'static str),

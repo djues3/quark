@@ -1,10 +1,9 @@
-use std::collections::HashMap;
-
 use crate::compute::{
     serialize::{PartitionInfo, RddNode},
     traits::RddGraph,
     types::RddId,
 };
+use std::collections::HashMap;
 
 #[cfg(feature = "executor")]
 use crate::compute::{
@@ -26,7 +25,7 @@ pub struct ExecutionPlan {
 
 /// Error type for execution plan operations
 #[cfg(feature = "executor")]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Clone)]
 pub enum ExecutionError {
     #[error("Unknown RDD ID: {0:?}")]
     UnknownRddId(RddId),
@@ -38,18 +37,20 @@ pub enum ExecutionError {
     ShuffleNotImplemented,
 }
 
+pub type ValueIterator<'a> = Box<dyn Iterator<Item = Result<Value, ExecutionError>> + Send + 'a>;
+
 #[cfg(feature = "executor")]
 impl ExecutionPlan {
     /// Compute the values for a given node and partition.
     ///
     /// This is the worker-side execution entry point. It recursively computes
     /// parent RDDs and applies transformations to produce the output values.
-    pub fn compute(
-        &self,
+    pub fn compute<'a>(
+        &'a self,
         node_id: RddId,
-        partition: &Partition,
-        ctx: &QuarkContext,
-    ) -> Result<Vec<Value>, ExecutionError> {
+        partition: &'a Partition,
+        ctx: &'a QuarkContext,
+    ) -> Result<ValueIterator<'a>, ExecutionError> {
         let node = self
             .nodes
             .get(&node_id)
@@ -59,40 +60,44 @@ impl ExecutionPlan {
             RddKind::TextFile { path } => {
                 // Read lines from storage via context
                 let lines = ctx.read_partition_lines(path, partition)?;
-                Ok(lines.map(Value::String).collect())
+                Ok(Box::new(lines.map(|s| Ok(Value::String(s)))))
             }
             RddKind::Mapped { op } => {
                 let parent_id = node.parent_ids[0];
                 let parent_values = self.compute(parent_id, partition, ctx)?;
                 let op = op.clone();
-                parent_values
-                    .into_iter()
-                    .map(|v| op.execute_map(v).map_err(ExecutionError::from))
-                    .collect()
+                Ok(Box::new(parent_values.map(move |res| {
+                    let v = res?;
+                    op.execute_map(v).map_err(ExecutionError::from)
+                })))
             }
             RddKind::FlatMapped { op } => {
                 let parent_id = node.parent_ids[0];
                 let parent_values = self.compute(parent_id, partition, ctx)?;
                 let op = op.clone();
-                let mut results = Vec::new();
-                for v in parent_values {
-                    let flat_result = op.execute_flat_map(v)?;
-                    results.extend(flat_result);
-                }
-                Ok(results)
+                Ok(Box::new(parent_values.flat_map(move |res| match res {
+                    Ok(v) => match op.execute_flat_map(v) {
+                        Ok(values) => Box::new(values.into_iter().map(Ok)),
+                        Err(e) => {
+                            let it: ValueIterator<'_> = Box::new(std::iter::once(Err(e.into())));
+                            it
+                        }
+                    },
+                    Err(e) => Box::new(std::iter::once(Err(e))),
+                })))
             }
             RddKind::Filtered { predicate } => {
                 let parent_id = node.parent_ids[0];
                 let parent_values = self.compute(parent_id, partition, ctx)?;
                 let pred = predicate.clone();
-                parent_values
-                    .into_iter()
-                    .filter_map(|v| match pred.execute_predicate(&v) {
+                Ok(Box::new(parent_values.filter_map(move |res| match res {
+                    Ok(v) => match pred.execute_predicate(&v) {
                         Ok(true) => Some(Ok(v)),
                         Ok(false) => None,
                         Err(e) => Some(Err(ExecutionError::from(e))),
-                    })
-                    .collect()
+                    },
+                    Err(e) => Some(Err(e)),
+                })))
             }
             RddKind::Shuffled { .. } => Err(ExecutionError::ShuffleNotImplemented),
         }
@@ -201,15 +206,18 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // The stub returns known test data for "test.txt"
         assert_eq!(result.len(), 5);
-        assert_eq!(result[0], Value::String("hello world".to_string()));
-        assert_eq!(result[1], Value::String("foo bar baz".to_string()));
-        assert_eq!(result[2], Value::String("UPPERCASE TEXT".to_string()));
-        assert_eq!(result[3], Value::String("".to_string()));
-        assert_eq!(result[4], Value::String("another line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello world".to_string())));
+        assert_eq!(result[1], Ok(Value::String("foo bar baz".to_string())));
+        assert_eq!(result[2], Ok(Value::String("UPPERCASE TEXT".to_string())));
+        assert_eq!(result[3], Ok(Value::String("".to_string())));
+        assert_eq!(result[4], Ok(Value::String("another line".to_string())));
     }
 
     #[test]
@@ -221,15 +229,18 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // All strings should be uppercase
         assert_eq!(result.len(), 5);
-        assert_eq!(result[0], Value::String("HELLO WORLD".to_string()));
-        assert_eq!(result[1], Value::String("FOO BAR BAZ".to_string()));
-        assert_eq!(result[2], Value::String("UPPERCASE TEXT".to_string()));
-        assert_eq!(result[3], Value::String("".to_string()));
-        assert_eq!(result[4], Value::String("ANOTHER LINE".to_string()));
+        assert_eq!(result[0], Ok(Value::String("HELLO WORLD".to_string())));
+        assert_eq!(result[1], Ok(Value::String("FOO BAR BAZ".to_string())));
+        assert_eq!(result[2], Ok(Value::String("UPPERCASE TEXT".to_string())));
+        assert_eq!(result[3], Ok(Value::String("".to_string())));
+        assert_eq!(result[4], Ok(Value::String("ANOTHER LINE".to_string())));
     }
 
     #[test]
@@ -241,15 +252,18 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // All strings should be lowercase
         assert_eq!(result.len(), 5);
-        assert_eq!(result[0], Value::String("hello world".to_string()));
-        assert_eq!(result[1], Value::String("foo bar baz".to_string()));
-        assert_eq!(result[2], Value::String("uppercase text".to_string()));
-        assert_eq!(result[3], Value::String("".to_string()));
-        assert_eq!(result[4], Value::String("another line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello world".to_string())));
+        assert_eq!(result[1], Ok(Value::String("foo bar baz".to_string())));
+        assert_eq!(result[2], Ok(Value::String("uppercase text".to_string())));
+        assert_eq!(result[3], Ok(Value::String("".to_string())));
+        assert_eq!(result[4], Ok(Value::String("another line".to_string())));
     }
 
     #[test]
@@ -262,15 +276,18 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // ToUpperCase then ToLowerCase = all lowercase
         assert_eq!(result.len(), 5);
-        assert_eq!(result[0], Value::String("hello world".to_string()));
-        assert_eq!(result[1], Value::String("foo bar baz".to_string()));
-        assert_eq!(result[2], Value::String("uppercase text".to_string()));
-        assert_eq!(result[3], Value::String("".to_string()));
-        assert_eq!(result[4], Value::String("another line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello world".to_string())));
+        assert_eq!(result[1], Ok(Value::String("foo bar baz".to_string())));
+        assert_eq!(result[2], Ok(Value::String("uppercase text".to_string())));
+        assert_eq!(result[3], Ok(Value::String("".to_string())));
+        assert_eq!(result[4], Ok(Value::String("another line".to_string())));
     }
 
     #[test]
@@ -284,21 +301,24 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // Input: ["hello world", "foo bar baz", "UPPERCASE TEXT", "", "another line"]
         // Split by space: ["hello", "world", "foo", "bar", "baz", "UPPERCASE", "TEXT", "", "another", "line"]
         assert_eq!(result.len(), 10);
-        assert_eq!(result[0], Value::String("hello".to_string()));
-        assert_eq!(result[1], Value::String("world".to_string()));
-        assert_eq!(result[2], Value::String("foo".to_string()));
-        assert_eq!(result[3], Value::String("bar".to_string()));
-        assert_eq!(result[4], Value::String("baz".to_string()));
-        assert_eq!(result[5], Value::String("UPPERCASE".to_string()));
-        assert_eq!(result[6], Value::String("TEXT".to_string()));
-        assert_eq!(result[7], Value::String("".to_string()));
-        assert_eq!(result[8], Value::String("another".to_string()));
-        assert_eq!(result[9], Value::String("line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello".to_string())));
+        assert_eq!(result[1], Ok(Value::String("world".to_string())));
+        assert_eq!(result[2], Ok(Value::String("foo".to_string())));
+        assert_eq!(result[3], Ok(Value::String("bar".to_string())));
+        assert_eq!(result[4], Ok(Value::String("baz".to_string())));
+        assert_eq!(result[5], Ok(Value::String("UPPERCASE".to_string())));
+        assert_eq!(result[6], Ok(Value::String("TEXT".to_string())));
+        assert_eq!(result[7], Ok(Value::String("".to_string())));
+        assert_eq!(result[8], Ok(Value::String("another".to_string())));
+        assert_eq!(result[9], Ok(Value::String("line".to_string())));
     }
 
     #[test]
@@ -310,15 +330,18 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // Input: ["hello world", "foo bar baz", "UPPERCASE TEXT", "", "another line"]
         // Filter out empty: ["hello world", "foo bar baz", "UPPERCASE TEXT", "another line"]
         assert_eq!(result.len(), 4);
-        assert_eq!(result[0], Value::String("hello world".to_string()));
-        assert_eq!(result[1], Value::String("foo bar baz".to_string()));
-        assert_eq!(result[2], Value::String("UPPERCASE TEXT".to_string()));
-        assert_eq!(result[3], Value::String("another line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello world".to_string())));
+        assert_eq!(result[1], Ok(Value::String("foo bar baz".to_string())));
+        assert_eq!(result[2], Ok(Value::String("UPPERCASE TEXT".to_string())));
+        assert_eq!(result[3], Ok(Value::String("another line".to_string())));
     }
 
     #[test]
@@ -334,22 +357,25 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // Input: ["hello world", "foo bar baz", "UPPERCASE TEXT", "", "another line"]
         // After filter: ["hello world", "foo bar baz", "UPPERCASE TEXT", "another line"]
         // After uppercase: ["HELLO WORLD", "FOO BAR BAZ", "UPPERCASE TEXT", "ANOTHER LINE"]
         // After split: ["HELLO", "WORLD", "FOO", "BAR", "BAZ", "UPPERCASE", "TEXT", "ANOTHER", "LINE"]
         assert_eq!(result.len(), 9);
-        assert_eq!(result[0], Value::String("HELLO".to_string()));
-        assert_eq!(result[1], Value::String("WORLD".to_string()));
-        assert_eq!(result[2], Value::String("FOO".to_string()));
-        assert_eq!(result[3], Value::String("BAR".to_string()));
-        assert_eq!(result[4], Value::String("BAZ".to_string()));
-        assert_eq!(result[5], Value::String("UPPERCASE".to_string()));
-        assert_eq!(result[6], Value::String("TEXT".to_string()));
-        assert_eq!(result[7], Value::String("ANOTHER".to_string()));
-        assert_eq!(result[8], Value::String("LINE".to_string()));
+        assert_eq!(result[0], Ok(Value::String("HELLO".to_string())));
+        assert_eq!(result[1], Ok(Value::String("WORLD".to_string())));
+        assert_eq!(result[2], Ok(Value::String("FOO".to_string())));
+        assert_eq!(result[3], Ok(Value::String("BAR".to_string())));
+        assert_eq!(result[4], Ok(Value::String("BAZ".to_string())));
+        assert_eq!(result[5], Ok(Value::String("UPPERCASE".to_string())));
+        assert_eq!(result[6], Ok(Value::String("TEXT".to_string())));
+        assert_eq!(result[7], Ok(Value::String("ANOTHER".to_string())));
+        assert_eq!(result[8], Ok(Value::String("LINE".to_string())));
     }
 
     #[test]
@@ -364,21 +390,24 @@ mod executor_tests {
         let ctx = QuarkContext::new();
         let partition = create_test_partition();
 
-        let result = plan.compute(plan.target_id, &partition, &ctx).unwrap();
+        let result = plan
+            .compute(plan.target_id, &partition, &ctx)
+            .unwrap()
+            .collect::<Vec<_>>();
 
         // Input: ["hello world", "foo bar baz", "UPPERCASE TEXT", "", "another line"]
         // After split: ["hello", "world", "foo", "bar", "baz", "UPPERCASE", "TEXT", "", "another", "line"]
         // After filter: ["hello", "world", "foo", "bar", "baz", "UPPERCASE", "TEXT", "another", "line"]
         assert_eq!(result.len(), 9);
-        assert_eq!(result[0], Value::String("hello".to_string()));
-        assert_eq!(result[1], Value::String("world".to_string()));
-        assert_eq!(result[2], Value::String("foo".to_string()));
-        assert_eq!(result[3], Value::String("bar".to_string()));
-        assert_eq!(result[4], Value::String("baz".to_string()));
-        assert_eq!(result[5], Value::String("UPPERCASE".to_string()));
-        assert_eq!(result[6], Value::String("TEXT".to_string()));
-        assert_eq!(result[7], Value::String("another".to_string()));
-        assert_eq!(result[8], Value::String("line".to_string()));
+        assert_eq!(result[0], Ok(Value::String("hello".to_string())));
+        assert_eq!(result[1], Ok(Value::String("world".to_string())));
+        assert_eq!(result[2], Ok(Value::String("foo".to_string())));
+        assert_eq!(result[3], Ok(Value::String("bar".to_string())));
+        assert_eq!(result[4], Ok(Value::String("baz".to_string())));
+        assert_eq!(result[5], Ok(Value::String("UPPERCASE".to_string())));
+        assert_eq!(result[6], Ok(Value::String("TEXT".to_string())));
+        assert_eq!(result[7], Ok(Value::String("another".to_string())));
+        assert_eq!(result[8], Ok(Value::String("line".to_string())));
     }
 
     // Tests for the collect action (blanket impl)
@@ -398,7 +427,7 @@ mod executor_tests {
         let rdd = TextFileRdd::new("test.txt".to_string());
         let ctx = QuarkContext::new();
 
-        let result: Vec<String> = rdd.collect(&ctx).await.unwrap();
+        let result = rdd.collect(&ctx).await.unwrap();
 
         // The stub returns known test data (simulating coordinator response)
         assert_eq!(result.len(), 5);

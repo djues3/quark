@@ -15,7 +15,7 @@ pub struct JobResult {
 }
 
 /// Error type for context operations
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Clone)]
 pub enum ContextError {
     #[error("IO error: {0}")]
     Io(String),
