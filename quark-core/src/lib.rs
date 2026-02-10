@@ -22,6 +22,11 @@ pub mod proto {
         tonic::include_proto!("worker");
     }
 
+    pub mod compute {
+        tonic::include_proto!("compute");
+    }
+
+    pub use compute::*;
     pub use coordinator::*;
     pub use worker::*;
 }

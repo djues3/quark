@@ -1,17 +1,15 @@
 use crate::{
-    CoordinatorState, INodeId, WorkerId,
     storage::{
-        DirectoryEntry, EntryType, FileError,
-        lease::{LeaseError, LeaseHolder},
-    },
+        lease::{LeaseError, LeaseHolder}, DirectoryEntry, EntryType,
+        FileError,
+    }, CoordinatorState, INodeId,
+    WorkerId,
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
-use quark_core::proto::{
-    BlockReportRequest, BlockReportResponse, FailFileRequest, FailFileResponse,
-};
+use quark_core::proto::{BlockReportRequest, BlockReportResponse, CoordinatorToWorker, FailFileRequest, FailFileResponse, WorkerToCoordinator};
 use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
@@ -121,6 +119,89 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(res)
     }
 
+    async fn allocate_blocks(
+        &self,
+        request: Request<proto::AllocateBlocksRequest>,
+    ) -> Result<Response<proto::AllocateBlocksResponse>, Status> {
+        let holder = self.get_lease_holder(&request)?;
+        let inner = request.into_inner();
+        let file_id = INodeId(
+            uuid::Uuid::from_slice(&inner.file_id)
+                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
+        );
+
+        // Validate and renew the write lease (acquire_write succeeds if same owner)
+        self.state.leases.acquire_write(file_id, holder)?;
+        debug!(
+            "Validated/renewed write lease for file {:?} by {:?}",
+            file_id, holder
+        );
+
+        let count = inner.count as usize;
+        let mut allocated_blocks = Vec::with_capacity(count);
+
+        // Get live workers
+        let live_workers: Vec<_> = self
+            .state
+            .cluster
+            .workers
+            .iter()
+            .filter(|r| r.value().status == crate::cluster::WorkerStatus::Live)
+            .map(|r| (*r.key(), r.value().advertise_addr.clone()))
+            .collect();
+
+        info!("Live workers: {:?}", live_workers);
+
+        if live_workers.is_empty() {
+            return Err(Status::unavailable("No live workers available"));
+        }
+
+        let mut block_ids = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let num_replicas = self.state.config.default_replication_factor as usize;
+            let workers_to_use = if live_workers.len() <= num_replicas {
+                live_workers.clone()
+            } else {
+                use rand::seq::IndexedRandom;
+                live_workers
+                    .sample(&mut rand::rng(), num_replicas)
+                    .cloned()
+                    .collect()
+            };
+
+            info!("Choose {} workers for replicas", workers_to_use.len());
+
+            let block_id = self
+                .state
+                .blocks
+                .allocate_block(crate::storage::blocks::BlockInfo {
+                    locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
+                    size: 0,
+                });
+
+            block_ids.push(block_id);
+
+            allocated_blocks.push(proto::AllocatedBlock {
+                block_id: Some(block_id.into()),
+                workers: workers_to_use
+                    .into_iter()
+                    .map(|(id, addr)| proto::WorkerInfo {
+                        id: id.0,
+                        // TODO: replace format call with something else
+                        advertise_addr: format!("http://{}", addr),
+                    })
+                    .collect(),
+            });
+        }
+
+        self.state.fs.allocate_blocks(file_id, block_ids).await?;
+
+        Ok(Response::new(proto::AllocateBlocksResponse {
+            blocks: allocated_blocks,
+        }))
+    }
+
     async fn get_file_blocks(
         &self,
         request: Request<proto::GetFileBlocksRequest>,
@@ -177,89 +258,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }
 
         Ok(Response::new(proto::GetFileBlocksResponse { blocks }))
-    }
-
-    async fn allocate_blocks(
-        &self,
-        request: Request<proto::AllocateBlocksRequest>,
-    ) -> Result<Response<proto::AllocateBlocksResponse>, Status> {
-        let holder = self.get_lease_holder(&request)?;
-        let inner = request.into_inner();
-        let file_id = INodeId(
-            uuid::Uuid::from_slice(&inner.file_id)
-                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
-        );
-
-        // Validate and renew the write lease (acquire_write succeeds if same owner)
-        self.state.leases.acquire_write(file_id, holder)?;
-        debug!(
-            "Validated/renewed write lease for file {:?} by {:?}",
-            file_id, holder
-        );
-
-        let count = inner.count as usize;
-        let mut allocated_blocks = Vec::with_capacity(count);
-
-        // Get live workers
-        let live_workers: Vec<_> = self
-            .state
-            .cluster
-            .workers
-            .iter()
-            .filter(|r| r.value().status == crate::cluster::WorkerStatus::Live)
-            .map(|r| (*r.key(), r.value().advertise_addr.clone()))
-            .collect();
-
-        info!("Live workers: {:?}", live_workers);
-
-        if live_workers.is_empty() {
-            return Err(Status::unavailable("No live workers available"));
-        }
-
-        let mut block_ids = Vec::with_capacity(count);
-
-        for _ in 0..count {
-            let num_replicas = self.state.config.default_replication_factor as usize;
-            let workers_to_use = if live_workers.len() <= num_replicas {
-                live_workers.clone()
-            } else {
-                use rand::seq::IndexedRandom;
-                live_workers
-                    .choose_multiple(&mut rand::rng(), num_replicas)
-                    .cloned()
-                    .collect()
-            };
-
-            info!("Choose {} workers for replicas", workers_to_use.len());
-
-            let block_id = self
-                .state
-                .blocks
-                .allocate_block(crate::storage::blocks::BlockInfo {
-                    locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
-                    size: 0,
-                });
-
-            block_ids.push(block_id);
-
-            allocated_blocks.push(proto::AllocatedBlock {
-                block_id: Some(block_id.into()),
-                workers: workers_to_use
-                    .into_iter()
-                    .map(|(id, addr)| proto::WorkerInfo {
-                        id: id.0,
-                        // TODO: replace format call with something else
-                        advertise_addr: format!("http://{}", addr),
-                    })
-                    .collect(),
-            });
-        }
-
-        self.state.fs.allocate_blocks(file_id, block_ids).await?;
-
-        Ok(Response::new(proto::AllocateBlocksResponse {
-            blocks: allocated_blocks,
-        }))
     }
 
     async fn complete_file(
@@ -401,6 +399,12 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 unrecognized_blocks: Vec::new(),
             }))
         }
+    }
+
+    type JobExecutionStreamStream = Streaming<CoordinatorToWorker>;
+
+    async fn job_execution_stream(&self, _request: Request<Streaming<WorkerToCoordinator>>) -> Result<Response<Self::JobExecutionStreamStream>, Status> {
+        todo!()
     }
 }
 

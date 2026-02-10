@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
     rkyv::Deserialize,
 )]
 pub enum Value {
+    Null,
     String(String),
     Int64(i64),
     Float64(f64),
@@ -28,6 +29,15 @@ impl Value {
                 expected: "coercible to f64".to_string(),
                 found: format!("{:?}", self),
             }),
+        }
+    }
+    pub fn type_name(&self) -> String {
+        match self {
+            Value::Null => "Null".to_string(),
+            Value::String(_) => "String".to_string(),
+            Value::Int64(_) => "Int64".to_string(),
+            Value::Float64(_) => "Float64".to_string(),
+            Value::Boolean(_) => "Boolean".to_string(),
         }
     }
 }

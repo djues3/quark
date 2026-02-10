@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package compute;
+
+
+service ComputeService {
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+  rpc GetJobStatus(GetJobStatusRequest) returns (GetJobStatusResponse);
+  rpc GetJobResult(GetJobResultRequest) returns (stream GetJobResultResponse);
+}
+
+message SubmitJobRequest {
+  bytes execution_plan = 1;
+  // Threshold in bytes - results smaller than this are returned via coordinator,
+  // larger results are written to QFS for client to fetch directly
+  optional uint64 result_size_threshold = 2;
+}
+
+message SubmitJobResponse {
+  string job_id = 1;
+}
+
+message GetJobStatusRequest {
+  string job_id = 1;
+}
+
+message GetJobStatusResponse {
+  enum Status {
+    PENDING = 0;
+    RUNNING = 1;
+    COMPLETED = 2;
+    FAILED = 3;
+  }
+  Status status = 1;
+  uint32 tasks_completed = 2;
+  uint32 tasks_total = 3;
+  optional string error = 4;
+}
+
+message GetJobResultRequest {
+  string job_id = 1;
+}
+
+message GetJobResultResponse {
+  oneof result {
+    // Small results: streamed directly through coordinator
+    bytes partition_data = 1;
+    // Large results: stored in QFS, client fetches directly
+    QfsResultLocation qfs_location = 2;
+  }
+}
+
+message QfsResultLocation {
+  // Path in QFS where results are stored
+  string path = 1;
+  // Partition indices stored at this path
+  repeated uint32 partition_indices = 2;
+  // Total size of results in bytes
+  uint64 total_size_bytes = 3;
+}

@@ -1,6 +1,9 @@
-#[cfg(feature = "executor")]
-use crate::compute::types::Partition;
+//! Client and worker contexts for RDD execution.
+//!
+//! - `QuarkContext`: Client-side context for submitting jobs (matches Spark naming)
+//! - `WorkerContext`: Worker-side context for executing tasks with configurable storage
 
+/// Client-side context for submitting RDD jobs to the coordinator.
 #[derive(Debug, Clone)]
 pub struct QuarkContext {}
 
@@ -31,32 +34,21 @@ pub enum ContextError {
     DeserializationError(String),
 }
 
-// Client-side methods (always available)
 impl QuarkContext {
-    /// Create a new QuarkContext
+    /// Create a new QuarkContext for submitting jobs
     pub fn new() -> Self {
         QuarkContext {}
     }
 
-    /// Submit a job to the coordinator.
-    ///
-    /// This is a stub implementation that returns a fake job ID.
-    /// In a real implementation, this would send the serialized execution plan
-    /// to the coordinator via gRPC.
+    /// Submits a job to the coordinator.
     pub async fn submit_job(&self, _plan_bytes: Vec<u8>) -> Result<JobId, ContextError> {
         // Stub: return a fake job ID
         Ok(JobId("stub-job-id".to_string()))
     }
 
-    /// Await the completion of a job and retrieve its result.
-    ///
-    /// This is a stub implementation that returns known test data.
-    /// In a real implementation, this would poll the coordinator for job status
-    /// and retrieve the result when complete.
+    /// Awaits the completion of a job and retrieve its result.
     pub async fn await_job(&self, _job_id: JobId) -> Result<JobResult, ContextError> {
         // Stub: return fake result data
-        // In tests, we'll need to set up proper mock data
-        // For now, return rkyv-serialized Vec<Value>
         use crate::compute::rdd::value::Value;
 
         let test_values = vec![
@@ -81,36 +73,156 @@ impl Default for QuarkContext {
     }
 }
 
-// Worker-side methods (only available with executor feature)
+// =============================================================================
+// Worker Context (for executing tasks)
+// =============================================================================
+
 #[cfg(feature = "executor")]
-impl QuarkContext {
-    /// Read lines from a partition of a text file.
+pub use worker::*;
+
+#[cfg(feature = "executor")]
+mod worker {
+    use crate::compute::context::ContextError;
+    use crate::compute::types::Partition;
+
+    /// Trait for reading partition data from storage.
     ///
-    /// This is a stub implementation that returns known test data.
-    /// In a real implementation, this would read from distributed storage.
-    pub fn read_partition_lines(
-        &self,
-        path: &str,
-        _partition: &Partition,
-    ) -> Result<impl Iterator<Item = String>, ContextError> {
-        // Stub implementation: return known test data based on path
-        let lines = match path {
-            "test.txt" => vec![
-                "hello world".to_string(),
-                "foo bar baz".to_string(),
-                "UPPERCASE TEXT".to_string(),
-                "".to_string(),
-                "another line".to_string(),
-            ],
-            "numbers.txt" => vec![
-                "1".to_string(),
-                "2".to_string(),
-                "3".to_string(),
-                "4".to_string(),
-                "5".to_string(),
-            ],
-            _ => vec!["default line 1".to_string(), "default line 2".to_string()],
-        };
-        Ok(lines.into_iter())
+    /// This abstraction allows different storage backends (QFS, local filesystem, mock)
+    /// to be used in tests and production.
+    pub trait PartitionReader: Send + Sync {
+        /// Read lines from a partition of a text file.
+        fn read_partition_lines(
+            &self,
+            path: &str,
+            partition: &Partition,
+        ) -> Result<Box<dyn Iterator<Item = String> + Send>, ContextError>;
+    }
+
+    /// Worker-side context for executing RDD tasks.
+    ///
+    /// Uses a generic `PartitionReader` to enable different storage backends
+    /// and easy testing with mocks.
+    pub struct WorkerContext<R: PartitionReader> {
+        reader: R,
+    }
+
+    #[cfg(feature = "executor")]
+    impl<R: PartitionReader> WorkerContext<R> {
+        /// Create a new WorkerContext with the given partition reader
+        pub fn new(reader: R) -> Self {
+            Self { reader }
+        }
+
+        /// Read lines from a partition of a text file
+        pub fn read_partition_lines(
+            &self,
+            path: &str,
+            partition: &Partition,
+        ) -> Result<Box<dyn Iterator<Item = String> + Send>, ContextError> {
+            self.reader.read_partition_lines(path, partition)
+        }
+    }
+
+    // =============================================================================
+    // Production Implementation: QFS Reader
+    // =============================================================================
+
+    #[cfg(feature = "executor")]
+    /// Production implementation that reads from distributed QFS storage.
+    pub struct QfsPartitionReader {
+        // TODO: Add QFS client handle when implementing real storage
+    }
+
+    #[cfg(feature = "executor")]
+    impl QfsPartitionReader {
+        pub fn new() -> Self {
+            Self {}
+        }
+    }
+
+    #[cfg(feature = "executor")]
+    impl Default for QfsPartitionReader {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(feature = "executor")]
+    impl PartitionReader for QfsPartitionReader {
+        fn read_partition_lines(
+            &self,
+            _path: &str,
+            _partition: &Partition,
+        ) -> Result<Box<dyn Iterator<Item = String> + Send>, ContextError> {
+            todo!("QFS reading not yet implemented")
+        }
+    }
+
+    #[cfg(all(feature = "executor", test))]
+    /// Mock partition reader for testing.
+    ///
+    /// Allows tests to configure partition data without needing real storage.
+    pub struct MockPartitionReader {
+        data: std::collections::HashMap<(String, usize), Vec<String>>,
+    }
+
+    #[cfg(all(feature = "executor", test))]
+    impl MockPartitionReader {
+        pub fn new() -> Self {
+            Self {
+                data: std::collections::HashMap::new(),
+            }
+        }
+
+        /// Add data for a specific partition
+        pub fn with_partition_data(
+            mut self,
+            path: &str,
+            partition_index: usize,
+            lines: Vec<String>,
+        ) -> Self {
+            self.data
+                .insert((path.to_string(), partition_index), lines);
+            self
+        }
+
+        /// Add default test data for "test.txt"
+        pub fn with_default_test_data(self) -> Self {
+            self.with_partition_data(
+                "test.txt",
+                0,
+                vec![
+                    "hello world".to_string(),
+                    "foo bar baz".to_string(),
+                    "UPPERCASE TEXT".to_string(),
+                    "".to_string(),
+                    "another line".to_string(),
+                ],
+            )
+        }
+    }
+
+    #[cfg(all(feature = "executor", test))]
+    impl Default for MockPartitionReader {
+        fn default() -> Self {
+            Self::new().with_default_test_data()
+        }
+    }
+
+    #[cfg(all(feature = "executor", test))]
+    impl PartitionReader for MockPartitionReader {
+        fn read_partition_lines(
+            &self,
+            path: &str,
+            partition: &Partition,
+        ) -> Result<Box<dyn Iterator<Item = String> + Send>, ContextError> {
+            let key = (path.to_string(), partition.index);
+            let lines = self
+                .data
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| vec!["default line".to_string()]);
+            Ok(Box::new(lines.into_iter()))
+        }
     }
 }
