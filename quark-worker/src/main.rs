@@ -2,8 +2,8 @@ use opendal::Operator;
 use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
 use quark_core::proto::{
-    RegisterWorkerRequest, coordinator_service_client::CoordinatorServiceClient,
-    worker_service_server::WorkerServiceServer,
+    coordinator_service_client::CoordinatorServiceClient, worker_service_server::WorkerServiceServer,
+    RegisterWorkerRequest,
 };
 use quark_core::tracing::{accept_trace, record_trace_id};
 use quark_worker::service::worker::WorkerService;
@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
     let log_name = if config.log_name == "quark_worker" {
-        format!("quark-worker-{}", hostname)
+        format!("quark-worker-{hostname}")
     } else {
         config.log_name.clone()
     };
@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
 
-    let _guard = quark_core::tracing::init_tracing_subscriber(log_name);
+    let _guard = quark_core::tracing::init_tracing_subscriber(&log_name);
 
     // Use a subdirectory in data_dir based on hostname to avoid conflicts between replicas
     let data_path = std::path::Path::new(&config.data_dir).join(&hostname);
@@ -47,10 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
 
     let advertise_addr = config.advertise_addr.unwrap_or_else(|| {
-        if hostname != "localhost" {
-            format!("{}:{}", hostname, addr.port())
-        } else {
+        if hostname == "localhost" {
             addr.to_string()
+        } else {
+            format!("{}:{}", hostname, addr.port())
         }
     });
 

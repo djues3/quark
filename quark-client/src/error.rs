@@ -47,6 +47,7 @@ pub enum ClientError {
 
 impl ClientError {
     /// Returns true if this error is retryable.
+    #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,

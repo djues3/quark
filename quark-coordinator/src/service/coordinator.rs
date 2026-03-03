@@ -7,7 +7,10 @@ use crate::{
 };
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
-use quark_core::proto::{BlockReportRequest, BlockReportResponse, CoordinatorToWorker, FailFileRequest, FailFileResponse, WorkerToCoordinator};
+use quark_core::proto::{
+    BlockReportRequest, BlockReportResponse, CoordinatorToWorker, FailFileRequest,
+    FailFileResponse, WorkerToCoordinator,
+};
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -18,6 +21,7 @@ pub struct CoordinatorService {
 }
 
 impl CoordinatorService {
+    #[must_use]
     pub fn new(state: Arc<CoordinatorState>) -> Self {
         Self { state }
     }
@@ -189,7 +193,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                     .map(|(id, addr)| proto::WorkerInfo {
                         id: id.0,
                         // TODO: replace format call with something else
-                        advertise_addr: format!("http://{}", addr),
+                        advertise_addr: format!("http://{addr}"),
                     })
                     .collect(),
             });
@@ -358,7 +362,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 .state
                 .blocks
                 .handle_incremental_updates(WorkerId(id), &inner.incremental_updates)
-                .await
         {
             warn!(
                 "Received incremental updates for {} unknown blocks from worker {id}",
@@ -367,7 +370,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }
 
         match self.state.cluster.handle_heartbeat(id) {
-            Ok(_) => {
+            Ok(()) => {
                 let commands = self.state.cluster.pop_commands(WorkerId(id));
                 Ok(Response::new(proto::HeartbeatResponse {
                     commands,
@@ -389,7 +392,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             .state
             .blocks
             .handle_block_report(WorkerId(id), &inner.blocks)
-            .await
         {
             Ok(Response::new(BlockReportResponse {
                 unrecognized_blocks: unknown.into_iter().map(Into::into).collect(),
@@ -403,7 +405,10 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 
     type JobExecutionStreamStream = Streaming<CoordinatorToWorker>;
 
-    async fn job_execution_stream(&self, _request: Request<Streaming<WorkerToCoordinator>>) -> Result<Response<Self::JobExecutionStreamStream>, Status> {
+    async fn job_execution_stream(
+        &self,
+        _request: Request<Streaming<WorkerToCoordinator>>,
+    ) -> Result<Response<Self::JobExecutionStreamStream>, Status> {
         todo!()
     }
 }

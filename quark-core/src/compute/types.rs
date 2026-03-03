@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub struct RddId(uuid::Uuid);
 
 impl RddId {
+    #[must_use]
     pub fn new() -> Self {
         RddId(uuid::Uuid::now_v7())
     }

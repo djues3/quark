@@ -35,18 +35,43 @@ pub enum ContextError {
 }
 
 impl QuarkContext {
-    /// Create a new QuarkContext for submitting jobs
+    /// Create a new `QuarkContext` for submitting jobs
+    #[must_use]
     pub fn new() -> Self {
         QuarkContext {}
     }
 
-    /// Submits a job to the coordinator.
-    pub async fn submit_job(&self, _plan_bytes: Vec<u8>) -> Result<JobId, ContextError> {
+    /// Submits a job for execution based on the provided execution plan.
+    ///
+    /// # Arguments
+    ///
+    /// * `_plan` - A reference to an `ExecutionPlan` object that specifies the execution steps for the job.
+    ///
+    /// # Errors
+    /// * `ContextError` - On failure, an error indicating the issue encountered during job submission.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use quark_core::compute::{context::QuarkContext, plan::ExecutionPlan};
+    /// use quark_core::compute::plan::build_execution_plan;
+    /// use quark_core::compute::rdd::source::TextFileRdd;
+    /// # let context = QuarkContext::new();
+    /// # let rdd = TextFileRdd::new("test.txt");
+    ///
+    /// let execution_plan = build_execution_plan(&rdd)
+    /// let job_id = context.submit_job(&execution_plan).await?;
+    /// println!("Job submitted with ID: {}", job_id);
+    /// ```
+    pub async fn submit_job(&self, _plan: &ExecutionPlan) -> Result<JobId, ContextError> {
         // Stub: return a fake job ID
         Ok(JobId("stub-job-id".to_string()))
     }
 
     /// Awaits the completion of a job and retrieve its result.
+    ///
+    /// # Errors
+    /// * `ContextError` - If there's an issue retrieving the job result data.
     pub async fn await_job(&self, _job_id: JobId) -> Result<JobResult, ContextError> {
         // Stub: return fake result data
         use crate::compute::rdd::value::Value;
@@ -55,7 +80,7 @@ impl QuarkContext {
             Value::String("hello world".to_string()),
             Value::String("foo bar baz".to_string()),
             Value::String("UPPERCASE TEXT".to_string()),
-            Value::String("".to_string()),
+            Value::String(String::new()),
             Value::String("another line".to_string()),
         ];
 
@@ -77,6 +102,7 @@ impl Default for QuarkContext {
 // Worker Context (for executing tasks)
 // =============================================================================
 
+use crate::compute::plan::ExecutionPlan;
 #[cfg(feature = "executor")]
 pub use worker::*;
 
@@ -91,6 +117,9 @@ mod worker {
     /// to be used in tests and production.
     pub trait PartitionReader: Send + Sync {
         /// Read lines from a partition of a text file.
+        ///
+        /// # Errors
+        /// * `ContextError` - If there's an issue reading partition lines.
         fn read_partition_lines(
             &self,
             path: &str,
@@ -108,12 +137,15 @@ mod worker {
 
     #[cfg(feature = "executor")]
     impl<R: PartitionReader> WorkerContext<R> {
-        /// Create a new WorkerContext with the given partition reader
+        /// Create a new `WorkerContext` with the given partition reader
         pub fn new(reader: R) -> Self {
             Self { reader }
         }
 
         /// Read lines from a partition of a text file
+        ///
+        /// # Errors
+        /// * `ContextError` - If there's an issue reading partition lines.
         pub fn read_partition_lines(
             &self,
             path: &str,
@@ -135,6 +167,7 @@ mod worker {
 
     #[cfg(feature = "executor")]
     impl QfsPartitionReader {
+        #[must_use]
         pub fn new() -> Self {
             Self {}
         }
@@ -181,8 +214,7 @@ mod worker {
             partition_index: usize,
             lines: Vec<String>,
         ) -> Self {
-            self.data
-                .insert((path.to_string(), partition_index), lines);
+            self.data.insert((path.to_string(), partition_index), lines);
             self
         }
 

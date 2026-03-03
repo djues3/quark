@@ -158,11 +158,11 @@ impl WorkerService {
                 })
                 .await
             {
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(e) => {
                     return Err(UploadError::PipelineFail(PipelineError::SendFailed(e)));
                 }
-            };
+            }
             let mut client = match WorkerServiceClient::connect(next).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -195,7 +195,7 @@ impl WorkerService {
                     meta.block_id = Some(proto::BlockId::from_uuid(block_id));
                 }
                 match tx.send(msg).await {
-                    Ok(_) => {}
+                    Ok(()) => {}
                     Err(e) => {
                         tracing::error!(
                             "Failed to send message to downstream worker service: {}",
@@ -203,7 +203,7 @@ impl WorkerService {
                         );
                         return Err(UploadError::PipelineFail(PipelineError::SendFailed(e)));
                     }
-                };
+                }
             }
 
             match message.content {

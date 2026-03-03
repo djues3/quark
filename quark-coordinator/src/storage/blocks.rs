@@ -17,19 +17,21 @@ pub struct Manager {
 }
 
 impl Manager {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             blocks: DashMap::new(),
         }
     }
 
+    #[must_use]
     pub fn allocate_block(&self, block_info: BlockInfo) -> BlockId {
         let block_id = BlockId(uuid::Uuid::now_v7());
         self.blocks.insert(block_id, block_info);
         block_id
     }
 
-    pub async fn handle_block_report(
+    pub fn handle_block_report(
         &self,
         worker_id: WorkerId,
         blocks: &[quark_core::proto::ReportedBlock],
@@ -57,7 +59,7 @@ impl Manager {
         }
     }
 
-    pub async fn handle_incremental_updates(
+    pub fn handle_incremental_updates(
         &self,
         worker_id: WorkerId,
         updates: &[quark_core::proto::BlockStatusUpdate],

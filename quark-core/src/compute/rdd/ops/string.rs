@@ -38,7 +38,7 @@ pub struct Split {
 impl FlatMapFn<String, String> for Split {
     fn apply(&self, item: String) -> impl Iterator<Item = String> {
         item.split(&self.delimiter)
-            .map(|i| i.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<String>>()
             .into_iter()
     }

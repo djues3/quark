@@ -47,12 +47,14 @@ impl BlockWriterConfig {
     }
 
     /// Set the block size.
+    #[must_use]
     pub fn with_block_size(mut self, size: usize) -> Self {
         self.block_size = size;
         self
     }
 
     /// Set the chunk size.
+    #[must_use]
     pub fn with_chunk_size(mut self, size: usize) -> Self {
         self.chunk_size = size;
         self
@@ -152,7 +154,7 @@ impl BlockWriter {
                     .workers
                     .iter()
                     .skip(1)
-                    .map(|w| w.advertise_addr.to_string())
+                    .map(|w| w.advertise_addr.clone())
                     .collect::<Vec<_>>();
                 if let Err(e) = self
                     .upload_block_to_worker(
@@ -173,7 +175,7 @@ impl BlockWriter {
                     worker_info = allocated_block
                         .workers
                         .iter()
-                        .map(|w| w.advertise_addr.to_string())
+                        .map(|w| w.advertise_addr.clone())
                         .collect::<Vec<_>>()
                         .join(", "),
                     "No workers assigned for block",

@@ -27,10 +27,11 @@ impl Value {
             Value::Float64(f) => Ok(*f),
             _ => Err(Error::TypeMismatch {
                 expected: "coercible to f64".to_string(),
-                found: format!("{:?}", self),
+                found: format!("{self:?}"),
             }),
         }
     }
+    #[must_use]
     pub fn type_name(&self) -> String {
         match self {
             Value::Null => "Null".to_string(),
@@ -60,7 +61,7 @@ impl TryFrom<Value> for String {
             Value::String(s) => Ok(s),
             _ => Err(Error::TypeMismatch {
                 expected: "String".to_string(),
-                found: format!("{:?}", value),
+                found: format!("{value:?}"),
             }),
         }
     }
@@ -74,7 +75,7 @@ impl TryFrom<Value> for i64 {
             Value::Int64(i) => Ok(i),
             _ => Err(Error::TypeMismatch {
                 expected: "Int64".to_string(),
-                found: format!("{:?}", value),
+                found: format!("{value:?}"),
             }),
         }
     }
@@ -88,7 +89,7 @@ impl TryFrom<Value> for f64 {
             Value::Float64(f) => Ok(f),
             _ => Err(Error::TypeMismatch {
                 expected: "Float64".to_string(),
-                found: format!("{:?}", value),
+                found: format!("{value:?}"),
             }),
         }
     }
@@ -102,7 +103,7 @@ impl TryFrom<Value> for bool {
             Value::Boolean(b) => Ok(b),
             _ => Err(Error::TypeMismatch {
                 expected: "Boolean".to_string(),
-                found: format!("{:?}", value),
+                found: format!("{value:?}"),
             }),
         }
     }

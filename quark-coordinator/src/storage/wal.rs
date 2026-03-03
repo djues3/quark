@@ -50,7 +50,7 @@ impl Wal {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reads all valid OpEnvelopes from the WAL file, then calls `on_op` for each one.
+    /// Reads all valid `OpEnvelopes` from the WAL file, then calls `on_op` for each one.
     /// Stops at the first sign of corruption (incomplete read, checksum mismatch, decode error).
     pub async fn read_all<F, R>(&mut self, mut on_op: F) -> Result<(), FileError>
     where
@@ -82,7 +82,7 @@ impl Wal {
                 }
                 warn!("Failed to read OpEnvelope at offset {offset:x}: {e:?}");
                 return Err(e.into());
-            };
+            }
             offset += len;
             let mut checksum_bytes = [0u8; 4];
             if let Err(e) = self.f.read_exact(&mut checksum_bytes).await {
@@ -106,8 +106,7 @@ impl Wal {
             }
             let op = OpEnvelope::decode(payload.as_slice()).map_err(|e| {
                 FileError::Corrupted(format!(
-                    "Failed to decode OpEnvelope at offset {offset:x}: {}",
-                    e
+                    "Failed to decode OpEnvelope at offset {offset:x}: {e}"
                 ))
             })?;
             info!(

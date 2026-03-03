@@ -92,16 +92,16 @@ where
         R::Item: TryFrom<Value, Error = crate::compute::rdd::value::Error>,
     {
         let plan = build_execution_plan(self);
-        let plan_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&plan)
-            .map_err(|e| {
-                Box::new(crate::compute::context::ContextError::SerializationError(
-                    e.to_string(),
-                )) as Box<dyn Error>
-            })?
-            .to_vec();
+        // let plan_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&plan)
+        //     .map_err(|e| {
+        //         Box::new(crate::compute::context::ContextError::SerializationError(
+        //             e.to_string(),
+        //         )) as Box<dyn Error>
+        //     })?
+        //     .to_vec();
 
         let job_id = ctx
-            .submit_job(plan_bytes)
+            .submit_job(&plan)
             .await
             .map_err(|e| Box::new(e) as Box<dyn Error>)?;
         let result = ctx

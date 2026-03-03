@@ -47,6 +47,7 @@ pub struct Registry {
 
 impl Registry {
     /// Returns a new worker registry
+    #[must_use]
     pub fn new() -> Self {
         Registry {
             workers: DashMap::new(),
@@ -122,13 +123,13 @@ impl WorkerHealthMonitor {
                     if elapsed > self.registry.dead_threshold {
                         assert_eq!(entry.status, WorkerStatus::Stale);
                         info!("Worker ({}, {}) is dead.", entry.id, entry.name);
-                        entry.status = WorkerStatus::Dead
+                        entry.status = WorkerStatus::Dead;
                     } else if elapsed > self.registry.stale_threshold {
                         if entry.status == WorkerStatus::Stale {
                             continue;
                         }
                         info!("Worker ({}, {}) is stale.", entry.id, entry.name);
-                        entry.status = WorkerStatus::Stale
+                        entry.status = WorkerStatus::Stale;
                     }
                 }
             }
@@ -189,11 +190,11 @@ impl ReplicationMonitor {
         let mut interval = tokio::time::interval(self.interval);
         loop {
             interval.tick().await;
-            self.check_replication().await;
+            self.check_replication();
         }
     }
 
-    async fn check_replication(&self) {
+    fn check_replication(&self) {
         debug!("Checking for under-replicated blocks...");
         let live_workers: Vec<_> = self
             .registry
@@ -207,7 +208,7 @@ impl ReplicationMonitor {
             return;
         }
 
-        for entry in self.blocks.blocks.iter() {
+        for entry in &self.blocks.blocks {
             let block_id = *entry.key();
             let info = entry.value();
 

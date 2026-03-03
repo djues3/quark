@@ -8,7 +8,7 @@ use crate::{BlockId, INodeId};
 use std::path::Path;
 use tokio::sync::RwLock;
 
-/// FsManager orchestrates the application of namespace operations.
+/// `FsManager` orchestrates the application of namespace operations.
 #[derive(Debug)]
 pub struct FsManager {
     inner: RwLock<inner::Inner>,

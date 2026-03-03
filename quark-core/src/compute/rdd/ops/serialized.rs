@@ -51,11 +51,11 @@ impl SerializedOp {
             SerializedOp::Sqrt => {
                 let f = value.coerce_to_f64()?;
                 Ok(Value::Float64(f.sqrt()))
-            },
+            }
             SerializedOp::Abs => {
                 let f = value.coerce_to_f64()?;
                 Ok(Value::Float64(f.abs()))
-            },
+            }
             SerializedOp::Floor => match value {
                 Value::Float64(f) => Ok(Value::Int64(f.floor() as i64)),
                 other => Err(ApplyError::TypeError {
@@ -66,11 +66,11 @@ impl SerializedOp {
             SerializedOp::Mul { multiplier } => {
                 let f = value.coerce_to_f64()?;
                 Ok(Value::Float64(f * multiplier))
-            },
+            }
             SerializedOp::Add { offset } => {
                 let f = value.coerce_to_f64()?;
                 Ok(Value::Float64(f + offset))
-            },
+            }
             SerializedOp::Pow { exponent } => match value {
                 Value::Float64(f) => Ok(Value::Float64(f.powf(*exponent))),
                 other => Err(ApplyError::TypeError {
@@ -78,8 +78,12 @@ impl SerializedOp {
                     found: other.type_name(),
                 }),
             },
-            SerializedOp::Split { .. } => Err(ApplyError::WrongMethod("Split is a flat_map operation")),
-            SerializedOp::IsNotEmpty => Err(ApplyError::WrongMethod("IsNotEmpty is a predicate operation")),
+            SerializedOp::Split { .. } => {
+                Err(ApplyError::WrongMethod("Split is a flat_map operation"))
+            }
+            SerializedOp::IsNotEmpty => Err(ApplyError::WrongMethod(
+                "IsNotEmpty is a predicate operation",
+            )),
         }
     }
 
@@ -123,5 +127,5 @@ pub enum ApplyError {
     TypeError {
         expected: &'static str,
         found: String,
-    }
+    },
 }

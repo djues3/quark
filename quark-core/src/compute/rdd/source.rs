@@ -10,6 +10,7 @@ pub struct TextFileRdd {
 }
 
 impl TextFileRdd {
+    #[must_use]
     pub fn new(path: String) -> Self {
         Self {
             id: RddId::new(),

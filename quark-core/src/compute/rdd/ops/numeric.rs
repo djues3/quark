@@ -1,12 +1,20 @@
 /// Macro to derive numeric map operations with optional struct fields
 macro_rules! derive_numeric_map {
+
     // Case 1: Unit struct with multiple input type implementations
     ($name:ident, [$($in_type:ty),+ $(,)?] => $out_type:ty, |$item:ident| $body:expr) => {
+
+
         #[derive(Clone, Debug, Default)]
         pub struct $name;
 
         $(
             impl $crate::compute::traits::MapFn<$in_type, $out_type> for $name {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap
+                )]
                 fn apply(&self, $item: $in_type) -> $out_type {
                     $body
                 }
@@ -29,6 +37,12 @@ macro_rules! derive_numeric_map {
 
         $(
             impl $crate::compute::traits::MapFn<$in_type, $out_type> for $name {
+
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap
+                )]
                 fn apply(&self, $item: $in_type) -> $out_type {
                     let $this = self;
                     $body
@@ -51,6 +65,11 @@ macro_rules! derive_numeric_map {
         pub struct $name;
 
         impl $crate::compute::traits::MapFn<$in_type, $out_type> for $name {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap
+            )]
             fn apply(&self, $item: $in_type) -> $out_type {
                 $body
             }
@@ -71,6 +90,11 @@ macro_rules! derive_numeric_map {
         }
 
         impl $crate::compute::traits::MapFn<$in_type, $out_type> for $name {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap
+            )]
             fn apply(&self, $item: $in_type) -> $out_type {
                 let $this = self;
                 $body

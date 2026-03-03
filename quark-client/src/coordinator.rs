@@ -56,7 +56,7 @@ impl CoordinatorClient {
     /// Connect to a coordinator at the given address.
     ///
     /// # Arguments
-    /// * `addr` - The coordinator address (e.g., "http://localhost:50000")
+    /// * `addr` - The coordinator address (e.g., "<http://localhost:50000>")
     /// * `identity` - The client identity for lease tracking
     #[instrument(skip(identity, addr))]
     pub async fn connect(addr: impl Into<String>, identity: ClientIdentity) -> Result<Self> {
@@ -71,6 +71,7 @@ impl CoordinatorClient {
     }
 
     /// Create a new client from an existing channel.
+    #[must_use]
     pub fn from_channel(channel: Channel, identity: ClientIdentity) -> Self {
         let interceptor = ClientIdentityInterceptor { identity };
         Self {

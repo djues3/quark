@@ -1,6 +1,6 @@
 use anyhow::bail;
 use clap::Parser;
-use colored::*;
+use colored::{Color, Colorize};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;

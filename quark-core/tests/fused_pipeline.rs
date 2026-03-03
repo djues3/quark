@@ -410,6 +410,7 @@ mod tests {
         ]);
 
         let result = pipeline.apply(Value::String("Test".to_string())).unwrap();
+        assert!(!result.spilled());
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], Value::String("test".to_string()));
     }

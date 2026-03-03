@@ -2,13 +2,14 @@ use crate::compute::serialize::{RddKind, RddNode};
 use crate::compute::traits::{FlatMapFn, RddBase, RddGraph, SerializableOp};
 use crate::compute::types::{Dependency, Partition, RddId};
 use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub struct FlatMappedRdd<T, U, Op> {
     pub id: RddId,
     pub parent: Arc<dyn RddBase<Item = T>>,
     pub op: Op,
-    pub _phantom: std::marker::PhantomData<U>,
+    pub _phantom: PhantomData<U>,
 }
 
 impl<T, U, Op> FlatMappedRdd<T, U, Op> {
@@ -17,7 +18,7 @@ impl<T, U, Op> FlatMappedRdd<T, U, Op> {
             id: RddId::new(),
             parent,
             op,
-            _phantom: Default::default(),
+            _phantom: PhantomData,
         }
     }
 }

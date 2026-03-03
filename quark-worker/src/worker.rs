@@ -6,11 +6,11 @@ use quark_core::tracing::grpc::send_trace;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio_stream::StreamExt;
-use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::service::InterceptorLayer;
+use tonic::Request;
 use tower::ServiceBuilder;
-use tracing::{Instrument, debug, info, warn};
+use tracing::{debug, info, warn, Instrument};
 use uuid::Uuid;
 
 pub struct HeartbeatDaemon {
@@ -24,6 +24,7 @@ pub struct HeartbeatDaemon {
 }
 
 impl HeartbeatDaemon {
+    #[must_use]
     pub fn new(
         worker_id: u64,
         worker_name: String,
@@ -248,6 +249,7 @@ pub struct PartFileSweeper {
 }
 
 impl PartFileSweeper {
+    #[must_use]
     pub fn new(fs: opendal::Operator, threshold: Duration, interval: Duration) -> Self {
         Self {
             fs,

@@ -1,7 +1,7 @@
 use crate::compute::plan::ExecutionError;
 use crate::compute::rdd::ops::serialized::SerializedOp;
 use crate::compute::rdd::value::Value;
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 
 #[derive(Clone, Debug)]
 pub enum StageOp {
@@ -15,6 +15,7 @@ pub struct FusedPipeline {
 }
 
 impl FusedPipeline {
+    #[must_use]
     pub fn new(ops: Vec<StageOp>) -> Self {
         Self { ops }
     }

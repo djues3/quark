@@ -15,6 +15,7 @@ pub enum ClientIdentity {
 
 impl ClientIdentity {
     /// Returns the raw ID value.
+    #[must_use]
     pub fn id(&self) -> u64 {
         match self {
             ClientIdentity::Client(id) | ClientIdentity::Worker(id) => *id,
@@ -22,16 +23,19 @@ impl ClientIdentity {
     }
 
     /// Returns true if this is a worker identity.
+    #[must_use]
     pub fn is_worker(&self) -> bool {
         matches!(self, ClientIdentity::Worker(_))
     }
 
     /// Creates a new client identity with the given session ID.
+    #[must_use]
     pub fn new_client(session_id: u64) -> Self {
         ClientIdentity::Client(session_id)
     }
 
     /// Creates a new worker identity with the given worker ID.
+    #[must_use]
     pub fn new_worker(worker_id: u64) -> Self {
         ClientIdentity::Worker(worker_id)
     }
@@ -40,8 +44,8 @@ impl ClientIdentity {
 impl std::fmt::Display for ClientIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientIdentity::Client(id) => write!(f, "client:{}", id),
-            ClientIdentity::Worker(id) => write!(f, "worker:{}", id),
+            ClientIdentity::Client(id) => write!(f, "client:{id}"),
+            ClientIdentity::Worker(id) => write!(f, "worker:{id}"),
         }
     }
 }

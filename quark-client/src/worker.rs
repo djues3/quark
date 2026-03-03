@@ -37,6 +37,7 @@ impl WorkerClient {
     }
 
     /// Create a new client from an existing channel.
+    #[must_use]
     pub fn from_channel(channel: Channel, addr: String) -> Self {
         Self {
             inner: WorkerServiceClient::new(channel),

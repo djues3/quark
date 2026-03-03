@@ -42,13 +42,14 @@ pub enum EntryType {
     Directory { child_count: usize },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 enum CreateType {
     Directory,
     File,
 }
 impl FileSystem {
     /// Creates a new filesystem with a root directory.
+    #[must_use]
     pub fn new() -> Self {
         let root = INode::create_root();
         let root_id = root.id;
@@ -89,7 +90,7 @@ impl FileSystem {
         if path
             .to_str()
             .ok_or(PathNormalizationError::InvalidUtf8)?
-            .ends_with("/")
+            .ends_with('/')
         {
             return Err(FileError::FileError);
         }
@@ -97,7 +98,7 @@ impl FileSystem {
     }
 
     /// Returns the `INode` matching the provided path.
-    /// Currently, it clones the INode to get around ownership constraints.
+    /// Currently, it clones the `INode` to get around ownership constraints.
     pub fn get_inode(&self, path: impl AsRef<Path>) -> Result<INode> {
         let path = normalize_path(path)?;
         let inode_id = walk_inode_tree(&self.namespace, &self.root_id, path)?;
@@ -191,7 +192,7 @@ impl FileSystem {
         }
     }
 
-    /// Deletes the requested INode.
+    /// Deletes the requested `INode`.
     /// Returns the blocks which need to be deleted, if any, or an error.
     pub fn delete(&mut self, path: impl AsRef<Path>, recursive: bool) -> Result<Vec<BlockId>> {
         let path = normalize_path(path)?;
@@ -239,7 +240,7 @@ impl FileSystem {
                     if !recursive {
                         return Err(FileError::NonRecursiveDelete);
                     }
-                    stack.extend(children.values())
+                    stack.extend(children.values());
                 }
             }
         }

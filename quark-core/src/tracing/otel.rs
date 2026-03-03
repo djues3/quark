@@ -5,7 +5,7 @@ use opentelemetry_http::HeaderExtractor;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-/// Trace context propagation: associate the current span with the OTel trace of the given request,
+/// Trace context propagation: associate the current span with the `OTel` trace of the given request,
 /// if any and valid.
 pub fn accept_trace<B>(request: http::Request<B>) -> http::Request<B> {
     // Current context, if no or invalid data is received.
@@ -20,7 +20,7 @@ pub fn accept_trace<B>(request: http::Request<B>) -> http::Request<B> {
     request
 }
 
-/// Recorcd the OTel trace ID of the given request as "trace_id" field in the current span.
+/// Recorcd the `OTel` trace ID of the given request as "`trace_id`" field in the current span.
 pub fn record_trace_id<B>(request: Request<B>) -> Request<B> {
     let span = Span::current();
 
@@ -46,7 +46,7 @@ pub mod grpc {
     pub fn send_trace<T>(mut request: Request<T>) -> Result<Request<T>, Status> {
         global::get_text_map_propagator(|propagator| {
             let context = Span::current().context();
-            propagator.inject_context(&context, &mut MetadataInjector(request.metadata_mut()))
+            propagator.inject_context(&context, &mut MetadataInjector(request.metadata_mut()));
         });
 
         Ok(request)

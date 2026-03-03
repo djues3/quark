@@ -228,7 +228,7 @@ impl ExecutionPlan {
                         acc.extend(batch);
                         Ok(acc)
                     })
-                    .map(|sv| sv.into_vec())
+                    .map(SmallVec::into_vec)
             })
             .collect()
     }
@@ -242,14 +242,15 @@ impl ExecutionPlan {
         self.compute(node.parent_ids[0], partition, ctx)
     }
 
-
     fn read_source<R: PartitionReader>(
         &self,
         source_id: RddId,
         partition: &Partition,
         ctx: &WorkerContext<R>,
     ) -> Result<Vec<Value>, ExecutionError> {
-        let node = self.nodes.get(&source_id)
+        let node = self
+            .nodes
+            .get(&source_id)
             .ok_or(ExecutionError::UnknownRddId(source_id))?;
 
         match &node.kind {
@@ -267,7 +268,7 @@ impl ExecutionPlan {
 }
 
 #[cfg(feature = "executor")]
-/// A lightweight iterator helper to avoid Box allocation inside flat_map loops.
+/// A lightweight iterator helper to avoid Box allocation inside `flat_map` loops.
 /// It handles the branching between a successful list of values and a single error.
 enum FlatMapIter<I> {
     Values(I),
@@ -665,7 +666,8 @@ mod executor_tests {
 
         // Should be able to serialize and deserialize
         let serialized = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).unwrap();
-        let deserialized = rkyv::from_bytes::<super::ExecutionPlan, rkyv::rancor::Error>(&serialized).unwrap();
+        let deserialized =
+            rkyv::from_bytes::<super::ExecutionPlan, rkyv::rancor::Error>(&serialized).unwrap();
 
         assert_eq!(plan.target_id, deserialized.target_id);
         assert_eq!(plan.nodes.len(), deserialized.nodes.len());
@@ -687,7 +689,9 @@ mod executor_tests {
         let rdd = TextFileRdd::new("test.txt".to_string());
         let rdd = rdd.map(ToLowerCase);
         let rdd = rdd.filter(IsNotEmpty);
-        let rdd = rdd.flat_map(Split { delimiter: " ".to_string() });
+        let rdd = rdd.flat_map(Split {
+            delimiter: " ".to_string(),
+        });
         let rdd = rdd.map(ToUpperCase);
 
         let plan = build_execution_plan(&rdd);
@@ -697,7 +701,10 @@ mod executor_tests {
 
         // Target should be the final map operation
         let target_node = plan.nodes.get(&plan.target_id).unwrap();
-        assert!(matches!(target_node.kind, crate::compute::serialize::RddKind::Mapped { .. }));
+        assert!(matches!(
+            target_node.kind,
+            crate::compute::serialize::RddKind::Mapped { .. }
+        ));
     }
 
     // ============================================================================
@@ -718,7 +725,10 @@ mod executor_tests {
 
         // Source should be the TextFile node
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     #[test]
@@ -739,7 +749,10 @@ mod executor_tests {
 
         // Source should be the TextFile node
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     #[test]
@@ -754,13 +767,18 @@ mod executor_tests {
         matches!(ops[0], super::StageOp::Filter(_));
 
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     #[test]
     fn test_extract_stage_with_flat_map() {
         let rdd = TextFileRdd::new("test.txt".to_string());
-        let rdd = rdd.flat_map(Split { delimiter: " ".to_string() });
+        let rdd = rdd.flat_map(Split {
+            delimiter: " ".to_string(),
+        });
         let plan = build_execution_plan(&rdd);
 
         let (source_id, ops) = plan.extract_stage(plan.target_id).unwrap();
@@ -769,14 +787,19 @@ mod executor_tests {
         matches!(ops[0], super::StageOp::FlatMap(_));
 
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     #[test]
     fn test_extract_stage_mixed_operations() {
         // Test the word count pattern: split -> filter -> map
         let rdd = TextFileRdd::new("test.txt".to_string());
-        let rdd = rdd.flat_map(Split { delimiter: " ".to_string() });
+        let rdd = rdd.flat_map(Split {
+            delimiter: " ".to_string(),
+        });
         let rdd = rdd.filter(IsNotEmpty);
         let rdd = rdd.map(ToLowerCase);
         let plan = build_execution_plan(&rdd);
@@ -790,7 +813,10 @@ mod executor_tests {
         matches!(ops[2], super::StageOp::Map(_));
 
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     #[test]
@@ -804,7 +830,10 @@ mod executor_tests {
 
         assert_eq!(ops.len(), 1);
         let source_node = plan.nodes.get(&source_id).unwrap();
-        matches!(source_node.kind, crate::compute::serialize::RddKind::TextFile { .. });
+        matches!(
+            source_node.kind,
+            crate::compute::serialize::RddKind::TextFile { .. }
+        );
     }
 
     // ============================================================================
@@ -820,7 +849,9 @@ mod executor_tests {
 
         let partitions = vec![create_test_partition()];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         // One partition should return one result vec
         assert_eq!(results.len(), 1);
@@ -846,7 +877,9 @@ mod executor_tests {
             create_test_partition(),
         ];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         // Should have 3 partition results
         assert_eq!(results.len(), 3);
@@ -854,7 +887,10 @@ mod executor_tests {
         // Each partition should have the same data (stub returns same data for all partitions)
         for partition_result in &results {
             assert_eq!(partition_result.len(), 5);
-            assert_eq!(partition_result[0], Value::String("HELLO WORLD".to_string()));
+            assert_eq!(
+                partition_result[0],
+                Value::String("HELLO WORLD".to_string())
+            );
         }
     }
 
@@ -867,7 +903,9 @@ mod executor_tests {
 
         let partitions = vec![create_test_partition()];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         assert_eq!(results.len(), 1);
         // Should filter out empty string
@@ -881,13 +919,17 @@ mod executor_tests {
     #[test]
     fn test_execute_stage_parallel_with_flat_map() {
         let rdd = TextFileRdd::new("test.txt".to_string());
-        let rdd = rdd.flat_map(Split { delimiter: " ".to_string() });
+        let rdd = rdd.flat_map(Split {
+            delimiter: " ".to_string(),
+        });
         let plan = build_execution_plan(&rdd);
         let ctx = create_test_worker_context();
 
         let partitions = vec![create_test_partition()];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         assert_eq!(results.len(), 1);
         // Split by space should produce 10 words
@@ -900,7 +942,9 @@ mod executor_tests {
     fn test_execute_stage_parallel_complex_pipeline() {
         // Word count pattern: split -> filter -> lowercase
         let rdd = TextFileRdd::new("test.txt".to_string());
-        let rdd = rdd.flat_map(Split { delimiter: " ".to_string() });
+        let rdd = rdd.flat_map(Split {
+            delimiter: " ".to_string(),
+        });
         let rdd = rdd.filter(IsNotEmpty);
         let rdd = rdd.map(ToLowerCase);
         let plan = build_execution_plan(&rdd);
@@ -908,7 +952,9 @@ mod executor_tests {
 
         let partitions = vec![create_test_partition()];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         assert_eq!(results.len(), 1);
         // Split (10 words) -> filter out empty (9 words) -> lowercase
@@ -931,7 +977,9 @@ mod executor_tests {
 
         let partitions = vec![];
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         // No partitions should return empty results
         assert_eq!(results.len(), 0);
@@ -949,7 +997,9 @@ mod executor_tests {
         // Create many partitions to ensure parallel execution
         let partitions: Vec<_> = (0..10).map(|_| create_test_partition()).collect();
 
-        let results = plan.execute_stage_parallel(plan.target_id, &partitions, &ctx).unwrap();
+        let results = plan
+            .execute_stage_parallel(plan.target_id, &partitions, &ctx)
+            .unwrap();
 
         assert_eq!(results.len(), 10);
         // All partitions should produce the same result (stub data)
