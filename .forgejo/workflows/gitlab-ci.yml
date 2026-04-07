@@ -21,7 +21,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout
+      - uses: actions/checkout@v6
         with:
           submodules: true
       - name: Install system dependencies
@@ -38,7 +38,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt
-      - uses: actions/cache
+      - uses: actions/cache@v4@v4
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -59,7 +59,7 @@ jobs:
       matrix:
         toolchain: [stable, beta]
     steps:
-      - uses: actions/checkout
+      - uses: actions/checkout@v6
         with:
           submodules: true
       - name: Install system dependencies
@@ -76,7 +76,7 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
-      - uses: actions/cache
+      - uses: actions/cache@v4
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -92,7 +92,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout
+      - uses: actions/checkout@v6
         with:
           submodules: true
       - name: Install system dependencies
@@ -108,7 +108,7 @@ jobs:
         uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
         with:
           toolchain: stable
-      - uses: actions/cache
+      - uses: actions/cache@v4
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -130,7 +130,7 @@ jobs:
       matrix:
         toolchain: [stable, beta]
     steps:
-      - uses: actions/checkout
+      - uses: actions/checkout@v6
         with:
           submodules: true
       - name: Install system dependencies
@@ -146,7 +146,7 @@ jobs:
         uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
         with:
           toolchain: ${{ matrix.toolchain }}
-      - uses: actions/cache
+      - uses: actions/cache@v4
         with:
           path: |
             ${{ env.CARGO_HOME }}
