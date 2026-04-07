@@ -124,7 +124,7 @@ jobs:
   test:
     name: ${{ matrix.toolchain }} / test
     if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
-    runs-on: alpine
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
