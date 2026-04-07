@@ -160,25 +160,4 @@ jobs:
       - name: cargo test --locked --all-targets
         run: cargo test --locked --all-targets
       - name: cargo test --locked --doc
-        run: cargo test --lockeddvertise_addr = config.advertise_addr.unwrap_or_else(|| {
-                if hostname == "localhost" {
-                    addr.to_string()
-              } else {
-                    format!("{}:{}", hostname, addr.port())
-                }
-            });
-
-            let res = coordinator_client
-                .register_worker(RegisterWorkerRequest {
-                    advertise_addr,
-                      id: None,
-            name: None,
-        })
-        .await?;
-    info!("Successfully registered with coordinator.");
-
-    let inner = res.into_inner();
-
-    let name = inner.node_name;
-    let id = inner.id;
---doc
+        run: cargo test --locked --doc
