@@ -2,7 +2,7 @@ use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity, CoordinatorCl
 use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};
+use quark_worker::worker::{Heartbeater, PartFileSweeper, WorkerDaemon};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -69,7 +69,7 @@ async fn test_deletion_e2e() {
     let (worker_id, worker_name) = state.cluster.insert_worker(worker_addr);
     state.cluster.handle_heartbeat(worker_id).unwrap();
 
-    let heartbeat_daemon = HeartbeatDaemon::new(
+    let heartbeat_daemon = Heartbeater::new(
         worker_id,
         worker_name,
         coord_channel,

@@ -4,7 +4,8 @@ use quark_coordinator::{
 };
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::HeartbeatDaemon;
+use quark_worker::worker::Heartbeater;
+use quark_worker::worker::WorkerDaemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -59,7 +60,7 @@ async fn test_incremental_update_e2e() {
 
     // 4. Start HeartbeatDaemon
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
-    let heartbeat_daemon = HeartbeatDaemon::new(
+    let heartbeat_daemon = Heartbeater::new(
         worker_id,
         worker_name.clone(),
         coord_channel.clone(),

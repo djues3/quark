@@ -6,7 +6,8 @@ use quark_coordinator::{
 };
 use quark_core::proto;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::HeartbeatDaemon;
+use quark_worker::worker::Heartbeater;
+use quark_worker::worker::WorkerDaemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -70,7 +71,7 @@ async fn test_replication_e2e() {
     state.cluster.handle_heartbeat(worker1_id).unwrap();
 
     let (update1_tx, update1_rx) = tokio::sync::mpsc::channel(100);
-    let heartbeat1 = HeartbeatDaemon::new(
+    let heartbeat1 = Heartbeater::new(
         worker1_id,
         worker1_name.clone(),
         coord_channel.clone(),
@@ -144,7 +145,7 @@ async fn test_replication_e2e() {
     state.cluster.handle_heartbeat(worker2_id).unwrap();
 
     let (update2_tx, update2_rx) = tokio::sync::mpsc::channel(100);
-    let heartbeat2 = HeartbeatDaemon::new(
+    let heartbeat2 = Heartbeater::new(
         worker2_id,
         worker2_name.clone(),
         coord_channel.clone(),

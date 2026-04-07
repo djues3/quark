@@ -282,7 +282,6 @@ impl WorkerService {
     }
 }
 
-#[allow(deprecated)] // as_slice is deprecated in generic_array, but sha2 doesn't use that version yet.
 fn verify_checksum(data: &[u8], checksum: &[u8]) -> bool {
     let hash = Sha256::digest(data);
 

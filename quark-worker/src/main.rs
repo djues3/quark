@@ -1,3 +1,4 @@
+use anyhow::Context;
 use opendal::Operator;
 use opentelemetry_http::HeaderExtractor;
 use quark_core::net::connect_grpc;
@@ -6,71 +7,48 @@ use quark_core::proto::{
     worker_service_server::WorkerServiceServer,
 };
 use quark_core::tracing::{accept_trace, record_trace_id};
+use quark_worker::config::WorkerConfig;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::{HeartbeatDaemon, PartFileSweeper};
+use quark_worker::worker::{DaemonManager, Heartbeater, PartFileSweeper};
 use std::fmt::Debug;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::http;
-use tonic::transport::Server;
+use tonic::transport::{Channel, Server};
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::info;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     let config = quark_worker::config::load_config();
-
     let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
+
     let log_name = if config.log_name == "quark_worker" {
-        format!("quark-worker-{}", hostname)
+        format!("quark-worker-{hostname}")
     } else {
         config.log_name.clone()
     };
 
+    let _guard = quark_core::tracing::init_tracing_subscriber(&log_name);
+
+    let operator = setup_storage(&config, &hostname).await?;
+
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
-
-    let _guard = quark_core::tracing::init_tracing_subscriber(log_name);
-
-    // Use a subdirectory in data_dir based on hostname to avoid conflicts between replicas
-    let data_path = std::path::Path::new(&config.data_dir).join(&hostname);
-    if let Err(e) = std::fs::create_dir_all(&data_path) {
-        warn!("Failed to create data directory {:?}: {}", data_path, e);
-    }
-
-    let builder = opendal::services::Fs::default().root(data_path.to_str().unwrap());
-    let operator = Operator::new(builder)?.finish();
 
     let channel = connect_grpc(config.coordinator_addr.clone()).await?;
     let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
 
-    let advertise_addr = config.advertise_addr.unwrap_or_else(|| {
-        if hostname != "localhost" {
-            format!("{}:{}", hostname, addr.port())
-        } else {
-            addr.to_string()
-        }
-    });
-
-    let res = coordinator_client
-        .register_worker(RegisterWorkerRequest {
-            advertise_addr,
-            id: None,
-            name: None,
-        })
-        .await?;
-    info!("Successfully registered with coordinator.");
-
-    let inner = res.into_inner();
-
-    let name = inner.node_name;
-    let id = inner.id;
+    let (id, name) =
+        register_with_coordinator(&mut coordinator_client, &config, &hostname, addr).await?;
 
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
 
-    let heartbeat_daemon = HeartbeatDaemon::new(
+    let mut daemons = DaemonManager::new();
+
+    let heartbeat = Heartbeater::new(
         id,
         name,
         channel.clone(),
@@ -79,14 +57,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_rx,
         update_tx.clone(),
     );
-    tokio::spawn(heartbeat_daemon.run());
+
+    daemons.add(heartbeat);
 
     let sweeper = PartFileSweeper::new(
         operator.clone(),
         config.gc_threshold_secs,
         config.gc_interval_secs,
     );
-    tokio::spawn(sweeper.run());
+
+    daemons.add(sweeper);
 
     let worker = WorkerService {
         fs: operator,
@@ -104,7 +84,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .add_service(WorkerServiceServer::new(worker))
         .serve_with_incoming(TcpListenerStream::new(listener))
-        .await?;
+        .await
+        .context("grpc server failed")?;
 
     // quark_core::net::serve_grpc(addr, router).await?;
 
@@ -127,4 +108,40 @@ fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
         rpc.service = %service,
         rpc.method = %method,
         trace_id = tracing::field::Empty)
+}
+
+async fn setup_storage(config: &WorkerConfig, hostname: &str) -> anyhow::Result<Operator> {
+    let data_path = std::path::Path::new(&config.data_dir).join(hostname);
+    std::fs::create_dir_all(&data_path)
+        .with_context(|| format!("Failed to create directory {:?}", data_path))?;
+
+    let builder = opendal::services::Fs::default().root(data_path.to_str().unwrap());
+    Ok(Operator::new(builder)?.finish())
+}
+
+async fn register_with_coordinator(
+    client: &mut CoordinatorServiceClient<Channel>,
+    config: &WorkerConfig,
+    hostname: &str,
+    local_addr: std::net::SocketAddr,
+) -> anyhow::Result<(u64, String)> {
+    let advertise_addr = config.advertise_addr.clone().unwrap_or_else(|| {
+        if hostname == "localhost" {
+            local_addr.to_string()
+        } else {
+            format!("{}:{}", hostname, local_addr.port())
+        }
+    });
+
+    let res = client
+        .register_worker(RegisterWorkerRequest {
+            advertise_addr,
+            id: None,
+            name: None,
+        })
+        .await?
+        .into_inner();
+    info!("Successfully registered with coordinator.");
+
+    Ok((res.id, res.node_name))
 }

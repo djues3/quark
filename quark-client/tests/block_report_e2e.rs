@@ -3,7 +3,7 @@ use quark_coordinator::{
     BlockId, CoordinatorConfig, CoordinatorState, WorkerId, service::CoordinatorService,
 };
 use quark_core::proto;
-use quark_worker::worker::HeartbeatDaemon;
+use quark_worker::worker::{Heartbeater, WorkerDaemon};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -80,7 +80,7 @@ async fn test_block_report_e2e() {
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
 
     // 4. Start HeartbeatDaemon to trigger block report
-    let heartbeat_daemon = HeartbeatDaemon::new(
+    let heartbeat_daemon = Heartbeater::new(
         worker_id,
         worker_name.clone(),
         coord_channel,
@@ -176,7 +176,7 @@ async fn test_block_report_multiple_workers() {
         let (worker_id, worker_name) = state.cluster.insert_worker(worker_addr);
 
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
-        let daemon = HeartbeatDaemon::new(
+        let daemon = Heartbeater::new(
             worker_id,
             worker_name,
             coord_channel.clone(),
