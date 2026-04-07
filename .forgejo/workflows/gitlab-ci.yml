@@ -1,0 +1,163 @@
+name: gitlab-ci-migration
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: stable / fmt
+    if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # tag=v6.0.2
+        with:
+          submodules: true
+      - name: Install system dependencies
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -qq protobuf-compiler
+          else
+            apt-get update -qq
+            apt-get install -qq protobuf-compiler
+          fi
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # branch=master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # tag=v5.0.4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}
+            target
+          key: ${{ runner.os }}-fmt-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fmt-
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+  clippy:
+    name: ${{ matrix.toolchain }} / clippy
+    if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.toolchain == 'beta' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, beta]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # tag=v6.0.2
+        with:
+          submodules: true
+      - name: Install system dependencies
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -qq protobuf-compiler
+          else
+            apt-get update -qq
+            apt-get install -qq protobuf-compiler
+          fi
+      - name: Install ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # branch=master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # tag=v5.0.4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}
+            target
+          key: ${{ runner.os }}-clippy-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-clippy-${{ matrix.toolchain }}-
+      - name: cargo clippy --all-features --all-targets -- -D warnings
+        run: cargo clippy --all-features --all-targets -- -D warnings
+
+  hack:
+    name: stable / hack
+    if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # tag=v6.0.2
+        with:
+          submodules: true
+      - name: Install system dependencies
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -qq protobuf-compiler
+          else
+            apt-get update -qq
+            apt-get install -qq protobuf-compiler
+          fi
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # branch=master
+        with:
+          toolchain: stable
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # tag=v5.0.4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}
+            target
+          key: ${{ runner.os }}-hack-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-hack-
+      - name: cargo install cargo-hack
+        run: cargo install cargo-hack
+      - name: cargo hack --feature-powerset check
+        run: cargo hack --feature-powerset check
+
+  test:
+    name: ${{ matrix.toolchain }} / test
+    if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, beta]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # tag=v6.0.2
+        with:
+          submodules: true
+      - name: Install system dependencies
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -qq protobuf-compiler
+          else
+            apt-get update -qq
+            apt-get install -qq protobuf-compiler
+          fi
+      - name: Install ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # branch=master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # tag=v5.0.4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}
+            target
+          key: ${{ runner.os }}-test-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-test-${{ matrix.toolchain }}-
+      - name: cargo generate-lockfile
+        if: hashFiles('Cargo.lock') == ''
+        run: cargo generate-lockfile
+      - name: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets
+      - name: cargo test --locked --doc
+        run: cargo test --locked --doc
