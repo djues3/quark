@@ -3,30 +3,39 @@ name = "quark-core"
 version = "0.1.0"
 edition = "2024"
 
-
 [features]
 #simulation = ["dep:turmoil"]
+executor = []
 
 [dependencies]
-tonic = { workspace = true, features = ["channel"] }
-prost = { workspace = true }
-tonic-prost = { workspace = true }
-tokio = { workspace = true }
-#turmoil = { workspace = true, optional = true}
+#turmoil = { workspace = true, optional = true
 async-stream = { workspace = true }
-tower = { workspace = true }
-hyper-util = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-opentelemetry-semantic-conventions = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-opentelemetry-stdout = { workspace = true }
-opentelemetry-http = { workspace = true }
 http = { workspace = true }
+hyper-util = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-http = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry-semantic-conventions = { workspace = true }
+opentelemetry-stdout = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+prost = { workspace = true }
+rayon = { workspace = true }
+rkyv = { workspace = true }
+serde = { workspace = true }
+serde_json = "1.0.149"
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
+tonic-prost = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+tokio-test = "0.4.5"

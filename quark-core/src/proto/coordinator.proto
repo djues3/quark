@@ -17,10 +17,13 @@ service CoordinatorService {
   rpc CompleteFile(CompleteFileRequest) returns (CompleteFileResponse);
   rpc FailFile(FailFileRequest) returns (FailFileResponse);
 
-  // Worker management
+  // Worker management - Health & Block Management
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc BlockReport(BlockReportRequest) returns (BlockReportResponse);
+
+  // Worker management - Job Execution (bidirectional streaming)
+  rpc JobExecutionStream(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
 }
 
 message CreateFileRequest {
@@ -196,3 +199,52 @@ message ReportedBlock {
 message BlockReportResponse {
   repeated BlockId unrecognized_blocks = 1;
 }
+
+message WorkerToCoordinator {
+  oneof message {
+    WorkerStreamInit init = 1;
+    TaskStatusUpdate task_update = 2;
+    TaskResult task_result = 3;
+    BlockStatusUpdate block_update = 4;
+  }
+}
+
+message WorkerStreamInit {
+  uint64 worker_id = 1;
+}
+
+message TaskStatusUpdate {
+  string task_id = 1;
+  enum Status {
+    STARTED = 0;
+    RUNNING = 1;
+    FAILED = 2;
+  }
+  Status status = 2;
+  optional string error = 3;
+}
+
+message TaskResult {
+  string task_id = 1;
+  bytes result_data = 2;
+  uint64 result_size_bytes = 3;
+}
+
+message CoordinatorToWorker {
+  oneof message {
+    ExecuteTaskCommand execute_task = 1;
+    ReplicateBlockCommand replicate_block = 2;
+    DeleteBlockCommand delete_block = 3;
+    RequestFullReportCommand request_full_report = 4;
+  }
+}
+
+message ExecuteTaskCommand {
+  string task_id = 1;
+  string job_id = 2;
+  bytes execution_plan = 3; // rkyv-serialized
+  uint32 partition_index = 4;
+  string partition_path = 5;
+}
+
+message RequestFullReportCommand {}

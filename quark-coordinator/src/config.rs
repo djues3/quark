@@ -18,12 +18,15 @@ pub struct CoordinatorConfig {
 }
 
 impl CoordinatorConfig {
+    #[must_use]
     pub fn heartbeat_interval(&self) -> Duration {
         Duration::from_secs(self.heartbeat_interval_secs)
     }
+    #[must_use]
     pub fn stale_timeout(&self) -> Duration {
         Duration::from_secs(self.stale_timeout_secs)
     }
+    #[must_use]
     pub fn dead_timeout(&self) -> Duration {
         Duration::from_secs(self.dead_timeout_secs)
     }
@@ -66,6 +69,7 @@ pub struct CliArgs {
     pub wal_path: Option<String>,
 }
 
+#[must_use]
 pub fn load_config() -> CoordinatorConfig {
     let args = CliArgs::parse();
 

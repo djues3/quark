@@ -3,33 +3,33 @@ name = "quark-coordinator"
 version = "0.1.0"
 edition = "2024"
 
-
 [features]
 #simulation = ["quark-core/simulation"]
 
 [dependencies]
-quark-core = { workspace = true }
-tokio = { workspace = true }
-tonic = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-prost = { workspace = true }
 clap = { workspace = true }
-tokio-stream = { workspace = true }
-thiserror = { workspace = true }
-uuid = { workspace = true }
-dashmap = { workspace = true }
 crc32fast = { workspace = true }
-turmoil = { workspace = true }
-petname = { workspace = true }
-tower = { workspace = true }
-tower-http = { workspace = true }
+dashmap = { workspace = true }
+figment = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
+petname = { workspace = true }
+prost = { workspace = true }
+quark-core = { workspace = true, features = ["executor"] }
 rand = { workspace = true }
+rkyv = { workspace = true }
 serde = { workspace = true }
-figment = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+turmoil = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

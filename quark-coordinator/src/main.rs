@@ -18,14 +18,15 @@ use tracing::info;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = quark_coordinator::config::load_config();
-    let _guard = quark_core::tracing::init_tracing_subscriber("quark-coordinator".into());
+    let _guard = quark_core::tracing::init_tracing_subscriber("quark-coordinator");
 
     let addr = config.listen_addr.parse()?;
 
     let state = Arc::new(CoordinatorState::new(config).await);
 
     let coordinator_service = CoordinatorService::new(state.clone());
-    run_daemon_threads(state).await;
+
+    tokio::spawn(run_daemon_threads(state.clone()));
 
     info!("Quark coordinator listening on {addr}");
 
@@ -45,9 +46,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run_daemon_threads(state: Arc<CoordinatorState>) {
     // Start background monitors and loops
-    tokio::spawn(LeasePurgeLoop::new(state.leases.clone(), Duration::from_secs(30)).run());
-    tokio::spawn(WorkerHealthMonitor::new(state.cluster.clone()).run());
-    tokio::spawn(
+    let lease =
+        tokio::spawn(LeasePurgeLoop::new(state.leases.clone(), Duration::from_secs(30)).run());
+    let health = tokio::spawn(WorkerHealthMonitor::new(state.cluster.clone()).run());
+    let replication = tokio::spawn(
         quark_coordinator::cluster::ReplicationMonitor::new(
             state.cluster.clone(),
             state.blocks.clone(),
@@ -56,6 +58,8 @@ async fn run_daemon_threads(state: Arc<CoordinatorState>) {
         )
         .run(),
     );
+
+    let _ = tokio::join!(lease, health, replication);
 }
 
 fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {

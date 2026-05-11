@@ -1,6 +1,8 @@
 /target
+.junie
 .idea
 benches
 *.wal
 .config
 /temp
+plans

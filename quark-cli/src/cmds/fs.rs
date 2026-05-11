@@ -39,7 +39,7 @@ pub(crate) enum Fs {
 impl Fs {
     pub async fn handle(self) -> anyhow::Result<()> {
         // TODO: allow specifying addresses and identity
-        let identity = ClientIdentity::new_client(std::process::id() as u64);
+        let identity = ClientIdentity::new_client(u64::from(std::process::id()));
         let mut client = CoordinatorClient::connect("http://[::1]:50000", identity).await?;
 
         match self {

@@ -1,5 +1,6 @@
 use crate::{
     CoordinatorState, INodeId, WorkerId,
+    cluster::worker_advertise_endpoint,
     storage::{
         DirectoryEntry, EntryType, FileError,
         lease::{LeaseError, LeaseHolder},
@@ -8,10 +9,11 @@ use crate::{
 use quark_core::proto;
 use quark_core::proto::i_node::Info;
 use quark_core::proto::{
-    BlockReportRequest, BlockReportResponse, FailFileRequest, FailFileResponse,
+    BlockReportRequest, BlockReportResponse, CoordinatorToWorker, FailFileRequest,
+    FailFileResponse, WorkerToCoordinator,
 };
 use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
@@ -20,6 +22,7 @@ pub struct CoordinatorService {
 }
 
 impl CoordinatorService {
+    #[must_use]
     pub fn new(state: Arc<CoordinatorState>) -> Self {
         Self { state }
     }
@@ -121,64 +124,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(res)
     }
 
-    async fn get_file_blocks(
-        &self,
-        request: Request<proto::GetFileBlocksRequest>,
-    ) -> Result<Response<proto::GetFileBlocksResponse>, Status> {
-        let path = request.into_inner().path;
-        let entry = self.state.fs.stat(&path).await?;
-
-        let block_ids = match entry.entry_type {
-            EntryType::File { .. } => {
-                let inode = self.state.fs.get_inode_by_id(entry.id).await?;
-                match inode.kind {
-                    crate::storage::inode::INodeKind::File { blocks } => blocks,
-                    _ => unreachable!("stat said it's a file"),
-                }
-            }
-            EntryType::Directory { .. } => {
-                return Err(Status::invalid_argument("Cannot get blocks of a directory"));
-            }
-        };
-
-        let mut blocks = Vec::with_capacity(block_ids.len());
-        for block_id in block_ids {
-            if let Some(info) = self.state.blocks.blocks.get(&block_id) {
-                let workers = info
-                    .locations
-                    .iter()
-                    .filter_map(|&worker_id| {
-                        self.state
-                            .cluster
-                            .workers
-                            .get(&worker_id)
-                            .map(|w| proto::WorkerInfo {
-                                id: w.id.0,
-                                advertise_addr: format!("http://{}", w.advertise_addr),
-                            })
-                    })
-                    .collect();
-
-                blocks.push(proto::BlockLocation {
-                    block_id: Some(block_id.into()),
-                    size: info.size,
-                    workers,
-                });
-            } else {
-                warn!("Block {block_id} not found in blocks manager for file {path}");
-                // We should probably still return it but with empty locations?
-                // Or maybe it's a fatal error?
-                blocks.push(proto::BlockLocation {
-                    block_id: Some(block_id.into()),
-                    size: 0,
-                    workers: vec![],
-                });
-            }
-        }
-
-        Ok(Response::new(proto::GetFileBlocksResponse { blocks }))
-    }
-
     async fn allocate_blocks(
         &self,
         request: Request<proto::AllocateBlocksRequest>,
@@ -225,7 +170,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             } else {
                 use rand::seq::IndexedRandom;
                 live_workers
-                    .choose_multiple(&mut rand::rng(), num_replicas)
+                    .sample(&mut rand::rng(), num_replicas)
                     .cloned()
                     .collect()
             };
@@ -248,8 +193,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                     .into_iter()
                     .map(|(id, addr)| proto::WorkerInfo {
                         id: id.0,
-                        // TODO: replace format call with something else
-                        advertise_addr: format!("http://{}", addr),
+                        advertise_addr: worker_advertise_endpoint(&addr),
                     })
                     .collect(),
             });
@@ -260,6 +204,64 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(Response::new(proto::AllocateBlocksResponse {
             blocks: allocated_blocks,
         }))
+    }
+
+    async fn get_file_blocks(
+        &self,
+        request: Request<proto::GetFileBlocksRequest>,
+    ) -> Result<Response<proto::GetFileBlocksResponse>, Status> {
+        let path = request.into_inner().path;
+        let entry = self.state.fs.stat(&path).await?;
+
+        let block_ids = match entry.entry_type {
+            EntryType::File { .. } => {
+                let inode = self.state.fs.get_inode_by_id(entry.id).await?;
+                match inode.kind {
+                    crate::storage::inode::INodeKind::File { blocks } => blocks,
+                    _ => unreachable!("stat said it's a file"),
+                }
+            }
+            EntryType::Directory { .. } => {
+                return Err(Status::invalid_argument("Cannot get blocks of a directory"));
+            }
+        };
+
+        let mut blocks = Vec::with_capacity(block_ids.len());
+        for block_id in block_ids {
+            if let Some(info) = self.state.blocks.blocks.get(&block_id) {
+                let workers = info
+                    .locations
+                    .iter()
+                    .filter_map(|&worker_id| {
+                        self.state
+                            .cluster
+                            .workers
+                            .get(&worker_id)
+                            .map(|w| proto::WorkerInfo {
+                                id: w.id.0,
+                                advertise_addr: worker_advertise_endpoint(&w.advertise_addr),
+                            })
+                    })
+                    .collect();
+
+                blocks.push(proto::BlockLocation {
+                    block_id: Some(block_id.into()),
+                    size: info.size,
+                    workers,
+                });
+            } else {
+                warn!("Block {block_id} not found in blocks manager for file {path}");
+                // We should probably still return it but with empty locations?
+                // Or maybe it's a fatal error?
+                blocks.push(proto::BlockLocation {
+                    block_id: Some(block_id.into()),
+                    size: 0,
+                    workers: vec![],
+                });
+            }
+        }
+
+        Ok(Response::new(proto::GetFileBlocksResponse { blocks }))
     }
 
     async fn complete_file(
@@ -360,7 +362,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 .state
                 .blocks
                 .handle_incremental_updates(WorkerId(id), &inner.incremental_updates)
-                .await
         {
             warn!(
                 "Received incremental updates for {} unknown blocks from worker {id}",
@@ -369,7 +370,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }
 
         match self.state.cluster.handle_heartbeat(id) {
-            Ok(_) => {
+            Ok(()) => {
                 let commands = self.state.cluster.pop_commands(WorkerId(id));
                 Ok(Response::new(proto::HeartbeatResponse {
                     commands,
@@ -391,7 +392,6 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             .state
             .blocks
             .handle_block_report(WorkerId(id), &inner.blocks)
-            .await
         {
             Ok(Response::new(BlockReportResponse {
                 unrecognized_blocks: unknown.into_iter().map(Into::into).collect(),
@@ -401,6 +401,15 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 unrecognized_blocks: Vec::new(),
             }))
         }
+    }
+
+    type JobExecutionStreamStream = Streaming<CoordinatorToWorker>;
+
+    async fn job_execution_stream(
+        &self,
+        _request: Request<Streaming<WorkerToCoordinator>>,
+    ) -> Result<Response<Self::JobExecutionStreamStream>, Status> {
+        todo!()
     }
 }
 

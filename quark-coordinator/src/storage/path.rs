@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Normalizes the path by removing `.`, `..`, and redundant `/`es while making sure that the path:
 /// 1) is absolute
-/// 2) doesn't contain a Windows path prefix (see ['std::path::Prefix'])
+/// 2) doesn't contain a Windows path prefix (see ['`std::path::Prefix`'])
 pub fn normalize_path(path: impl AsRef<Path>) -> Result<PathBuf, PathNormalizationError> {
     let path = path.as_ref();
 

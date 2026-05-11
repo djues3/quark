@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-quark-core = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+colored = { workspace = true }
 quark-client = { workspace = true }
+quark-core = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-clap = { workspace = true }
-anyhow = { workspace = true }
-colored = { workspace = true }
 
 

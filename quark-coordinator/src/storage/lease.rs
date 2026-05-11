@@ -19,6 +19,7 @@ pub enum LeaseHolder {
 
 impl LeaseHolder {
     /// Returns the raw ID value.
+    #[must_use]
     pub fn id(&self) -> u64 {
         match self {
             LeaseHolder::Client(id) | LeaseHolder::Worker(id) => *id,
@@ -109,6 +110,7 @@ impl Default for LeaseManager {
 }
 
 impl LeaseManager {
+    #[must_use]
     pub fn new(timeout: Option<Duration>) -> Self {
         let mut manager = Self::default();
         if let Some(duration) = timeout {
@@ -218,6 +220,7 @@ impl LeaseManager {
         Ok(())
     }
 
+    #[must_use]
     pub fn purge_expired(&self) -> usize {
         let now = Instant::now();
         let mut removed = 0;
@@ -232,6 +235,7 @@ impl LeaseManager {
         removed
     }
 
+    #[must_use]
     pub fn get_lease(&self, inode_id: &INodeId) -> Option<Ref<'_, INodeId, Lease>> {
         self.map.get(inode_id)
     }
@@ -243,6 +247,7 @@ pub struct LeasePurgeLoop {
 }
 
 impl LeasePurgeLoop {
+    #[must_use]
     pub fn new(manager: Arc<LeaseManager>, interval: Duration) -> Self {
         Self { manager, interval }
     }

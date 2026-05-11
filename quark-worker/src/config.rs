@@ -43,7 +43,7 @@ pub struct CliArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
 
-    /// Address to advertise to the coordinator (if different from listen_addr)
+    /// Address to advertise to the coordinator (if different from `listen_addr`)
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
@@ -64,6 +64,7 @@ pub struct CliArgs {
     pub log_name: Option<String>,
 }
 
+#[must_use]
 pub fn load_config() -> WorkerConfig {
     let args = CliArgs::parse();
 

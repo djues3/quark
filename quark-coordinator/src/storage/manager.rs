@@ -8,7 +8,7 @@ use crate::{BlockId, INodeId};
 use std::path::Path;
 use tokio::sync::RwLock;
 
-/// FsManager orchestrates the application of namespace operations.
+/// `FsManager` orchestrates the application of namespace operations.
 #[derive(Debug)]
 pub struct FsManager {
     inner: RwLock<inner::Inner>,
@@ -24,7 +24,9 @@ impl FsManager {
 
         // TODO: load snapshot
 
-        replay_wal(&mut wal, &mut fs).await;
+        replay_wal(&mut wal, &mut fs)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to replay WAL: {e}"));
         let inner = RwLock::new(inner::Inner { fs, wal: Some(wal) });
         Self { inner }
     }
@@ -193,24 +195,27 @@ impl FsManager {
     }
 }
 
-async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
-    // TODO: remove expect calls
-    wal.read_all(|op| match op.op.expect("OpEnvelope should have an op") {
-        Op::CreateFile(create_file) => {
-            fs.create_file(create_file.path.clone())
-                .expect("Failed to create file");
+async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) -> Result<(), FileError> {
+    let mut replay_result = Ok(());
+
+    wal.read_all(|op| {
+        if replay_result.is_err() {
+            return;
         }
-        Op::CreateDirectory(create_dir) => {
-            fs.create_directory(create_dir.path)
-                .expect("Failed to create directory");
-        }
-        Op::Rename(rename) => {
-            fs.rename(rename.from, rename.to).expect("Failed to rename");
-        }
-        Op::Delete(delete) => {
-            fs.delete(delete.path, delete.recursive)
-                .expect("Failed to delete");
-        }
+
+        replay_result = replay_op(fs, op.op);
+    })
+    .await?;
+
+    replay_result
+}
+
+fn replay_op(fs: &mut FileSystem, op: Option<Op>) -> Result<(), FileError> {
+    match op.ok_or_else(|| FileError::Corrupted("OpEnvelope should have an op".to_string()))? {
+        Op::CreateFile(create_file) => fs.create_file(create_file.path).map(|_| ()),
+        Op::CreateDirectory(create_dir) => fs.create_directory(create_dir.path).map(|_| ()),
+        Op::Rename(rename) => fs.rename(rename.from, rename.to),
+        Op::Delete(delete) => fs.delete(delete.path, delete.recursive).map(|_| ()),
         Op::AllocateBlocks(alloc) => {
             let id = INodeId(uuid::Uuid::from_u64_pair(alloc.id_high, alloc.id_low));
             let mut blocks = Vec::with_capacity(alloc.block_ids.len() / 2);
@@ -219,21 +224,17 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) {
                 let low = alloc.block_ids[i + 1];
                 blocks.push(BlockId(uuid::Uuid::from_u64_pair(high, low)));
             }
-            fs.allocate_blocks_to_id(id, blocks)
-                .expect("Failed to allocate blocks during replay");
+            fs.allocate_blocks_to_id(id, blocks).map(|_| ())
         }
         Op::CompleteFile(complete) => {
             let id = INodeId(uuid::Uuid::from_u64_pair(complete.id_high, complete.id_low));
-            fs.namespace.get(&id).expect("File not found during replay");
+            fs.namespace.get(&id).map(|_| ()).ok_or(FileError::NotFound)
         }
         Op::FailFile(fail) => {
             let id = INodeId(uuid::Uuid::from_u64_pair(fail.id_high, fail.id_low));
-            fs.delete_by_id(id)
-                .expect("Failed to delete file during replay");
+            fs.delete_by_id(id).map(|_| ())
         }
-    })
-    .await
-    .expect("Failed to read WAL");
+    }
 }
 
 mod inner {
@@ -270,5 +271,37 @@ mod inner {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replay_op;
+    use crate::storage::{FileError, FileSystem, wal};
+
+    #[test]
+    fn replay_op_requires_payload() {
+        let mut fs = FileSystem::default();
+        assert!(matches!(
+            replay_op(&mut fs, None),
+            Err(FileError::Corrupted(message)) if message.contains("should have an op")
+        ));
+    }
+
+    #[test]
+    fn replay_op_replays_create_file() {
+        let mut fs = FileSystem::default();
+
+        replay_op(
+            &mut fs,
+            Some(wal::op_envelope::Op::CreateFile(wal::CreateFile {
+                path: "/demo.txt".to_string(),
+                id_high: 0,
+                id_low: 0,
+            })),
+        )
+        .unwrap();
+
+        assert!(fs.get_inode("/demo.txt").is_ok());
     }
 }

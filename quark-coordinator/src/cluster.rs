@@ -11,6 +11,15 @@ use tracing::{debug, info};
 
 use crate::{BlockId, WorkerId};
 
+#[must_use]
+pub(crate) fn worker_advertise_endpoint(advertise_addr: &str) -> String {
+    if advertise_addr.contains("://") {
+        advertise_addr.to_owned()
+    } else {
+        format!("http://{advertise_addr}")
+    }
+}
+
 /// The health status of a worker node, as determined by the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerStatus {
@@ -47,6 +56,7 @@ pub struct Registry {
 
 impl Registry {
     /// Returns a new worker registry
+    #[must_use]
     pub fn new() -> Self {
         Registry {
             workers: DashMap::new(),
@@ -122,13 +132,13 @@ impl WorkerHealthMonitor {
                     if elapsed > self.registry.dead_threshold {
                         assert_eq!(entry.status, WorkerStatus::Stale);
                         info!("Worker ({}, {}) is dead.", entry.id, entry.name);
-                        entry.status = WorkerStatus::Dead
+                        entry.status = WorkerStatus::Dead;
                     } else if elapsed > self.registry.stale_threshold {
                         if entry.status == WorkerStatus::Stale {
                             continue;
                         }
                         info!("Worker ({}, {}) is stale.", entry.id, entry.name);
-                        entry.status = WorkerStatus::Stale
+                        entry.status = WorkerStatus::Stale;
                     }
                 }
             }
@@ -189,11 +199,11 @@ impl ReplicationMonitor {
         let mut interval = tokio::time::interval(self.interval);
         loop {
             interval.tick().await;
-            self.check_replication().await;
+            self.check_replication();
         }
     }
 
-    async fn check_replication(&self) {
+    fn check_replication(&self) {
         debug!("Checking for under-replicated blocks...");
         let live_workers: Vec<_> = self
             .registry
@@ -207,7 +217,7 @@ impl ReplicationMonitor {
             return;
         }
 
-        for entry in self.blocks.blocks.iter() {
+        for entry in &self.blocks.blocks {
             let block_id = *entry.key();
             let info = entry.value();
 
@@ -228,7 +238,7 @@ impl ReplicationMonitor {
                             self.registry.workers.get(&src_id).map(|w| {
                                 quark_core::proto::WorkerInfo {
                                     id: w.id.0,
-                                    advertise_addr: format!("http://{}", w.advertise_addr),
+                                    advertise_addr: worker_advertise_endpoint(&w.advertise_addr),
                                 }
                             })
                         })
@@ -260,5 +270,26 @@ impl ReplicationMonitor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_advertise_endpoint;
+
+    #[test]
+    fn worker_endpoint_preserves_existing_scheme() {
+        assert_eq!(
+            worker_advertise_endpoint("https://worker.example:50051"),
+            "https://worker.example:50051"
+        );
+    }
+
+    #[test]
+    fn worker_endpoint_adds_default_scheme_when_missing() {
+        assert_eq!(
+            worker_advertise_endpoint("127.0.0.1:50051"),
+            "http://127.0.0.1:50051"
+        );
     }
 }

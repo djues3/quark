@@ -51,7 +51,7 @@ impl PartFileSweeper {
 #[async_trait]
 impl WorkerDaemon for PartFileSweeper {
     fn name(&self) -> &'static str {
-        todo!()
+        "part_file_sweeper_daemon"
     }
 
     async fn run(self) -> anyhow::Result<()> {

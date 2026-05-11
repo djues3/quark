@@ -31,7 +31,7 @@ impl DaemonManager {
 
     fn add_daemon<F>(&mut self, name: &'static str, fut: F)
     where
-        F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let handle = tokio::spawn(async move {
             if let Err(e) = fut.await {

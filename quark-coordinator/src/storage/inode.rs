@@ -32,15 +32,16 @@ pub enum INodeKind {
         /// The list of block IDs that make up this file's content.
         blocks: Vec<BlockId>,
     },
-    /// A directory, which contains other INodes.
+    /// A directory, which contains other `INodes`.
     Directory {
-        /// A map of child names to their respective INode IDs.
+        /// A map of child names to their respective `INode` IDs.
         children: HashMap<String, INodeId>,
     },
 }
 
 impl INode {
-    /// Creates a new INode with the specified id, parent and specified file / directory data.
+    /// Creates a new `INode` with the specified id, parent and specified file / directory data.
+    #[must_use]
     pub fn new(name: String, id: Uuid, parent_id: Uuid, kind: INodeKind) -> Self {
         let now = SystemTime::now();
         Self {
@@ -53,6 +54,7 @@ impl INode {
         }
     }
 
+    #[must_use]
     pub fn create_directory(name: String, parent_id: Uuid) -> Self {
         let id = Uuid::now_v7();
         INode::new(
@@ -64,11 +66,13 @@ impl INode {
             },
         )
     }
+    #[must_use]
     pub fn create_file(name: String, parent_id: Uuid) -> Self {
         let id = Uuid::now_v7();
         INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
     }
 
+    #[must_use]
     pub fn create_directory_with_id(name: String, id: Uuid, parent_id: Uuid) -> Self {
         INode::new(
             name,
@@ -80,10 +84,12 @@ impl INode {
         )
     }
 
+    #[must_use]
     pub fn create_file_with_id(name: String, id: Uuid, parent_id: Uuid) -> Self {
         INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
     }
 
+    #[must_use]
     pub fn create_root() -> Self {
         let now = SystemTime::now();
         let id = Uuid::new_v7(now.try_into().expect("current time is after UNIX_EPOCH"));
@@ -113,11 +119,13 @@ impl INode {
     }
 
     #[inline]
+    #[must_use]
     pub const fn is_file(&self) -> bool {
         matches!(&self.kind, INodeKind::File { .. })
     }
 
     #[inline]
+    #[must_use]
     pub const fn is_directory(&self) -> bool {
         matches!(&self.kind, INodeKind::Directory { .. })
     }

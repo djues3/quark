@@ -26,7 +26,7 @@ fn resource(service_name: String) -> Resource {
 }
 
 // Construct MeterProvider for MetricsLayer
-fn init_meter_provider(service_name: String) -> SdkMeterProvider {
+fn init_meter_provider(service_name: &str) -> SdkMeterProvider {
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .unwrap_or_else(|_| "http://localhost:4317".to_string());
 
@@ -46,7 +46,7 @@ fn init_meter_provider(service_name: String) -> SdkMeterProvider {
         PeriodicReader::builder(opentelemetry_stdout::MetricExporter::default()).build();
 
     let meter_provider = MeterProviderBuilder::default()
-        .with_resource(resource(service_name))
+        .with_resource(resource(service_name.to_string()))
         .with_reader(reader)
         .with_reader(stdout_reader)
         .build();
@@ -57,7 +57,7 @@ fn init_meter_provider(service_name: String) -> SdkMeterProvider {
 }
 
 // Construct TracerProvider for OpenTelemetryLayer
-fn init_tracer_provider(service_name: String) -> SdkTracerProvider {
+fn init_tracer_provider(service_name: &str) -> SdkTracerProvider {
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .unwrap_or_else(|_| "http://localhost:4317".to_string());
 
@@ -74,15 +74,15 @@ fn init_tracer_provider(service_name: String) -> SdkTracerProvider {
         ))))
         // If export trace to AWS X-Ray, you can use XrayIdGenerator
         .with_id_generator(RandomIdGenerator::default())
-        .with_resource(resource(service_name))
+        .with_resource(resource(service_name.to_string()))
         .with_batch_exporter(exporter)
         .build()
 }
 
 // Initialize tracing-subscriber and return OtelGuard for opentelemetry-related termination processing
-pub fn init_tracing_subscriber(service_name: String) -> OtelGuard {
-    let tracer_provider = init_tracer_provider(service_name.clone());
-    let meter_provider = init_meter_provider(service_name.clone());
+pub fn init_tracing_subscriber(service_name: &str) -> OtelGuard {
+    let tracer_provider = init_tracer_provider(service_name);
+    let meter_provider = init_meter_provider(service_name);
 
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
