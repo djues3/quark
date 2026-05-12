@@ -20,8 +20,7 @@ struct CliArgs {
     release: bool,
 
     #[arg(long, default_value_t = TEMP_DIR.to_string())]
-    temp_dir: String
-
+    temp_dir: String,
 }
 
 struct ProcessConfig {

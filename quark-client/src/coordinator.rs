@@ -5,8 +5,8 @@ use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_core::proto::{
     AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
-    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest,
-    GetFileBlocksResponse, INode, LeaseToken, ListDirectoryRequest, RenameRequest, StatRequest,
+    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse,
+    INode, LeaseToken, ListDirectoryRequest, RenameRequest, StatRequest,
 };
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;

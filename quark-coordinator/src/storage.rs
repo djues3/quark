@@ -115,7 +115,10 @@ impl FileSystem {
     }
 
     pub fn bump_inode_revision(&mut self, inode_id: INodeId) -> Result<u64> {
-        let inode = self.namespace.get_mut(&inode_id).ok_or(FileError::NotFound)?;
+        let inode = self
+            .namespace
+            .get_mut(&inode_id)
+            .ok_or(FileError::NotFound)?;
         inode.revision = inode.revision.saturating_add(1);
         Ok(inode.revision)
     }

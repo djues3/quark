@@ -1,4 +1,6 @@
-use quark_client::{BlockWriter, BlockWriterConfig, ClientError, ClientIdentity, CoordinatorClient};
+use quark_client::{
+    BlockWriter, BlockWriterConfig, ClientError, ClientIdentity, CoordinatorClient,
+};
 use quark_coordinator::{
     CoordinatorConfig, CoordinatorState, INodeId,
     service::CoordinatorService,

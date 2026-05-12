@@ -433,9 +433,11 @@ mod tests {
             Err(LeaseError::ReadLocked)
         );
         manager.release_read(read_lease).unwrap();
-        assert!(manager
-            .acquire_write(inode, LeaseHolder::Client(2), epoch(2))
-            .is_ok());
+        assert!(
+            manager
+                .acquire_write(inode, LeaseHolder::Client(2), epoch(2))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -465,9 +467,11 @@ mod tests {
             .acquire_write(inode, LeaseHolder::Client(42), epoch(1))
             .unwrap();
         std::thread::sleep(Duration::from_millis(15));
-        assert!(manager
-            .acquire_write(inode, LeaseHolder::Client(7), epoch(2))
-            .is_ok());
+        assert!(
+            manager
+                .acquire_write(inode, LeaseHolder::Client(7), epoch(2))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -591,8 +595,7 @@ mod tests {
                     for _ in 0..iterations {
                         let read_lease = manager.acquire_read(inode, holder, epoch(1)).unwrap();
                         manager.release_read(read_lease).unwrap();
-                        let write_lease =
-                            manager.acquire_write(inode, holder, epoch(1)).unwrap();
+                        let write_lease = manager.acquire_write(inode, holder, epoch(1)).unwrap();
                         manager.release_write(write_lease).unwrap();
                     }
                 })
