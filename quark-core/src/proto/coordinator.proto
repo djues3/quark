@@ -29,8 +29,18 @@ service CoordinatorService {
 message CreateFileRequest {
   string path = 1;
 }
+
+message LeaseToken {
+  bytes coordinator_epoch = 1;
+  bytes inode_id = 2;
+  uint64 holder_id = 3;
+  bool holder_is_worker = 4;
+  uint64 lease_epoch = 5;
+}
+
 message CreateFileResponse {
   bytes id = 1;
+  LeaseToken write_lease = 2;
 }
 
 message CreateDirectoryRequest {
@@ -87,12 +97,13 @@ message DirectoryInfo {
 }
 
 message AllocateBlocksRequest {
-  bytes file_id = 1;
+  LeaseToken write_lease = 1;
   uint32 count = 2;
 }
 
 message AllocateBlocksResponse {
   repeated AllocatedBlock blocks = 1;
+  LeaseToken write_lease = 2;
 }
 
 message GetFileBlocksRequest {
@@ -110,7 +121,7 @@ message BlockLocation {
 }
 
 message CompleteFileRequest {
-  bytes file_id = 1;
+  LeaseToken write_lease = 1;
 }
 
 message CompleteFileResponse {
@@ -118,7 +129,7 @@ message CompleteFileResponse {
 }
 
 message FailFileRequest {
-  bytes file_id = 1;
+  LeaseToken write_lease = 1;
 }
 
 message FailFileResponse {

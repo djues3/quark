@@ -109,6 +109,17 @@ impl FileSystem {
         Ok(inode.clone())
     }
 
+    pub fn get_inode_revision(&self, inode_id: INodeId) -> Result<u64> {
+        let inode = self.namespace.get(&inode_id).ok_or(FileError::NotFound)?;
+        Ok(inode.revision)
+    }
+
+    pub fn bump_inode_revision(&mut self, inode_id: INodeId) -> Result<u64> {
+        let inode = self.namespace.get_mut(&inode_id).ok_or(FileError::NotFound)?;
+        inode.revision = inode.revision.saturating_add(1);
+        Ok(inode.revision)
+    }
+
     /// Returns a `ls` of the specified directory
     pub fn list_directory(&self, path: impl AsRef<Path>) -> Result<Vec<DirectoryEntry>> {
         let path = normalize_path(path)?;

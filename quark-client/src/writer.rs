@@ -122,7 +122,9 @@ impl BlockWriter {
 
         debug!(file_size, "Local file opened");
 
-        let file_id = self.coordinator.create_file(&remote_path).await?;
+        let created_file = self.coordinator.create_file(&remote_path).await?;
+        let file_id = created_file.file_id.clone();
+        let mut write_lease = created_file.write_lease;
         debug!(file_id = ?file_id, "File created in coordinator");
 
         let num_blocks = file_size.div_ceil(self.config.block_size);
@@ -130,8 +132,11 @@ impl BlockWriter {
 
         let allocation = self
             .coordinator
-            .allocate_blocks(file_id.clone(), num_blocks as u32)
+            .allocate_blocks(write_lease.clone(), num_blocks as u32)
             .await?;
+        if let Some(renewed_lease) = allocation.write_lease.clone() {
+            write_lease = renewed_lease;
+        }
 
         let mut bytes_written = 0;
         for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
@@ -166,7 +171,7 @@ impl BlockWriter {
                     .await
                 {
                     warn!(block_id = ?block_id, error = %e, "Failed to upload block, failing file");
-                    self.coordinator.fail_file(file_id.clone()).await?;
+                    self.coordinator.fail_file(write_lease.clone()).await?;
                     return Err(e);
                 }
             } else {
@@ -186,7 +191,7 @@ impl BlockWriter {
             bytes_written += block_size;
         }
 
-        self.coordinator.complete_file(file_id.clone()).await?;
+        self.coordinator.complete_file(write_lease).await?;
 
         info!(
             remote = %remote_path,
@@ -213,7 +218,9 @@ impl BlockWriter {
         info!(remote = %remote_path, data_size, "Starting data upload");
 
         // Create file in coordinator
-        let file_id = self.coordinator.create_file(&remote_path).await?;
+        let created_file = self.coordinator.create_file(&remote_path).await?;
+        let file_id = created_file.file_id.clone();
+        let mut write_lease = created_file.write_lease;
         debug!(file_id = ?file_id, "File created in coordinator");
 
         // Calculate blocks
@@ -222,8 +229,11 @@ impl BlockWriter {
         // 1. Allocate blocks
         let allocation = self
             .coordinator
-            .allocate_blocks(file_id.clone(), num_blocks as u32)
+            .allocate_blocks(write_lease.clone(), num_blocks as u32)
             .await?;
+        if let Some(renewed_lease) = allocation.write_lease.clone() {
+            write_lease = renewed_lease;
+        }
 
         for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
             let start = block_idx * self.config.block_size;
@@ -262,7 +272,7 @@ impl BlockWriter {
         }
 
         // 2. Complete file
-        self.coordinator.complete_file(file_id.clone()).await?;
+        self.coordinator.complete_file(write_lease).await?;
 
         info!(remote = %remote_path, "Data upload complete");
         Ok(file_id)

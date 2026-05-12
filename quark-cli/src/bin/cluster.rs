@@ -18,6 +18,10 @@ struct CliArgs {
     /// Use release builds
     #[arg(long)]
     release: bool,
+
+    #[arg(long, default_value_t = TEMP_DIR.to_string())]
+    temp_dir: String
+
 }
 
 struct ProcessConfig {
@@ -31,7 +35,7 @@ struct ProcessConfig {
 async fn main() -> anyhow::Result<()> {
     let args = CliArgs::parse();
 
-    let _ = std::fs::remove_dir_all(TEMP_DIR);
+    let _ = std::fs::remove_dir_all(&args.temp_dir);
 
     // Pre-build binaries to avoid cargo lock contention during startup
     println!("{}", "Building binaries...".bold().yellow());
@@ -70,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
                 "--listen-addr".into(),
                 "127.0.0.1:0".into(),
                 "--data-dir".into(),
-                format!("{TEMP_DIR}/node_{i}"),
+                format!("{}/node_{i}", args.temp_dir),
                 "--log-name".into(),
                 format!("quark-worker-{i}"),
             ],

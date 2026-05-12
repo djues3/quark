@@ -5,8 +5,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
+use uuid::Uuid;
 
 const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CoordinatorEpoch(pub Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LeaseEpoch(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WriteLease {
+    pub coordinator_epoch: CoordinatorEpoch,
+    pub inode_id: INodeId,
+    pub holder: LeaseHolder,
+    pub lease_epoch: LeaseEpoch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadLease {
+    pub coordinator_epoch: CoordinatorEpoch,
+    pub inode_id: INodeId,
+    pub holder: LeaseHolder,
+    pub lease_epoch: LeaseEpoch,
+}
 
 /// Identifies who holds a lease - either a client or a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +121,7 @@ impl Lease {
 pub struct LeaseManager {
     pub map: DashMap<INodeId, Lease>,
     pub lease_timeout: Duration,
+    pub coordinator_epoch: CoordinatorEpoch,
 }
 
 impl Default for LeaseManager {
@@ -105,6 +129,7 @@ impl Default for LeaseManager {
         Self {
             map: DashMap::new(),
             lease_timeout: DEFAULT_LEASE_TIMEOUT,
+            coordinator_epoch: CoordinatorEpoch(Uuid::now_v7()),
         }
     }
 }
@@ -119,7 +144,12 @@ impl LeaseManager {
         manager
     }
 
-    pub fn acquire_read(&self, inode_id: INodeId, holder: LeaseHolder) -> LeaseResult<()> {
+    pub fn acquire_read(
+        &self,
+        inode_id: INodeId,
+        holder: LeaseHolder,
+        lease_epoch: LeaseEpoch,
+    ) -> LeaseResult<ReadLease> {
         let now = Instant::now();
         match self.map.entry(inode_id) {
             Entry::Vacant(v) => {
@@ -127,23 +157,75 @@ impl LeaseManager {
                 lease.add_reader(holder);
                 lease.refresh(now, self.lease_timeout);
                 v.insert(lease);
-                Ok(())
+                Ok(ReadLease {
+                    coordinator_epoch: self.coordinator_epoch,
+                    inode_id,
+                    holder,
+                    lease_epoch,
+                })
             }
             Entry::Occupied(mut entry) => {
                 let lease = entry.get_mut();
+                if lease.is_expired(now) {
+                    lease.clear();
+                }
                 if lease.writer.is_some() {
                     return Err(LeaseError::WriteLocked);
                 }
                 lease.add_reader(holder);
                 lease.refresh(now, self.lease_timeout);
-                Ok(())
+                Ok(ReadLease {
+                    coordinator_epoch: self.coordinator_epoch,
+                    inode_id,
+                    holder,
+                    lease_epoch,
+                })
             }
         }
     }
 
-    pub fn release_read(&self, inode_id: &INodeId, holder: LeaseHolder) -> LeaseResult<()> {
+    pub fn validate_read(&self, lease_token: &ReadLease) -> LeaseResult<()> {
+        if lease_token.coordinator_epoch != self.coordinator_epoch {
+            return Err(LeaseError::Expired);
+        }
+
         let now = Instant::now();
-        let Entry::Occupied(mut occupied) = self.map.entry(*inode_id) else {
+        let lease = self
+            .map
+            .get(&lease_token.inode_id)
+            .ok_or(LeaseError::NotFound)?;
+
+        if lease.is_expired(now) {
+            return Err(LeaseError::Expired);
+        }
+        if !lease.readers.contains_key(&lease_token.holder) {
+            return Err(LeaseError::NotOwner);
+        }
+        Ok(())
+    }
+
+    pub fn renew_read(&self, lease_token: &ReadLease) -> LeaseResult<ReadLease> {
+        self.validate_read(lease_token)?;
+
+        let now = Instant::now();
+        let mut lease = self
+            .map
+            .get_mut(&lease_token.inode_id)
+            .ok_or(LeaseError::NotFound)?;
+        if lease.is_expired(now) {
+            return Err(LeaseError::Expired);
+        }
+        lease.refresh(now, self.lease_timeout);
+        Ok(*lease_token)
+    }
+
+    pub fn release_read(&self, lease_token: ReadLease) -> LeaseResult<()> {
+        let now = Instant::now();
+        if lease_token.coordinator_epoch != self.coordinator_epoch {
+            return Err(LeaseError::Expired);
+        }
+
+        let Entry::Occupied(mut occupied) = self.map.entry(lease_token.inode_id) else {
             return Err(LeaseError::NotFound);
         };
 
@@ -153,7 +235,7 @@ impl LeaseManager {
             return Err(LeaseError::Expired);
         }
 
-        lease.remove_reader(holder)?;
+        lease.remove_reader(lease_token.holder)?;
         if lease.is_idle() {
             occupied.remove();
         } else {
@@ -162,7 +244,12 @@ impl LeaseManager {
         Ok(())
     }
 
-    pub fn acquire_write(&self, inode_id: INodeId, holder: LeaseHolder) -> LeaseResult<()> {
+    pub fn acquire_write(
+        &self,
+        inode_id: INodeId,
+        holder: LeaseHolder,
+        lease_epoch: LeaseEpoch,
+    ) -> LeaseResult<WriteLease> {
         let now = Instant::now();
         match self.map.entry(inode_id) {
             Entry::Vacant(v) => {
@@ -170,7 +257,12 @@ impl LeaseManager {
                 lease.writer = Some(holder);
                 lease.refresh(now, self.lease_timeout);
                 v.insert(lease);
-                Ok(())
+                Ok(WriteLease {
+                    coordinator_epoch: self.coordinator_epoch,
+                    inode_id,
+                    holder,
+                    lease_epoch,
+                })
             }
             Entry::Occupied(mut entry) => {
                 let lease = entry.get_mut();
@@ -180,7 +272,12 @@ impl LeaseManager {
                 match lease.writer {
                     Some(owner) if owner == holder => {
                         lease.refresh(now, self.lease_timeout);
-                        return Ok(());
+                        return Ok(WriteLease {
+                            coordinator_epoch: self.coordinator_epoch,
+                            inode_id,
+                            holder,
+                            lease_epoch,
+                        });
                     }
                     Some(_) => return Err(LeaseError::WriteLocked),
                     None => {}
@@ -190,14 +287,59 @@ impl LeaseManager {
                 }
                 lease.writer = Some(holder);
                 lease.refresh(now, self.lease_timeout);
-                Ok(())
+                Ok(WriteLease {
+                    coordinator_epoch: self.coordinator_epoch,
+                    inode_id,
+                    holder,
+                    lease_epoch,
+                })
             }
         }
     }
 
-    pub fn release_write(&self, inode_id: &INodeId, holder: LeaseHolder) -> LeaseResult<()> {
+    pub fn validate_write(&self, lease_token: &WriteLease) -> LeaseResult<()> {
+        if lease_token.coordinator_epoch != self.coordinator_epoch {
+            return Err(LeaseError::Expired);
+        }
+
         let now = Instant::now();
-        let Entry::Occupied(mut occupied) = self.map.entry(*inode_id) else {
+        let lease = self
+            .map
+            .get(&lease_token.inode_id)
+            .ok_or(LeaseError::NotFound)?;
+
+        if lease.is_expired(now) {
+            return Err(LeaseError::Expired);
+        }
+        if lease.writer != Some(lease_token.holder) {
+            return Err(LeaseError::NotOwner);
+        }
+
+        Ok(())
+    }
+
+    pub fn renew_write(&self, lease_token: &WriteLease) -> LeaseResult<WriteLease> {
+        self.validate_write(lease_token)?;
+
+        let now = Instant::now();
+        let mut lease = self
+            .map
+            .get_mut(&lease_token.inode_id)
+            .ok_or(LeaseError::NotFound)?;
+        if lease.is_expired(now) {
+            return Err(LeaseError::Expired);
+        }
+        lease.refresh(now, self.lease_timeout);
+        Ok(*lease_token)
+    }
+
+    pub fn release_write(&self, lease_token: WriteLease) -> LeaseResult<()> {
+        let now = Instant::now();
+        if lease_token.coordinator_epoch != self.coordinator_epoch {
+            return Err(LeaseError::Expired);
+        }
+
+        let Entry::Occupied(mut occupied) = self.map.entry(lease_token.inode_id) else {
             return Err(LeaseError::NotFound);
         };
 
@@ -207,7 +349,7 @@ impl LeaseManager {
             return Err(LeaseError::Expired);
         }
 
-        if lease.writer != Some(holder) {
+        if lease.writer != Some(lease_token.holder) {
             return Err(LeaseError::NotOwner);
         }
 
@@ -275,38 +417,42 @@ mod tests {
         INodeId(Uuid::nil())
     }
 
+    fn epoch(value: u64) -> LeaseEpoch {
+        LeaseEpoch(value)
+    }
+
     #[test]
     fn read_blocks_write_until_release() {
         let manager = LeaseManager::new(Some(Duration::from_millis(50)));
         let inode = inode();
-        manager.acquire_read(inode, LeaseHolder::Client(1)).unwrap();
+        let read_lease = manager
+            .acquire_read(inode, LeaseHolder::Client(1), epoch(1))
+            .unwrap();
         assert_eq!(
-            manager.acquire_write(inode, LeaseHolder::Client(2)),
+            manager.acquire_write(inode, LeaseHolder::Client(2), epoch(2)),
             Err(LeaseError::ReadLocked)
         );
-        manager
-            .release_read(&inode, LeaseHolder::Client(1))
-            .unwrap();
-        assert!(manager.acquire_write(inode, LeaseHolder::Client(2)).is_ok());
+        manager.release_read(read_lease).unwrap();
+        assert!(manager
+            .acquire_write(inode, LeaseHolder::Client(2), epoch(2))
+            .is_ok());
     }
 
     #[test]
     fn write_is_exclusive() {
         let manager = LeaseManager::default();
         let inode = inode();
-        manager
-            .acquire_write(inode, LeaseHolder::Client(10))
+        let first_lease = manager
+            .acquire_write(inode, LeaseHolder::Client(10), epoch(1))
             .unwrap();
         assert_eq!(
-            manager.acquire_write(inode, LeaseHolder::Client(11)),
+            manager.acquire_write(inode, LeaseHolder::Client(11), epoch(2)),
             Err(LeaseError::WriteLocked)
         );
-        manager
-            .release_write(&inode, LeaseHolder::Client(10))
-            .unwrap();
+        manager.release_write(first_lease).unwrap();
         assert!(
             manager
-                .acquire_write(inode, LeaseHolder::Client(11))
+                .acquire_write(inode, LeaseHolder::Client(11), epoch(2))
                 .is_ok()
         );
     }
@@ -316,10 +462,12 @@ mod tests {
         let manager = LeaseManager::new(Some(Duration::from_millis(5)));
         let inode = inode();
         manager
-            .acquire_write(inode, LeaseHolder::Client(42))
+            .acquire_write(inode, LeaseHolder::Client(42), epoch(1))
             .unwrap();
         std::thread::sleep(Duration::from_millis(15));
-        assert!(manager.acquire_write(inode, LeaseHolder::Client(7)).is_ok());
+        assert!(manager
+            .acquire_write(inode, LeaseHolder::Client(7), epoch(2))
+            .is_ok());
     }
 
     #[test]
@@ -327,12 +475,22 @@ mod tests {
         let manager = LeaseManager::default();
         let inode = inode();
         assert_eq!(
-            manager.release_read(&inode, LeaseHolder::Client(1)),
+            manager.release_read(ReadLease {
+                coordinator_epoch: manager.coordinator_epoch,
+                inode_id: inode,
+                holder: LeaseHolder::Client(1),
+                lease_epoch: epoch(1),
+            }),
             Err(LeaseError::NotFound)
         );
-        manager.acquire_read(inode, LeaseHolder::Client(2)).unwrap();
+        let read_lease = manager
+            .acquire_read(inode, LeaseHolder::Client(2), epoch(1))
+            .unwrap();
         assert_eq!(
-            manager.release_read(&inode, LeaseHolder::Client(3)),
+            manager.release_read(ReadLease {
+                holder: LeaseHolder::Client(3),
+                ..read_lease
+            }),
             Err(LeaseError::NotOwner)
         );
     }
@@ -351,7 +509,7 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait(); // Synchronize all threads
                     manager
-                        .acquire_read(inode, LeaseHolder::Client(i as u64))
+                        .acquire_read(inode, LeaseHolder::Client(i as u64), epoch(1))
                         .unwrap();
                 })
             })
@@ -372,13 +530,15 @@ mod tests {
         let inode = inode();
 
         manager
-            .acquire_write(inode, LeaseHolder::Client(0))
+            .acquire_write(inode, LeaseHolder::Client(0), epoch(1))
             .unwrap();
 
         let handles: Vec<_> = (1..=5)
             .map(|i| {
                 let manager = Arc::clone(&manager);
-                std::thread::spawn(move || manager.acquire_read(inode, LeaseHolder::Client(i)))
+                std::thread::spawn(move || {
+                    manager.acquire_read(inode, LeaseHolder::Client(i), epoch(1))
+                })
             })
             .collect();
 
@@ -400,7 +560,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    manager.acquire_write(inode, LeaseHolder::Client(i as u64))
+                    manager.acquire_write(inode, LeaseHolder::Client(i as u64), epoch(i as u64 + 1))
                 })
             })
             .collect();
@@ -429,10 +589,11 @@ mod tests {
                     let inode = INodeId(Uuid::from_u128(i as u128)); // Each thread its own inode
                     let holder = LeaseHolder::Client(i as u64);
                     for _ in 0..iterations {
-                        manager.acquire_read(inode, holder).unwrap();
-                        manager.release_read(&inode, holder).unwrap();
-                        manager.acquire_write(inode, holder).unwrap();
-                        manager.release_write(&inode, holder).unwrap();
+                        let read_lease = manager.acquire_read(inode, holder, epoch(1)).unwrap();
+                        manager.release_read(read_lease).unwrap();
+                        let write_lease =
+                            manager.acquire_write(inode, holder, epoch(1)).unwrap();
+                        manager.release_write(write_lease).unwrap();
                     }
                 })
             })
@@ -450,20 +611,22 @@ mod tests {
         let manager = Arc::new(LeaseManager::default());
         let inode = inode();
         let holder = LeaseHolder::Client(1);
+        let mut leases = Vec::new();
 
         // Acquire the same read lock multiple times
         for _ in 0..5 {
-            manager.acquire_read(inode, holder).unwrap();
+            leases.push(manager.acquire_read(inode, holder, epoch(1)).unwrap());
         }
 
         let barrier = Arc::new(Barrier::new(5));
-        let handles: Vec<_> = (0..5)
-            .map(|_| {
+        let handles: Vec<_> = leases
+            .into_iter()
+            .map(|lease| {
                 let manager = Arc::clone(&manager);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    manager.release_read(&inode, holder)
+                    manager.release_read(lease)
                 })
             })
             .collect();
@@ -473,5 +636,21 @@ mod tests {
         }
 
         assert!(manager.map.is_empty());
+    }
+
+    #[test]
+    fn validate_write_rejects_stale_coordinator_epoch() {
+        let manager = LeaseManager::default();
+        let inode = inode();
+        let lease = manager
+            .acquire_write(inode, LeaseHolder::Client(1), epoch(1))
+            .unwrap();
+
+        let stale = WriteLease {
+            coordinator_epoch: CoordinatorEpoch(Uuid::now_v7()),
+            ..lease
+        };
+
+        assert_eq!(manager.validate_write(&stale), Err(LeaseError::Expired));
     }
 }

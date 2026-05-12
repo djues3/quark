@@ -132,6 +132,16 @@ impl FsManager {
             .ok_or(FileError::NotFound)
     }
 
+    pub async fn get_inode_revision(&self, id: INodeId) -> Result<u64, FileError> {
+        let inner = self.inner.read().await;
+        inner.fs.get_inode_revision(id)
+    }
+
+    pub async fn bump_inode_revision(&self, id: INodeId) -> Result<u64, FileError> {
+        let mut inner = self.inner.write().await;
+        inner.fs.bump_inode_revision(id)
+    }
+
     pub async fn allocate_blocks(
         &self,
         file_id: INodeId,

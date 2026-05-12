@@ -5,8 +5,8 @@ use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_core::proto::{
     AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
-    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse,
-    INode, ListDirectoryRequest, RenameRequest, StatRequest,
+    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest,
+    GetFileBlocksResponse, INode, LeaseToken, ListDirectoryRequest, RenameRequest, StatRequest,
 };
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
@@ -52,6 +52,12 @@ pub struct CoordinatorClient {
     identity: ClientIdentity,
 }
 
+#[derive(Debug, Clone)]
+pub struct CreatedFile {
+    pub file_id: Vec<u8>,
+    pub write_lease: LeaseToken,
+}
+
 impl CoordinatorClient {
     /// Connect to a coordinator at the given address.
     ///
@@ -92,7 +98,7 @@ impl CoordinatorClient {
     pub async fn create_file(
         &mut self,
         path: impl Into<String> + std::fmt::Debug,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<CreatedFile> {
         let path = path.into();
         debug!(path = %path, "Creating file");
         let response = self
@@ -100,7 +106,13 @@ impl CoordinatorClient {
             .create_file(CreateFileRequest { path })
             .await?
             .into_inner();
-        Ok(response.id)
+        let write_lease = response.write_lease.ok_or_else(|| {
+            ClientError::InvalidArgument("create_file returned no write lease".to_string())
+        })?;
+        Ok(CreatedFile {
+            file_id: response.id,
+            write_lease,
+        })
     }
 
     /// Create a new directory at the given path.
@@ -199,34 +211,43 @@ impl CoordinatorClient {
 
     /// Allocate blocks for writing to a file.
     /// Returns block IDs and target worker addresses.
-    #[instrument(skip(self, file_id))]
+    #[instrument(skip(self, write_lease))]
     pub async fn allocate_blocks(
         &mut self,
-        file_id: Vec<u8>,
+        write_lease: LeaseToken,
         count: u32,
     ) -> Result<AllocateBlocksResponse> {
-        debug!(file_id = ?file_id, count, "Allocating blocks");
+        debug!(count, "Allocating blocks");
         let response = self
             .inner
-            .allocate_blocks(AllocateBlocksRequest { file_id, count })
+            .allocate_blocks(AllocateBlocksRequest {
+                write_lease: Some(write_lease),
+                count,
+            })
             .await?
             .into_inner();
         Ok(response)
     }
 
     /// Complete a file upload.
-    #[instrument(skip(self, file_id))]
-    pub async fn complete_file(&mut self, file_id: Vec<u8>) -> Result<()> {
-        debug!(file_id = ?file_id, "Completing file");
+    #[instrument(skip(self, write_lease))]
+    pub async fn complete_file(&mut self, write_lease: LeaseToken) -> Result<()> {
+        debug!("Completing file");
         self.inner
-            .complete_file(CompleteFileRequest { file_id })
+            .complete_file(CompleteFileRequest {
+                write_lease: Some(write_lease),
+            })
             .await?;
         Ok(())
     }
 
-    pub async fn fail_file(&mut self, file_id: Vec<u8>) -> Result<()> {
-        debug!(file_id = ?file_id, "Failing file");
-        self.inner.fail_file(FailFileRequest { file_id }).await?;
+    pub async fn fail_file(&mut self, write_lease: LeaseToken) -> Result<()> {
+        debug!("Failing file");
+        self.inner
+            .fail_file(FailFileRequest {
+                write_lease: Some(write_lease),
+            })
+            .await?;
         Ok(())
     }
 }

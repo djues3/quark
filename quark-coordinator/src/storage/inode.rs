@@ -18,6 +18,8 @@ pub struct INode {
     pub created_at: SystemTime,
     /// The last modification timestamp.
     pub modified_at: SystemTime,
+    /// Monotonic revision used for write-lease fencing.
+    pub revision: u64,
     /// The data specific to whether this is a file or a directory.
     pub kind: INodeKind,
 }
@@ -50,6 +52,7 @@ impl INode {
             name,
             created_at: now,
             modified_at: now,
+            revision: 0,
             kind,
         }
     }
@@ -99,6 +102,7 @@ impl INode {
             name: "/".to_string(),
             created_at: now,
             modified_at: now,
+            revision: 0,
             kind: INodeKind::Directory {
                 children: HashMap::new(),
             },

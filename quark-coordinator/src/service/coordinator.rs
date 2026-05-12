@@ -3,7 +3,7 @@ use crate::{
     cluster::worker_advertise_endpoint,
     storage::{
         DirectoryEntry, EntryType, FileError,
-        lease::{LeaseError, LeaseHolder},
+        lease::{CoordinatorEpoch, LeaseEpoch, LeaseError, LeaseHolder, WriteLease},
     },
 };
 use quark_core::proto;
@@ -38,13 +38,20 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         let path = request.into_inner().path;
 
         let id = self.state.fs.create_file(&path).await?;
+        let revision = self.state.fs.bump_inode_revision(id).await?;
 
         debug!("Created file {:?} with id {:?}", path, id);
         // Acquire write lease for the newly created file
-        self.state.leases.acquire_write(id, holder)?;
+        let write_lease = self
+            .state
+            .leases
+            .acquire_write(id, holder, LeaseEpoch(revision))?;
         debug!("Acquired write lease for file {:?} by {:?}", id, holder);
 
-        Ok(Response::new(proto::CreateFileResponse { id: id.into() }))
+        Ok(Response::new(proto::CreateFileResponse {
+            id: id.into(),
+            write_lease: Some(write_lease.into()),
+        }))
     }
 
     async fn create_directory(
@@ -130,16 +137,13 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::AllocateBlocksResponse>, Status> {
         let holder = self.get_lease_holder(&request)?;
         let inner = request.into_inner();
-        let file_id = INodeId(
-            uuid::Uuid::from_slice(&inner.file_id)
-                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
-        );
+        let write_lease = self.parse_write_lease(inner.write_lease, holder)?;
+        self.validate_write_lease_revision(&write_lease).await?;
 
-        // Validate and renew the write lease (acquire_write succeeds if same owner)
-        self.state.leases.acquire_write(file_id, holder)?;
+        let write_lease = self.state.leases.renew_write(&write_lease)?;
         debug!(
             "Validated/renewed write lease for file {:?} by {:?}",
-            file_id, holder
+            write_lease.inode_id, holder
         );
 
         let count = inner.count as usize;
@@ -199,10 +203,14 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             });
         }
 
-        self.state.fs.allocate_blocks(file_id, block_ids).await?;
+        self.state
+            .fs
+            .allocate_blocks(write_lease.inode_id, block_ids)
+            .await?;
 
         Ok(Response::new(proto::AllocateBlocksResponse {
             blocks: allocated_blocks,
+            write_lease: Some(write_lease.into()),
         }))
     }
 
@@ -242,6 +250,14 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                                 advertise_addr: worker_advertise_endpoint(&w.advertise_addr),
                             })
                     })
+                    .filter(|w| {
+                        // Only include live workers in the block location
+                        if let Some(worker) = self.state.cluster.workers.get(&WorkerId(w.id)) {
+                            worker.status == crate::cluster::WorkerStatus::Live
+                        } else {
+                            false
+                        }
+                    })
                     .collect();
 
                 blocks.push(proto::BlockLocation {
@@ -270,17 +286,16 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<proto::CompleteFileResponse>, Status> {
         let holder = self.get_lease_holder(&request)?;
         let inner = request.into_inner();
-        let file_id = INodeId(
-            uuid::Uuid::from_slice(&inner.file_id)
-                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
-        );
+        let write_lease = self.parse_write_lease(inner.write_lease, holder)?;
+        self.validate_write_lease_revision(&write_lease).await?;
+        self.state.leases.validate_write(&write_lease)?;
 
-        self.state.fs.complete_file(file_id).await?;
+        self.state.fs.complete_file(write_lease.inode_id).await?;
 
-        self.state.leases.release_write(&file_id, holder)?;
+        self.state.leases.release_write(write_lease)?;
         debug!(
             "Released write lease for file {:?} by {:?}",
-            file_id, holder
+            write_lease.inode_id, holder
         );
 
         Ok(Response::new(proto::CompleteFileResponse { success: true }))
@@ -292,14 +307,13 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
     ) -> Result<Response<FailFileResponse>, Status> {
         let holder = self.get_lease_holder(&request)?;
         let inner = request.into_inner();
-        let file_id = INodeId(
-            uuid::Uuid::from_slice(&inner.file_id)
-                .map_err(|_| Status::invalid_argument("Invalid file_id"))?,
-        );
+        let write_lease = self.parse_write_lease(inner.write_lease, holder)?;
+        self.validate_write_lease_revision(&write_lease).await?;
+        self.state.leases.validate_write(&write_lease)?;
 
-        self.state.fs.fail_file(file_id).await?;
+        self.state.fs.fail_file(write_lease.inode_id).await?;
 
-        self.state.leases.release_write(&file_id, holder)?;
+        self.state.leases.release_write(write_lease)?;
         Ok(Response::new(FailFileResponse { success: true }))
     }
 
@@ -414,6 +428,48 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
 }
 
 impl CoordinatorService {
+    fn parse_write_lease(
+        &self,
+        lease: Option<proto::LeaseToken>,
+        expected_holder: LeaseHolder,
+    ) -> Result<WriteLease, Status> {
+        let lease = lease.ok_or_else(|| Status::invalid_argument("Missing write lease"))?;
+        let holder = if lease.holder_is_worker {
+            LeaseHolder::Worker(lease.holder_id)
+        } else {
+            LeaseHolder::Client(lease.holder_id)
+        };
+        if holder != expected_holder {
+            return Err(Status::permission_denied(
+                "Write lease holder does not match caller",
+            ));
+        }
+
+        let coordinator_epoch = uuid::Uuid::from_slice(&lease.coordinator_epoch)
+            .map_err(|_| Status::invalid_argument("Invalid coordinator epoch"))?;
+        let inode_id = INodeId(
+            uuid::Uuid::from_slice(&lease.inode_id)
+                .map_err(|_| Status::invalid_argument("Invalid lease inode id"))?,
+        );
+
+        Ok(WriteLease {
+            coordinator_epoch: CoordinatorEpoch(coordinator_epoch),
+            inode_id,
+            holder,
+            lease_epoch: LeaseEpoch(lease.lease_epoch),
+        })
+    }
+
+    async fn validate_write_lease_revision(&self, lease: &WriteLease) -> Result<(), Status> {
+        let current_revision = self.state.fs.get_inode_revision(lease.inode_id).await?;
+        if current_revision != lease.lease_epoch.0 {
+            return Err(Status::permission_denied(
+                "Write lease is stale for this inode",
+            ));
+        }
+        Ok(())
+    }
+
     fn get_worker_data<'a, T>(&self, req: &'a Request<T>) -> Result<(u64, &'a str), Status> {
         let meta = req.metadata();
         let name = meta
@@ -486,6 +542,18 @@ impl From<EntryType> for Info {
 impl From<INodeId> for Vec<u8> {
     fn from(value: INodeId) -> Self {
         value.0.as_bytes().to_vec()
+    }
+}
+
+impl From<WriteLease> for proto::LeaseToken {
+    fn from(value: WriteLease) -> Self {
+        Self {
+            coordinator_epoch: value.coordinator_epoch.0.as_bytes().to_vec(),
+            inode_id: value.inode_id.into(),
+            holder_id: value.holder.id(),
+            holder_is_worker: matches!(value.holder, LeaseHolder::Worker(_)),
+            lease_epoch: value.lease_epoch.0,
+        }
     }
 }
 
