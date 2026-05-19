@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["quark-cli", "quark-client", "quark-coordinator", "quark-core", "quark-worker"]
+members = ["quark-cli", "quark-client", "quark-compute", "quark-coordinator", "quark-core", "quark-worker"]
 
 [workspace.dependencies]
 
