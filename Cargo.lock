@@ -1561,6 +1561,7 @@ name = "quark-compute"
 version = "0.1.0"
 dependencies = [
  "quark-plan",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

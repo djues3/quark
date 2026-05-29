@@ -1,14 +1,22 @@
 mod codec;
 mod expr;
 mod logical;
+mod physical;
 mod schema;
 mod validate;
 
-pub use codec::{CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_plan, encode_plan};
+pub use codec::{
+    CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_physical_task_plan, decode_plan,
+    encode_physical_task_plan, encode_plan,
+};
 pub use expr::{
-    AggregateExpr, AggregateFunction, BinaryOp, Expr, Literal, UnaryOp, col, count, count_if, lit,
+    AggregateExpr, AggregateFunction, BinaryOp, Expr, Literal, UnaryOp, avg, col, count, count_if,
+    lit, max, min, sum,
 };
 pub use logical::{CsvOptions, JobPlan, LogicalPlan, OutputFormat, Sink, SourceFormat};
+pub use physical::{
+    PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput, ShuffleSpec, SourcePartition,
+};
 pub use schema::{DataType, Field, Schema};
 pub use validate::{
     PlanError, Result, aggregate_schema, infer_expr_type, line_schema, project_schema,

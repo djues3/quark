@@ -1,10 +1,11 @@
 use anyhow::Context;
 use bytes::Bytes;
 use opendal::Operator;
-use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
-use quark_compute::ExecutionTask;
+use quark_client::{BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity};
+use quark_compute::PhysicalTaskInput;
 use quark_core::proto;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
+use quark_plan::{PhysicalTaskKind, decode_physical_task_plan};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -115,13 +116,14 @@ async fn execute_command(
 
     let result = execute_command_inner(worker_id, fs, coordinator_addr, &command).await;
     match result {
-        Ok(size) => {
+        Ok(output) => {
             sender
                 .send(worker_message(
                     proto::worker_to_coordinator::Message::TaskResult(proto::TaskResult {
                         task_id: command.task_id,
                         result_data: Vec::new(),
-                        result_size_bytes: size,
+                        result_size_bytes: output.size_bytes,
+                        shuffle_artifacts: output.shuffle_artifacts,
                     }),
                 ))
                 .await?;
@@ -145,33 +147,86 @@ async fn execute_command_inner(
     fs: Operator,
     coordinator_addr: String,
     command: &proto::ExecuteTaskCommand,
-) -> anyhow::Result<u64> {
-    let plan = quark_plan::decode_plan(&command.execution_plan)?;
-    let input = read_local_partition(&fs, &command.partition_path).await?;
-
-    let output = quark_compute::execute_task(
-        ExecutionTask {
-            job_id: command.job_id.clone(),
-            task_id: command.task_id.clone(),
-            partition_index: command.partition_index,
-            partition_path: command.partition_path.clone(),
-            plan,
-        },
-        &input,
+) -> anyhow::Result<ExecutedCommand> {
+    let physical_plan = decode_physical_task_plan(&command.execution_plan)?;
+    let input = physical_input(
+        &fs,
+        &coordinator_addr,
+        worker_id,
+        &physical_plan.kind,
+        command,
     )
     .await?;
+    let stage_id = physical_plan.stage_id;
+    let outputs = quark_compute::execute_physical_task(physical_plan, input).await?;
 
     let mut writer = BlockWriter::new(
         BlockWriterConfig::default().with_coordinator(coordinator_addr),
         ClientIdentity::new_worker(worker_id),
     )
     .await?;
-    let size = output.bytes.len() as u64;
-    writer
-        .upload_data(Bytes::from(output.bytes), output.path)
-        .await?;
+    let mut size_bytes = 0;
+    let mut shuffle_artifacts = Vec::new();
+    for output in outputs {
+        let output_size = output.bytes.len() as u64;
+        let path = output.path.clone();
+        writer.upload_data(Bytes::from(output.bytes), &path).await?;
+        size_bytes += output_size;
 
-    Ok(size)
+        if matches!(output.format, quark_compute::TaskOutputFormat::JsonLines)
+            && path.contains("/shuffle/")
+        {
+            shuffle_artifacts.push(proto::ShuffleArtifact {
+                stage_id,
+                partition_index: command.partition_index,
+                path,
+                size_bytes: output_size,
+            });
+        }
+    }
+
+    Ok(ExecutedCommand {
+        size_bytes,
+        shuffle_artifacts,
+    })
+}
+
+#[derive(Debug)]
+struct ExecutedCommand {
+    size_bytes: u64,
+    shuffle_artifacts: Vec<proto::ShuffleArtifact>,
+}
+
+async fn physical_input(
+    fs: &Operator,
+    coordinator_addr: &str,
+    worker_id: u64,
+    kind: &PhysicalTaskKind,
+    command: &proto::ExecuteTaskCommand,
+) -> anyhow::Result<PhysicalTaskInput> {
+    match kind {
+        PhysicalTaskKind::ScanWrite { .. } | PhysicalTaskKind::PartialAggregate { .. } => {
+            Ok(PhysicalTaskInput {
+                source: read_local_partition(fs, &command.partition_path).await?,
+                shuffle_inputs: Vec::new(),
+            })
+        }
+        PhysicalTaskKind::FinalAggregate { inputs, .. } => {
+            let mut reader = BlockReader::new(
+                coordinator_addr.to_string(),
+                ClientIdentity::new_worker(worker_id),
+            )
+            .await?;
+            let mut shuffle_inputs = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                shuffle_inputs.push(reader.read_to_bytes(&input.path).await?);
+            }
+            Ok(PhysicalTaskInput {
+                source: Vec::new(),
+                shuffle_inputs,
+            })
+        }
+    }
 }
 
 async fn read_local_partition(fs: &Operator, partition_path: &str) -> anyhow::Result<Vec<u8>> {

@@ -113,6 +113,46 @@ async fn derives_structured_json_lines_schema_and_csv_save_plan() {
 }
 
 #[tokio::test]
+async fn derives_aggregate_schema_and_save_plan() {
+    let ctx = local_context();
+
+    let job = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .aggregate(
+            [col("region")],
+            [
+                count().alias("request_count"),
+                sum(col("status")).alias("status_sum"),
+                min(col("status")).alias("min_status"),
+                max(col("status")).alias("max_status"),
+                avg(col("status")).alias("avg_status"),
+            ],
+        )
+        .unwrap()
+        .save_plan("qfs://out/status-by-region", OutputFormat::JsonLines)
+        .unwrap();
+
+    assert!(matches!(job.input, LogicalPlan::Aggregate { .. }));
+    assert_eq!(job.input_schema.fields().len(), 6);
+    assert_eq!(
+        job.input_schema.field("region").unwrap().data_type,
+        DataType::Utf8
+    );
+    assert_eq!(
+        job.input_schema.field("request_count").unwrap().data_type,
+        DataType::Int64
+    );
+    assert_eq!(
+        job.input_schema.field("status_sum").unwrap().data_type,
+        DataType::Int64
+    );
+    assert_eq!(
+        job.input_schema.field("avg_status").unwrap().data_type,
+        DataType::Float64
+    );
+}
+
+#[tokio::test]
 async fn rejects_filter_on_unknown_column_before_coordinator_call() {
     let ctx = local_context();
 

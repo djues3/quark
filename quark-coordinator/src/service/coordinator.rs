@@ -517,7 +517,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                             analysis.handle_task_status(update);
                         }
                         Some(proto::worker_to_coordinator::Message::TaskResult(result)) => {
-                            analysis.handle_task_result(result);
+                            analysis.handle_task_result(result).await;
                         }
                         Some(proto::worker_to_coordinator::Message::BlockUpdate(update)) => {
                             if let Err(unknown) =

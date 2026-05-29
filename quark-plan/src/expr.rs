@@ -106,6 +106,42 @@ pub fn count_if(predicate: impl Into<Expr>) -> AggregateExpr {
     }
 }
 
+#[must_use]
+pub fn sum(expr: impl Into<Expr>) -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::Sum,
+        args: vec![expr.into()],
+        alias: None,
+    }
+}
+
+#[must_use]
+pub fn min(expr: impl Into<Expr>) -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::Min,
+        args: vec![expr.into()],
+        alias: None,
+    }
+}
+
+#[must_use]
+pub fn max(expr: impl Into<Expr>) -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::Max,
+        args: vec![expr.into()],
+        alias: None,
+    }
+}
+
+#[must_use]
+pub fn avg(expr: impl Into<Expr>) -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::Avg,
+        args: vec![expr.into()],
+        alias: None,
+    }
+}
+
 impl Expr {
     #[must_use]
     pub fn alias(self, alias: impl Into<String>) -> Self {

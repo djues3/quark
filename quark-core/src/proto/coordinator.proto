@@ -291,6 +291,14 @@ message TaskResult {
   string task_id = 1;
   bytes result_data = 2;
   uint64 result_size_bytes = 3;
+  repeated ShuffleArtifact shuffle_artifacts = 4;
+}
+
+message ShuffleArtifact {
+  uint32 stage_id = 1;
+  uint32 partition_index = 2;
+  string path = 3;
+  uint64 size_bytes = 4;
 }
 
 message CoordinatorToWorker {
@@ -305,7 +313,7 @@ message CoordinatorToWorker {
 message ExecuteTaskCommand {
   string task_id = 1;
   string job_id = 2;
-  bytes execution_plan = 3; // quark-plan encoded JobPlan
+  bytes execution_plan = 3; // quark-plan encoded physical task plan
   uint32 partition_index = 4;
   string partition_path = 5;
 }

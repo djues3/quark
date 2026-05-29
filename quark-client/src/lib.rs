@@ -27,6 +27,6 @@ pub mod prelude {
     pub use crate::{Dataset, JobSubmission, QuarkContext, Result};
     pub use quark_plan::{
         AggregateExpr, AggregateFunction, CsvOptions, DataType, Expr, Field, JobPlan, Literal,
-        LogicalPlan, OutputFormat, Schema, Sink, col, count, count_if, lit,
+        LogicalPlan, OutputFormat, Schema, Sink, avg, col, count, count_if, lit, max, min, sum,
     };
 }

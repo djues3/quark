@@ -80,6 +80,14 @@ impl BlockReader {
         Ok(total_bytes)
     }
 
+    /// Download a file into memory.
+    #[instrument(skip(self))]
+    pub async fn read_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.download_file(remote_path, &mut bytes).await?;
+        Ok(bytes)
+    }
+
     /// Download a single block from a worker to a writer.
     async fn download_block_to_writer<W>(
         &mut self,

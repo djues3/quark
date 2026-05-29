@@ -1,0 +1,424 @@
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+
+use quark_plan::{AggregateExpr, AggregateFunction, Expr};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ComputeError, Result};
+use crate::expr::{compare_values, eval_expr, expr_output_name};
+use crate::row::Row;
+use crate::types::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GroupKey(Vec<ValueKey>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ValueKey {
+    Null,
+    Utf8(String),
+    Int64(i64),
+    Float64(u64),
+    Boolean(bool),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ShuffleRecord {
+    keys: Vec<Value>,
+    states: Vec<AggregateState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+enum AggregateState {
+    Count { count: i64 },
+    CountIf { count: i64 },
+    Sum { value: Value },
+    Min { value: Value },
+    Max { value: Value },
+    Avg { sum: f64, count: i64 },
+}
+
+#[derive(Clone, Debug)]
+enum AggregateAccumulator {
+    Count(i64),
+    CountIf(i64),
+    Sum(Value),
+    Min(Value),
+    Max(Value),
+    Avg { sum: f64, count: i64 },
+}
+
+pub(crate) fn partial_aggregate(
+    rows: &[Row],
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+) -> Result<Vec<ShuffleRecord>> {
+    let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggregateAccumulator>)> = HashMap::new();
+
+    for row in rows {
+        let key_values = group_exprs
+            .iter()
+            .map(|expr| eval_expr(expr, row))
+            .collect::<Result<Vec<_>>>()?;
+        let key = group_key(&key_values);
+        let (_, accumulators) = groups.entry(key).or_insert_with(|| {
+            (
+                key_values.clone(),
+                aggr_exprs.iter().map(new_accumulator).collect(),
+            )
+        });
+
+        for (accumulator, aggr_expr) in accumulators.iter_mut().zip(aggr_exprs) {
+            accumulator.update(row, aggr_expr)?;
+        }
+    }
+
+    if rows.is_empty() && group_exprs.is_empty() {
+        groups.insert(
+            GroupKey(Vec::new()),
+            (Vec::new(), aggr_exprs.iter().map(new_accumulator).collect()),
+        );
+    }
+
+    groups
+        .into_values()
+        .map(|(keys, accumulators)| {
+            Ok(ShuffleRecord {
+                keys,
+                states: accumulators
+                    .into_iter()
+                    .map(|accumulator| accumulator.state())
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn final_aggregate(
+    inputs: &[Vec<u8>],
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+) -> Result<Vec<Row>> {
+    let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggregateAccumulator>)> = HashMap::new();
+
+    for input in inputs {
+        for record in deserialize_shuffle_records(input)? {
+            let key = group_key(&record.keys);
+            let (_, accumulators) = groups.entry(key).or_insert_with(|| {
+                (
+                    record.keys.clone(),
+                    aggr_exprs.iter().map(new_accumulator).collect(),
+                )
+            });
+
+            for (accumulator, state) in accumulators.iter_mut().zip(record.states) {
+                accumulator.merge(state)?;
+            }
+        }
+    }
+
+    if inputs.is_empty() && group_exprs.is_empty() {
+        groups.insert(
+            GroupKey(Vec::new()),
+            (Vec::new(), aggr_exprs.iter().map(new_accumulator).collect()),
+        );
+    }
+
+    groups
+        .into_values()
+        .map(|(keys, accumulators)| aggregate_row(keys, accumulators, group_exprs, aggr_exprs))
+        .collect()
+}
+
+fn new_accumulator(aggr_expr: &AggregateExpr) -> AggregateAccumulator {
+    match aggr_expr.function {
+        AggregateFunction::Count => AggregateAccumulator::Count(0),
+        AggregateFunction::CountIf => AggregateAccumulator::CountIf(0),
+        AggregateFunction::Sum => AggregateAccumulator::Sum(Value::Null),
+        AggregateFunction::Min => AggregateAccumulator::Min(Value::Null),
+        AggregateFunction::Max => AggregateAccumulator::Max(Value::Null),
+        AggregateFunction::Avg => AggregateAccumulator::Avg { sum: 0.0, count: 0 },
+        AggregateFunction::Median => AggregateAccumulator::Count(0),
+    }
+}
+
+impl AggregateAccumulator {
+    fn update(&mut self, row: &Row, aggr_expr: &AggregateExpr) -> Result<()> {
+        match aggr_expr.function {
+            AggregateFunction::Count => match aggr_expr.args.as_slice() {
+                [] => {
+                    if let Self::Count(count) = self {
+                        *count += 1;
+                    }
+                    Ok(())
+                }
+                [expr] => {
+                    if eval_expr(expr, row)? != Value::Null
+                        && let Self::Count(count) = self
+                    {
+                        *count += 1;
+                    }
+                    Ok(())
+                }
+                _ => Err(ComputeError::InvalidExpression(
+                    "Count expects zero or one argument".to_string(),
+                )),
+            },
+            AggregateFunction::CountIf => {
+                let Some(expr) = aggr_expr.args.first() else {
+                    return Err(ComputeError::InvalidExpression(
+                        "CountIf expects one predicate".to_string(),
+                    ));
+                };
+                if eval_expr(expr, row)? == Value::Boolean(true)
+                    && let Self::CountIf(count) = self
+                {
+                    *count += 1;
+                }
+                Ok(())
+            }
+            AggregateFunction::Sum => self.update_sum(eval_required_arg(row, aggr_expr)?),
+            AggregateFunction::Min => self.update_min(eval_required_arg(row, aggr_expr)?),
+            AggregateFunction::Max => self.update_max(eval_required_arg(row, aggr_expr)?),
+            AggregateFunction::Avg => self.update_avg(eval_required_arg(row, aggr_expr)?),
+            AggregateFunction::Median => Err(ComputeError::UnsupportedPlan(
+                "Median aggregation is not supported by hash aggregation".to_string(),
+            )),
+        }
+    }
+
+    fn update_sum(&mut self, value: Value) -> Result<()> {
+        if value == Value::Null {
+            return Ok(());
+        }
+        let Self::Sum(current) = self else {
+            return Ok(());
+        };
+        *current = match (&current, value) {
+            (Value::Null, Value::Int64(value)) => Value::Int64(value),
+            (Value::Null, Value::Float64(value)) => Value::Float64(value),
+            (Value::Int64(current), Value::Int64(value)) => Value::Int64(current + value),
+            (Value::Int64(current), Value::Float64(value)) => {
+                Value::Float64(*current as f64 + value)
+            }
+            (Value::Float64(current), Value::Int64(value)) => {
+                Value::Float64(*current + value as f64)
+            }
+            (Value::Float64(current), Value::Float64(value)) => Value::Float64(*current + value),
+            (_, other) => {
+                return Err(ComputeError::InvalidExpression(format!(
+                    "Sum expects numeric values, got {other:?}"
+                )));
+            }
+        };
+        Ok(())
+    }
+
+    fn update_min(&mut self, value: Value) -> Result<()> {
+        if value == Value::Null {
+            return Ok(());
+        }
+        let Self::Min(current) = self else {
+            return Ok(());
+        };
+        if current == &Value::Null || compare_values(&value, current)?.is_lt() {
+            *current = value;
+        }
+        Ok(())
+    }
+
+    fn update_max(&mut self, value: Value) -> Result<()> {
+        if value == Value::Null {
+            return Ok(());
+        }
+        let Self::Max(current) = self else {
+            return Ok(());
+        };
+        if current == &Value::Null || compare_values(&value, current)?.is_gt() {
+            *current = value;
+        }
+        Ok(())
+    }
+
+    fn update_avg(&mut self, value: Value) -> Result<()> {
+        if value == Value::Null {
+            return Ok(());
+        }
+        let Self::Avg { sum, count } = self else {
+            return Ok(());
+        };
+        match value {
+            Value::Int64(value) => {
+                *sum += value as f64;
+                *count += 1;
+            }
+            Value::Float64(value) => {
+                *sum += value;
+                *count += 1;
+            }
+            other => {
+                return Err(ComputeError::InvalidExpression(format!(
+                    "Avg expects numeric values, got {other:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, state: AggregateState) -> Result<()> {
+        match state {
+            AggregateState::Count { count: delta } => {
+                let Self::Count(count) = self else {
+                    return Err(ComputeError::InvalidExpression(
+                        "count state does not match accumulator".to_string(),
+                    ));
+                };
+                *count += delta;
+                Ok(())
+            }
+            AggregateState::CountIf { count: delta } => {
+                let Self::CountIf(count) = self else {
+                    return Err(ComputeError::InvalidExpression(
+                        "count_if state does not match accumulator".to_string(),
+                    ));
+                };
+                *count += delta;
+                Ok(())
+            }
+            AggregateState::Sum { value } => self.update_sum(value),
+            AggregateState::Min { value } => self.update_min(value),
+            AggregateState::Max { value } => self.update_max(value),
+            AggregateState::Avg {
+                sum: delta,
+                count: n,
+            } => {
+                let Self::Avg { sum, count } = self else {
+                    return Err(ComputeError::InvalidExpression(
+                        "avg state does not match accumulator".to_string(),
+                    ));
+                };
+                *sum += delta;
+                *count += n;
+                Ok(())
+            }
+        }
+    }
+
+    fn state(self) -> Result<AggregateState> {
+        Ok(match self {
+            Self::Count(count) => AggregateState::Count { count },
+            Self::CountIf(count) => AggregateState::CountIf { count },
+            Self::Sum(value) => AggregateState::Sum { value },
+            Self::Min(value) => AggregateState::Min { value },
+            Self::Max(value) => AggregateState::Max { value },
+            Self::Avg { sum, count } => AggregateState::Avg { sum, count },
+        })
+    }
+
+    fn final_value(self) -> Result<Value> {
+        Ok(match self {
+            Self::Count(count) | Self::CountIf(count) => Value::Int64(count),
+            Self::Sum(value) | Self::Min(value) | Self::Max(value) => value,
+            Self::Avg { sum, count } => {
+                if count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(sum / count as f64)
+                }
+            }
+        })
+    }
+}
+
+fn eval_required_arg(row: &Row, aggr_expr: &AggregateExpr) -> Result<Value> {
+    let Some(expr) = aggr_expr.args.first() else {
+        return Err(ComputeError::InvalidExpression(format!(
+            "{:?} expects one argument",
+            aggr_expr.function
+        )));
+    };
+    eval_expr(expr, row)
+}
+
+fn aggregate_row(
+    keys: Vec<Value>,
+    accumulators: Vec<AggregateAccumulator>,
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+) -> Result<Row> {
+    let mut row = Row::new();
+    for (expr, value) in group_exprs.iter().zip(keys) {
+        row.insert(expr_output_name(expr)?, value);
+    }
+    for (aggr_expr, accumulator) in aggr_exprs.iter().zip(accumulators) {
+        row.insert(aggregate_output_name(aggr_expr), accumulator.final_value()?);
+    }
+    Ok(row)
+}
+
+fn aggregate_output_name(aggr_expr: &AggregateExpr) -> String {
+    aggr_expr.alias.clone().unwrap_or_else(|| {
+        let name = match aggr_expr.function {
+            AggregateFunction::Count => "count",
+            AggregateFunction::CountIf => "count_if",
+            AggregateFunction::Sum => "sum",
+            AggregateFunction::Min => "min",
+            AggregateFunction::Max => "max",
+            AggregateFunction::Avg => "avg",
+            AggregateFunction::Median => "median",
+        };
+        name.to_string()
+    })
+}
+
+fn group_key(values: &[Value]) -> GroupKey {
+    GroupKey(values.iter().map(value_key).collect())
+}
+
+fn value_key(value: &Value) -> ValueKey {
+    match value {
+        Value::Null => ValueKey::Null,
+        Value::Utf8(value) => ValueKey::Utf8(value.clone()),
+        Value::Int64(value) => ValueKey::Int64(*value),
+        Value::Float64(value) => ValueKey::Float64(value.to_bits()),
+        Value::Boolean(value) => ValueKey::Boolean(*value),
+    }
+}
+
+pub(crate) fn partition_shuffle_records(
+    records: Vec<ShuffleRecord>,
+    partition_count: u32,
+) -> Result<Vec<Vec<ShuffleRecord>>> {
+    if partition_count == 0 {
+        return Err(ComputeError::InvalidExpression(
+            "shuffle partition count must be greater than zero".to_string(),
+        ));
+    }
+
+    let mut partitions = (0..partition_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for record in records {
+        let mut hasher = DefaultHasher::new();
+        group_key(&record.keys).hash(&mut hasher);
+        let partition = (hasher.finish() % u64::from(partition_count)) as usize;
+        partitions[partition].push(record);
+    }
+    Ok(partitions)
+}
+
+pub(crate) fn serialize_shuffle_records(records: &[ShuffleRecord]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut output, record)?;
+        output.push(b'\n');
+    }
+    Ok(output)
+}
+
+fn deserialize_shuffle_records(input: &[u8]) -> Result<Vec<ShuffleRecord>> {
+    let text = std::str::from_utf8(input).map_err(|error| {
+        ComputeError::InvalidStructuredInput(format!("shuffle input is not valid UTF-8: {error}"))
+    })?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(ComputeError::from))
+        .collect()
+}

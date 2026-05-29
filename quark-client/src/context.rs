@@ -3,8 +3,8 @@
 use crate::{ClientIdentity, CoordinatorClient};
 use quark_core::proto::AnalysisJobStatus;
 use quark_plan::{
-    CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink, line_schema,
-    project_schema, validate_predicate, with_column_schema,
+    AggregateExpr, CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink,
+    aggregate_schema, line_schema, project_schema, validate_predicate, with_column_schema,
 };
 
 #[derive(Clone, Debug)]
@@ -162,6 +162,26 @@ impl Dataset {
                 input: Box::new(self.plan),
                 name,
                 expr,
+            },
+            schema,
+        })
+    }
+
+    pub fn aggregate(
+        self,
+        group_exprs: impl IntoIterator<Item = Expr>,
+        aggr_exprs: impl IntoIterator<Item = AggregateExpr>,
+    ) -> crate::Result<Self> {
+        let group_exprs = group_exprs.into_iter().collect::<Vec<_>>();
+        let aggr_exprs = aggr_exprs.into_iter().collect::<Vec<_>>();
+        let schema = aggregate_schema(&self.schema, &group_exprs, &aggr_exprs)?;
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Aggregate {
+                input: Box::new(self.plan),
+                group_exprs,
+                aggr_exprs,
             },
             schema,
         })
