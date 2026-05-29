@@ -1,0 +1,363 @@
+use std::ops::{Add, Div, Mul, Sub};
+
+use serde::{Deserialize, Serialize};
+
+use crate::DataType;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum Literal {
+    Null,
+    Utf8(String),
+    Int64(i64),
+    Float64(f64),
+    Boolean(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum UnaryOp {
+    Not,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum BinaryOp {
+    Eq,
+    NotEq,
+    Gt,
+    GtEq,
+    Lt,
+    LtEq,
+    And,
+    Or,
+    Contains,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum Expr {
+    Column(String),
+    Literal(Literal),
+    Alias {
+        expr: Box<Expr>,
+        alias: String,
+    },
+    Cast {
+        expr: Box<Expr>,
+        data_type: DataType,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum AggregateFunction {
+    Count,
+    CountIf,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Median,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct AggregateExpr {
+    pub function: AggregateFunction,
+    pub args: Vec<Expr>,
+    pub alias: Option<String>,
+}
+
+#[must_use]
+pub fn col(name: impl Into<String>) -> Expr {
+    Expr::Column(name.into())
+}
+
+#[must_use]
+pub fn lit(value: impl Into<Literal>) -> Expr {
+    Expr::Literal(value.into())
+}
+
+#[must_use]
+pub fn count() -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::Count,
+        args: Vec::new(),
+        alias: None,
+    }
+}
+
+#[must_use]
+pub fn count_if(predicate: impl Into<Expr>) -> AggregateExpr {
+    AggregateExpr {
+        function: AggregateFunction::CountIf,
+        args: vec![predicate.into()],
+        alias: None,
+    }
+}
+
+impl Expr {
+    #[must_use]
+    pub fn alias(self, alias: impl Into<String>) -> Self {
+        Self::Alias {
+            expr: Box::new(self),
+            alias: alias.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn cast(self, data_type: DataType) -> Self {
+        Self::Cast {
+            expr: Box::new(self),
+            data_type,
+        }
+    }
+
+    #[must_use]
+    pub fn eq(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::Eq, rhs)
+    }
+
+    #[must_use]
+    pub fn not_eq(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::NotEq, rhs)
+    }
+
+    #[must_use]
+    pub fn gt(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::Gt, rhs)
+    }
+
+    #[must_use]
+    pub fn gt_eq(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::GtEq, rhs)
+    }
+
+    #[must_use]
+    pub fn lt(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::Lt, rhs)
+    }
+
+    #[must_use]
+    pub fn lt_eq(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::LtEq, rhs)
+    }
+
+    #[must_use]
+    pub fn and(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::And, rhs)
+    }
+
+    #[must_use]
+    pub fn or(self, rhs: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::Or, rhs)
+    }
+
+    #[must_use]
+    pub fn not(self) -> Self {
+        Self::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(self),
+        }
+    }
+
+    #[must_use]
+    pub fn is_null(self) -> Self {
+        Self::Unary {
+            op: UnaryOp::IsNull,
+            expr: Box::new(self),
+        }
+    }
+
+    #[must_use]
+    pub fn is_not_null(self) -> Self {
+        Self::Unary {
+            op: UnaryOp::IsNotNull,
+            expr: Box::new(self),
+        }
+    }
+
+    #[must_use]
+    pub fn contains(self, needle: impl Into<Expr>) -> Self {
+        self.binary(BinaryOp::Contains, needle)
+    }
+
+    fn binary(self, op: BinaryOp, rhs: impl Into<Expr>) -> Self {
+        Self::Binary {
+            op,
+            left: Box::new(self),
+            right: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl AggregateExpr {
+    #[must_use]
+    pub fn alias(self, alias: impl Into<String>) -> Self {
+        Self {
+            alias: Some(alias.into()),
+            ..self
+        }
+    }
+}
+
+impl From<Literal> for Expr {
+    fn from(value: Literal) -> Self {
+        lit(value)
+    }
+}
+
+impl From<&str> for Literal {
+    fn from(value: &str) -> Self {
+        Self::Utf8(value.to_string())
+    }
+}
+
+impl From<String> for Literal {
+    fn from(value: String) -> Self {
+        Self::Utf8(value)
+    }
+}
+
+impl From<i64> for Literal {
+    fn from(value: i64) -> Self {
+        Self::Int64(value)
+    }
+}
+
+impl From<i32> for Literal {
+    fn from(value: i32) -> Self {
+        Self::Int64(i64::from(value))
+    }
+}
+
+impl From<f64> for Literal {
+    fn from(value: f64) -> Self {
+        Self::Float64(value)
+    }
+}
+
+impl From<f32> for Literal {
+    fn from(value: f32) -> Self {
+        Self::Float64(f64::from(value))
+    }
+}
+
+impl From<bool> for Literal {
+    fn from(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+}
+
+impl Add for Expr {
+    type Output = Expr;
+
+    fn add(self, rhs: Expr) -> Self::Output {
+        self.binary(BinaryOp::Add, rhs)
+    }
+}
+
+impl Sub for Expr {
+    type Output = Expr;
+
+    fn sub(self, rhs: Expr) -> Self::Output {
+        self.binary(BinaryOp::Subtract, rhs)
+    }
+}
+
+impl Mul for Expr {
+    type Output = Expr;
+
+    fn mul(self, rhs: Expr) -> Self::Output {
+        self.binary(BinaryOp::Multiply, rhs)
+    }
+}
+
+impl Div for Expr {
+    type Output = Expr;
+
+    fn div(self, rhs: Expr) -> Self::Output {
+        self.binary(BinaryOp::Divide, rhs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_conversions_use_expected_variants() {
+        assert_eq!(Literal::from("error"), Literal::Utf8("error".to_string()));
+        assert_eq!(
+            Literal::from(String::from("line")),
+            Literal::Utf8("line".to_string())
+        );
+        assert_eq!(Literal::from(42_i32), Literal::Int64(42));
+        assert_eq!(Literal::from(42_i64), Literal::Int64(42));
+        assert_eq!(Literal::from(1.5_f32), Literal::Float64(1.5));
+        assert_eq!(Literal::from(1.5_f64), Literal::Float64(1.5));
+        assert_eq!(Literal::from(true), Literal::Boolean(true));
+    }
+
+    #[test]
+    fn expression_builders_create_compact_operator_nodes() {
+        let expr = col("line")
+            .contains(lit("ERROR"))
+            .and(col("status").gt_eq(lit(500_i32)))
+            .not();
+
+        assert_eq!(
+            expr,
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(Expr::Binary {
+                        op: BinaryOp::Contains,
+                        left: Box::new(Expr::Column("line".to_string())),
+                        right: Box::new(Expr::Literal(Literal::Utf8("ERROR".to_string()))),
+                    }),
+                    right: Box::new(Expr::Binary {
+                        op: BinaryOp::GtEq,
+                        left: Box::new(Expr::Column("status".to_string())),
+                        right: Box::new(Expr::Literal(Literal::Int64(500))),
+                    }),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn aliases_casts_arithmetic_and_aggregates_have_expected_shapes() {
+        let projected = (col("bytes") + lit(10_i32))
+            .cast(DataType::Float64)
+            .alias("adjusted_bytes");
+        let aggregate = count_if(col("line").contains(lit("ERROR"))).alias("errors");
+
+        assert!(matches!(projected, Expr::Alias { .. }));
+        assert_eq!(aggregate.function, AggregateFunction::CountIf);
+        assert_eq!(aggregate.alias, Some("errors".to_string()));
+    }
+
+    #[test]
+    fn datafusion_style_comparison_names_are_available() {
+        assert_eq!(
+            col("a").lt_eq(lit(10_i32)),
+            col("a").binary(BinaryOp::LtEq, lit(10_i32))
+        );
+        assert_eq!(
+            col("a").gt_eq(lit(10_i32)),
+            col("a").binary(BinaryOp::GtEq, lit(10_i32))
+        );
+    }
+}

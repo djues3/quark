@@ -45,6 +45,12 @@ pub enum ClientError {
     InvalidArgument(String),
 }
 
+impl From<quark_plan::PlanError> for ClientError {
+    fn from(error: quark_plan::PlanError) -> Self {
+        ClientError::InvalidArgument(error.to_string())
+    }
+}
+
 impl ClientError {
     /// Returns true if this error is retryable.
     #[must_use]

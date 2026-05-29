@@ -1,0 +1,177 @@
+//! Local analysis context and dataset plan builders.
+
+use crate::{ClientIdentity, CoordinatorClient};
+use quark_plan::{
+    CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink, line_schema,
+    project_schema, validate_predicate, with_column_schema,
+};
+
+#[derive(Clone, Debug)]
+pub struct QuarkContext {
+    coordinator: CoordinatorClient,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dataset {
+    ctx: QuarkContext,
+    plan: LogicalPlan,
+    schema: Schema,
+}
+
+impl QuarkContext {
+    pub async fn connect(addr: impl Into<String>) -> crate::Result<Self> {
+        Self::connect_with_identity(addr, ClientIdentity::new_random_client()).await
+    }
+
+    pub async fn connect_with_identity(
+        addr: impl Into<String>,
+        identity: ClientIdentity,
+    ) -> crate::Result<Self> {
+        CoordinatorClient::connect(addr, identity)
+            .await
+            .map(Self::from_coordinator)
+    }
+
+    #[must_use]
+    pub fn from_coordinator(coordinator: CoordinatorClient) -> Self {
+        Self { coordinator }
+    }
+
+    #[must_use]
+    pub fn coordinator(&self) -> &CoordinatorClient {
+        &self.coordinator
+    }
+
+    #[must_use]
+    pub fn text_file(&self, path: impl Into<String>) -> Dataset {
+        Dataset::new(
+            self.clone(),
+            LogicalPlan::TextFile { path: path.into() },
+            Schema::empty(),
+        )
+    }
+
+    #[must_use]
+    pub fn csv(&self, path: impl Into<String>, schema: Schema) -> Dataset {
+        self.csv_with_options(path, schema, CsvOptions::default())
+    }
+
+    #[must_use]
+    pub fn csv_with_options(
+        &self,
+        path: impl Into<String>,
+        schema: Schema,
+        options: CsvOptions,
+    ) -> Dataset {
+        Dataset::new(
+            self.clone(),
+            LogicalPlan::Csv {
+                path: path.into(),
+                schema: schema.clone(),
+                options,
+            },
+            schema,
+        )
+    }
+
+    #[must_use]
+    pub fn json_lines(&self, path: impl Into<String>, schema: Schema) -> Dataset {
+        Dataset::new(
+            self.clone(),
+            LogicalPlan::JsonLines {
+                path: path.into(),
+                schema: schema.clone(),
+            },
+            schema,
+        )
+    }
+}
+
+impl Dataset {
+    fn new(ctx: QuarkContext, plan: LogicalPlan, schema: Schema) -> Self {
+        Self { ctx, plan, schema }
+    }
+
+    #[must_use]
+    pub fn plan(&self) -> &LogicalPlan {
+        &self.plan
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub fn lines(self) -> crate::Result<Self> {
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Lines {
+                input: Box::new(self.plan),
+            },
+            schema: line_schema(),
+        })
+    }
+
+    pub fn filter(self, predicate: impl Into<Expr>) -> crate::Result<Self> {
+        let predicate = predicate.into();
+        validate_predicate(&self.schema, &predicate)?;
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Filter {
+                input: Box::new(self.plan),
+                predicate,
+            },
+            schema: self.schema,
+        })
+    }
+
+    pub fn select(self, exprs: impl IntoIterator<Item = Expr>) -> crate::Result<Self> {
+        let exprs = exprs.into_iter().collect::<Vec<_>>();
+        let schema = project_schema(&self.schema, &exprs)?;
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Project {
+                input: Box::new(self.plan),
+                exprs,
+            },
+            schema,
+        })
+    }
+
+    pub fn with_column(
+        self,
+        name: impl Into<String>,
+        expr: impl Into<Expr>,
+    ) -> crate::Result<Self> {
+        let name = name.into();
+        let expr = expr.into();
+        let schema = with_column_schema(&self.schema, &name, &expr)?;
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::WithColumn {
+                input: Box::new(self.plan),
+                name,
+                expr,
+            },
+            schema,
+        })
+    }
+
+    pub fn save_plan(
+        self,
+        path: impl Into<String>,
+        format: OutputFormat,
+    ) -> crate::Result<JobPlan> {
+        Ok(JobPlan {
+            input: self.plan,
+            input_schema: self.schema,
+            sink: Sink::Save {
+                path: path.into(),
+                format,
+            },
+        })
+    }
+}

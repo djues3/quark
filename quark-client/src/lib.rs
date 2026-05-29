@@ -7,6 +7,7 @@
 //!
 //! Used by both the CLI and workers (during shuffle operations).
 
+mod context;
 mod coordinator;
 mod error;
 mod identity;
@@ -14,9 +15,18 @@ mod reader;
 mod worker;
 mod writer;
 
+pub use context::{Dataset, QuarkContext};
 pub use coordinator::CoordinatorClient;
 pub use error::{ClientError, Result};
 pub use identity::ClientIdentity;
 pub use reader::BlockReader;
 pub use worker::WorkerClient;
 pub use writer::{BlockWriter, BlockWriterConfig};
+
+pub mod prelude {
+    pub use crate::{Dataset, QuarkContext, Result};
+    pub use quark_plan::{
+        AggregateExpr, AggregateFunction, CsvOptions, DataType, Expr, Field, JobPlan, Literal,
+        LogicalPlan, OutputFormat, Schema, Sink, col, count, count_if, lit,
+    };
+}

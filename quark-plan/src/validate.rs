@@ -1,0 +1,415 @@
+use crate::{
+    AggregateExpr, AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, Schema, UnaryOp,
+};
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum PlanError {
+    #[error("duplicate field `{0}`")]
+    DuplicateField(String),
+
+    #[error("unknown column `{0}`")]
+    UnknownColumn(String),
+
+    #[error("expected expression type {expected:?}, got {actual:?}")]
+    TypeMismatch {
+        expected: DataType,
+        actual: DataType,
+    },
+
+    #[error("predicate must be Boolean, got {0:?}")]
+    NonBooleanPredicate(DataType),
+
+    #[error("expression cannot produce an output field name")]
+    MissingOutputName,
+
+    #[error("invalid operation {op:?} for left={left:?}, right={right:?}")]
+    InvalidBinaryOp {
+        op: BinaryOp,
+        left: DataType,
+        right: DataType,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, PlanError>;
+
+#[must_use]
+pub fn line_schema() -> Schema {
+    Schema::new([Field::new("line", DataType::Utf8, false)]).expect("line schema is valid")
+}
+
+pub fn infer_expr_type(schema: &Schema, expr: &Expr) -> Result<DataType> {
+    match expr {
+        Expr::Column(name) => schema
+            .field(name)
+            .map(|field| field.data_type.clone())
+            .ok_or_else(|| PlanError::UnknownColumn(name.clone())),
+        Expr::Literal(literal) => Ok(literal_type(literal)),
+        Expr::Alias { expr, .. } => infer_expr_type(schema, expr),
+        Expr::Cast { data_type, .. } => Ok(data_type.clone()),
+        Expr::Unary { op, expr } => infer_unary_type(schema, *op, expr),
+        Expr::Binary { op, left, right } => infer_binary_type(schema, *op, left, right),
+    }
+}
+
+pub fn validate_predicate(schema: &Schema, predicate: &Expr) -> Result<()> {
+    let data_type = infer_expr_type(schema, predicate)?;
+    if data_type == DataType::Boolean {
+        Ok(())
+    } else {
+        Err(PlanError::NonBooleanPredicate(data_type))
+    }
+}
+
+pub fn project_schema(input_schema: &Schema, exprs: &[Expr]) -> Result<Schema> {
+    exprs
+        .iter()
+        .map(|expr| {
+            let data_type = infer_expr_type(input_schema, expr)?;
+            let name = output_name(expr)?;
+            Ok(Field::new(name, data_type, true))
+        })
+        .collect::<Result<Vec<_>>>()
+        .and_then(Schema::new)
+}
+
+pub fn with_column_schema(input_schema: &Schema, name: &str, expr: &Expr) -> Result<Schema> {
+    let data_type = infer_expr_type(input_schema, expr)?;
+    let mut fields = input_schema.fields().to_vec();
+    let field = Field::new(name, data_type, true);
+
+    if let Some(existing) = fields.iter_mut().find(|field| field.name == name) {
+        *existing = field;
+    } else {
+        fields.push(field);
+    }
+
+    Schema::new(fields)
+}
+
+pub fn aggregate_schema(
+    input_schema: &Schema,
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+) -> Result<Schema> {
+    let mut fields = group_exprs
+        .iter()
+        .map(|expr| {
+            let data_type = infer_expr_type(input_schema, expr)?;
+            let name = output_name(expr)?;
+            Ok(Field::new(name, data_type, true))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for aggr_expr in aggr_exprs {
+        validate_aggregate_expr(input_schema, aggr_expr)?;
+        fields.push(Field::new(
+            aggregate_name(aggr_expr)?,
+            aggregate_type(input_schema, aggr_expr)?,
+            true,
+        ));
+    }
+
+    Schema::new(fields)
+}
+
+fn infer_unary_type(schema: &Schema, op: UnaryOp, expr: &Expr) -> Result<DataType> {
+    let data_type = infer_expr_type(schema, expr)?;
+
+    match op {
+        UnaryOp::Not => expect_type(DataType::Boolean, data_type).map(|()| DataType::Boolean),
+        UnaryOp::IsNull | UnaryOp::IsNotNull => Ok(DataType::Boolean),
+    }
+}
+
+fn infer_binary_type(schema: &Schema, op: BinaryOp, left: &Expr, right: &Expr) -> Result<DataType> {
+    let left_type = infer_expr_type(schema, left)?;
+    let right_type = infer_expr_type(schema, right)?;
+
+    match op {
+        BinaryOp::And | BinaryOp::Or => {
+            if left_type == DataType::Boolean && right_type == DataType::Boolean {
+                Ok(DataType::Boolean)
+            } else {
+                Err(invalid_binary_op(op, left_type, right_type))
+            }
+        }
+        BinaryOp::Contains => {
+            if left_type == DataType::Utf8 && right_type == DataType::Utf8 {
+                Ok(DataType::Boolean)
+            } else {
+                Err(invalid_binary_op(op, left_type, right_type))
+            }
+        }
+        BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
+            if is_numeric(&left_type) && is_numeric(&right_type) {
+                Ok(numeric_result_type(&left_type, &right_type))
+            } else {
+                Err(invalid_binary_op(op, left_type, right_type))
+            }
+        }
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq => {
+            if compatible_comparison(&left_type, &right_type) {
+                Ok(DataType::Boolean)
+            } else {
+                Err(invalid_binary_op(op, left_type, right_type))
+            }
+        }
+    }
+}
+
+fn validate_aggregate_expr(schema: &Schema, expr: &AggregateExpr) -> Result<()> {
+    match expr.function {
+        AggregateFunction::Count => Ok(()),
+        AggregateFunction::CountIf => match expr.args.as_slice() {
+            [predicate] => validate_predicate(schema, predicate),
+            _ => Err(PlanError::MissingOutputName),
+        },
+        AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Median => {
+            validate_single_numeric_aggregate_arg(schema, expr)
+        }
+        AggregateFunction::Min | AggregateFunction::Max => {
+            validate_single_aggregate_arg(schema, expr).map(|_| ())
+        }
+    }
+}
+
+fn validate_single_numeric_aggregate_arg(schema: &Schema, expr: &AggregateExpr) -> Result<()> {
+    let data_type = validate_single_aggregate_arg(schema, expr)?;
+    if is_numeric(&data_type) {
+        Ok(())
+    } else {
+        Err(PlanError::TypeMismatch {
+            expected: DataType::Int64,
+            actual: data_type,
+        })
+    }
+}
+
+fn validate_single_aggregate_arg(schema: &Schema, expr: &AggregateExpr) -> Result<DataType> {
+    match expr.args.as_slice() {
+        [arg] => infer_expr_type(schema, arg),
+        _ => Err(PlanError::MissingOutputName),
+    }
+}
+
+fn aggregate_type(schema: &Schema, expr: &AggregateExpr) -> Result<DataType> {
+    match expr.function {
+        AggregateFunction::Count | AggregateFunction::CountIf => Ok(DataType::Int64),
+        AggregateFunction::Avg | AggregateFunction::Median => Ok(DataType::Float64),
+        AggregateFunction::Sum => validate_single_aggregate_arg(schema, expr),
+        AggregateFunction::Min | AggregateFunction::Max => {
+            validate_single_aggregate_arg(schema, expr)
+        }
+    }
+}
+
+fn aggregate_name(expr: &AggregateExpr) -> Result<String> {
+    expr.alias.clone().ok_or(PlanError::MissingOutputName)
+}
+
+fn output_name(expr: &Expr) -> Result<String> {
+    match expr {
+        Expr::Column(name) => Ok(name.clone()),
+        Expr::Alias { alias, .. } => Ok(alias.clone()),
+        _ => Err(PlanError::MissingOutputName),
+    }
+}
+
+fn literal_type(literal: &Literal) -> DataType {
+    match literal {
+        Literal::Null | Literal::Utf8(_) => DataType::Utf8,
+        Literal::Int64(_) => DataType::Int64,
+        Literal::Float64(_) => DataType::Float64,
+        Literal::Boolean(_) => DataType::Boolean,
+    }
+}
+
+fn expect_type(expected: DataType, actual: DataType) -> Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(PlanError::TypeMismatch { expected, actual })
+    }
+}
+
+fn is_numeric(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Int64 | DataType::Float64)
+}
+
+fn numeric_result_type(left: &DataType, right: &DataType) -> DataType {
+    if *left == DataType::Float64 || *right == DataType::Float64 {
+        DataType::Float64
+    } else {
+        DataType::Int64
+    }
+}
+
+fn compatible_comparison(left: &DataType, right: &DataType) -> bool {
+    left == right || is_numeric(left) && is_numeric(right)
+}
+
+fn invalid_binary_op(op: BinaryOp, left: DataType, right: DataType) -> PlanError {
+    PlanError::InvalidBinaryOp { op, left, right }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{col, count, count_if, lit};
+
+    fn test_schema() -> Schema {
+        Schema::new([
+            Field::new("line", DataType::Utf8, false),
+            Field::new("status", DataType::Int64, false),
+            Field::new("ratio", DataType::Float64, true),
+            Field::new("ok", DataType::Boolean, false),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn line_schema_has_one_non_nullable_utf8_field() {
+        assert_eq!(
+            line_schema(),
+            Schema {
+                fields: vec![Field::new("line", DataType::Utf8, false)]
+            }
+        );
+    }
+
+    #[test]
+    fn infer_expr_type_handles_columns_literals_and_casts() {
+        let schema = test_schema();
+
+        assert_eq!(
+            infer_expr_type(&schema, &col("line")).unwrap(),
+            DataType::Utf8
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &lit(42_i32)).unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &lit(42_i32).cast(DataType::Float64)).unwrap(),
+            DataType::Float64
+        );
+    }
+
+    #[test]
+    fn infer_expr_type_handles_supported_operations() {
+        let schema = test_schema();
+
+        assert_eq!(
+            infer_expr_type(&schema, &col("line").contains(lit("ERROR"))).unwrap(),
+            DataType::Boolean
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &col("status").gt_eq(lit(500_i32))).unwrap(),
+            DataType::Boolean
+        );
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &col("ok").and(col("line").contains(lit("ERROR"))).not(),
+            )
+            .unwrap(),
+            DataType::Boolean
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &(col("status") + col("ratio"))).unwrap(),
+            DataType::Float64
+        );
+    }
+
+    #[test]
+    fn validate_predicate_rejects_non_boolean_expressions() {
+        let error = validate_predicate(&test_schema(), &col("line")).unwrap_err();
+
+        assert_eq!(error, PlanError::NonBooleanPredicate(DataType::Utf8));
+    }
+
+    #[test]
+    fn infer_expr_type_rejects_unknown_columns_and_invalid_ops() {
+        let schema = test_schema();
+
+        assert_eq!(
+            infer_expr_type(&schema, &col("missing")).unwrap_err(),
+            PlanError::UnknownColumn("missing".to_string())
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &col("line").contains(lit(500_i32))).unwrap_err(),
+            PlanError::InvalidBinaryOp {
+                op: BinaryOp::Contains,
+                left: DataType::Utf8,
+                right: DataType::Int64,
+            }
+        );
+    }
+
+    #[test]
+    fn project_schema_derives_field_names_and_rejects_unnamed_computed_expressions() {
+        let schema = project_schema(
+            &test_schema(),
+            &[
+                col("line"),
+                col("status").gt_eq(lit(500_i32)).alias("server_error"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            schema,
+            Schema {
+                fields: vec![
+                    Field::new("line", DataType::Utf8, true),
+                    Field::new("server_error", DataType::Boolean, true),
+                ]
+            }
+        );
+
+        assert_eq!(
+            project_schema(&test_schema(), &[col("status") + lit(1_i32)]).unwrap_err(),
+            PlanError::MissingOutputName
+        );
+    }
+
+    #[test]
+    fn with_column_schema_appends_or_replaces_fields() {
+        let schema = test_schema();
+        let appended =
+            with_column_schema(&schema, "server_error", &col("status").gt_eq(lit(500_i32)))
+                .unwrap();
+        let replaced =
+            with_column_schema(&schema, "status", &col("status").cast(DataType::Float64)).unwrap();
+
+        assert_eq!(
+            appended.field("server_error").unwrap().data_type,
+            DataType::Boolean
+        );
+        assert_eq!(appended.fields().len(), schema.fields().len() + 1);
+        assert_eq!(
+            replaced.field("status").unwrap().data_type,
+            DataType::Float64
+        );
+        assert_eq!(replaced.fields().len(), schema.fields().len());
+    }
+
+    #[test]
+    fn aggregate_schema_builds_group_and_aggregate_fields() {
+        let schema = aggregate_schema(
+            &test_schema(),
+            &[col("line")],
+            &[count().alias("rows"), count_if(col("ok")).alias("ok_rows")],
+        )
+        .unwrap();
+
+        assert_eq!(schema.field("line").unwrap().data_type, DataType::Utf8);
+        assert_eq!(schema.field("rows").unwrap().data_type, DataType::Int64);
+        assert_eq!(schema.field("ok_rows").unwrap().data_type, DataType::Int64);
+    }
+}

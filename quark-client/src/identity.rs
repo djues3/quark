@@ -34,6 +34,13 @@ impl ClientIdentity {
         ClientIdentity::Client(session_id)
     }
 
+    /// Creates a new client identity with a random session ID.
+    #[must_use]
+    pub fn new_random_client() -> Self {
+        let id = uuid::Uuid::new_v4().as_u64_pair().0;
+        ClientIdentity::Client(id)
+    }
+
     /// Creates a new worker identity with the given worker ID.
     #[must_use]
     pub fn new_worker(worker_id: u64) -> Self {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["quark-cli", "quark-client", "quark-compute", "quark-coordinator", "quark-core", "quark-worker"]
+members = ["quark-cli", "quark-client", "quark-compute", "quark-coordinator", "quark-core", "quark-plan", "quark-worker"]
 
 [workspace.dependencies]
 
@@ -27,11 +27,13 @@ prost = "0.14"
 quark-client = { version = "0.1.0", path = "quark-client" }
 quark-coordinator = { version = "0.1.0", path = "quark-coordinator" }
 quark-core = { version = "0.1.0", path = "quark-core" }
+quark-plan = { version = "0.1.0", path = "quark-plan" }
 quark-worker = { version = "0.1.0", path = "quark-worker" }
 rand = "0.10.0"
 rayon = "1.11.0"
 rkyv = { version = "0.8.14", features = ["uuid-1"] }
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
 sha2 = "0.10.9"
 smallvec = "1"
 tempfile = "3.23.0"

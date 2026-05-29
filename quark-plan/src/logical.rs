@@ -1,0 +1,80 @@
+use crate::{AggregateExpr, Expr, Schema};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum SourceFormat {
+    Text,
+    Csv(CsvOptions),
+    JsonLines,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CsvOptions {
+    pub has_header: bool,
+    pub delimiter: u8,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            has_header: true,
+            delimiter: b',',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum OutputFormat {
+    JsonLines,
+    Csv,
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum LogicalPlan {
+    TextFile {
+        path: String,
+    },
+    Csv {
+        path: String,
+        schema: Schema,
+        options: CsvOptions,
+    },
+    JsonLines {
+        path: String,
+        schema: Schema,
+    },
+    Lines {
+        input: Box<LogicalPlan>,
+    },
+    Filter {
+        input: Box<LogicalPlan>,
+        predicate: Expr,
+    },
+    Project {
+        input: Box<LogicalPlan>,
+        exprs: Vec<Expr>,
+    },
+    WithColumn {
+        input: Box<LogicalPlan>,
+        name: String,
+        expr: Expr,
+    },
+    Aggregate {
+        input: Box<LogicalPlan>,
+        group_exprs: Vec<Expr>,
+        aggr_exprs: Vec<AggregateExpr>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum Sink {
+    Save { path: String, format: OutputFormat },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct JobPlan {
+    pub input: LogicalPlan,
+    pub input_schema: Schema,
+    pub sink: Sink,
+}

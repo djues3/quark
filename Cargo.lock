@@ -1543,6 +1543,7 @@ dependencies = [
  "opendal",
  "quark-coordinator",
  "quark-core",
+ "quark-plan",
  "quark-worker",
  "sha2",
  "tempfile",
@@ -1619,6 +1620,15 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "quark-plan"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
