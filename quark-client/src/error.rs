@@ -51,6 +51,12 @@ impl From<quark_plan::PlanError> for ClientError {
     }
 }
 
+impl From<quark_plan::CodecError> for ClientError {
+    fn from(error: quark_plan::CodecError) -> Self {
+        ClientError::InvalidArgument(error.to_string())
+    }
+}
+
 impl ClientError {
     /// Returns true if this error is retryable.
     #[must_use]

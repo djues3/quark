@@ -9,7 +9,7 @@ use quark_core::proto::{
 use quark_core::tracing::{accept_trace, record_trace_id};
 use quark_worker::config::WorkerConfig;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::{DaemonManager, Heartbeater, PartFileSweeper};
+use quark_worker::worker::{AnalysisDaemon, DaemonManager, Heartbeater, PartFileSweeper};
 use std::fmt::Debug;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
     let channel = connect_grpc(config.coordinator_addr.clone()).await?;
     let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
 
-    let (id, name) =
+    let (id, name, advertise_addr) =
         register_with_coordinator(&mut coordinator_client, &config, &hostname, addr).await?;
 
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
@@ -59,6 +59,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     daemons.add(heartbeat);
+
+    let analysis = AnalysisDaemon::new(
+        id,
+        channel.clone(),
+        advertise_addr,
+        config.coordinator_addr.clone(),
+    );
+
+    daemons.add(analysis);
 
     let sweeper = PartFileSweeper::new(
         operator.clone(),
@@ -124,7 +133,7 @@ async fn register_with_coordinator(
     config: &WorkerConfig,
     hostname: &str,
     local_addr: std::net::SocketAddr,
-) -> anyhow::Result<(u64, String)> {
+) -> anyhow::Result<(u64, String, String)> {
     let advertise_addr = config.advertise_addr.clone().unwrap_or_else(|| {
         if hostname == "localhost" {
             local_addr.to_string()
@@ -135,7 +144,7 @@ async fn register_with_coordinator(
 
     let res = client
         .register_worker(RegisterWorkerRequest {
-            advertise_addr,
+            advertise_addr: advertise_addr.clone(),
             id: None,
             name: None,
         })
@@ -143,5 +152,5 @@ async fn register_with_coordinator(
         .into_inner();
     info!("Successfully registered with coordinator.");
 
-    Ok((res.id, res.node_name))
+    Ok((res.id, res.node_name, advertise_addr))
 }

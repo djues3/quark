@@ -15,7 +15,7 @@ mod reader;
 mod worker;
 mod writer;
 
-pub use context::{Dataset, QuarkContext};
+pub use context::{Dataset, JobSubmission, QuarkContext};
 pub use coordinator::CoordinatorClient;
 pub use error::{ClientError, Result};
 pub use identity::ClientIdentity;
@@ -24,7 +24,7 @@ pub use worker::WorkerClient;
 pub use writer::{BlockWriter, BlockWriterConfig};
 
 pub mod prelude {
-    pub use crate::{Dataset, QuarkContext, Result};
+    pub use crate::{Dataset, JobSubmission, QuarkContext, Result};
     pub use quark_plan::{
         AggregateExpr, AggregateFunction, CsvOptions, DataType, Expr, Field, JobPlan, Literal,
         LogicalPlan, OutputFormat, Schema, Sink, col, count, count_if, lit,

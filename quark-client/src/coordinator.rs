@@ -5,8 +5,10 @@ use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_core::proto::{
     AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
-    CreateFileRequest, DeleteRequest, FailFileRequest, GetFileBlocksRequest, GetFileBlocksResponse,
-    INode, LeaseToken, ListDirectoryRequest, RenameRequest, StatRequest,
+    CreateFileRequest, DeleteRequest, FailFileRequest, GetAnalysisJobRequest,
+    GetAnalysisJobResponse, GetFileBlocksRequest, GetFileBlocksResponse, INode, LeaseToken,
+    ListDirectoryRequest, RenameRequest, StatRequest, SubmitAnalysisJobRequest,
+    SubmitAnalysisJobResponse,
 };
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
@@ -204,6 +206,40 @@ impl CoordinatorClient {
         let response = self
             .inner
             .get_file_blocks(GetFileBlocksRequest { path })
+            .await?
+            .into_inner();
+        Ok(response)
+    }
+
+    /// Submit an encoded analysis job plan to the coordinator.
+    #[instrument(skip(self, encoded_plan))]
+    pub async fn submit_analysis_job(
+        &mut self,
+        encoded_plan: Vec<u8>,
+    ) -> Result<SubmitAnalysisJobResponse> {
+        debug!(
+            plan_size_bytes = encoded_plan.len(),
+            "Submitting analysis job"
+        );
+        let response = self
+            .inner
+            .submit_analysis_job(SubmitAnalysisJobRequest { encoded_plan })
+            .await?
+            .into_inner();
+        Ok(response)
+    }
+
+    /// Get current status and task summary for an analysis job.
+    #[instrument(skip(self))]
+    pub async fn get_analysis_job(
+        &mut self,
+        job_id: impl Into<String> + std::fmt::Debug,
+    ) -> Result<GetAnalysisJobResponse> {
+        let job_id = job_id.into();
+        debug!(job_id = %job_id, "Getting analysis job status");
+        let response = self
+            .inner
+            .get_analysis_job(GetAnalysisJobRequest { job_id })
             .await?
             .into_inner();
         Ok(response)

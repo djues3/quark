@@ -3,6 +3,7 @@ use crate::storage::{FileSystem, blocks, lease};
 use std::{hash::Hash, sync::Arc};
 use uuid::Uuid;
 
+pub mod analysis;
 pub mod cluster;
 pub mod config;
 pub mod service;
@@ -45,6 +46,7 @@ pub struct CoordinatorState {
     pub leases: Arc<lease::LeaseManager>,
     pub cluster: Arc<cluster::Registry>,
     pub blocks: Arc<blocks::Manager>,
+    pub analysis: Arc<analysis::AnalysisJobManager>,
     pub config: CoordinatorConfig,
 }
 
@@ -56,6 +58,7 @@ impl CoordinatorState {
             leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
             blocks: Arc::new(blocks::Manager::new()),
+            analysis: Arc::new(analysis::AnalysisJobManager::new()),
             config,
         }
     }

@@ -17,6 +17,10 @@ service CoordinatorService {
   rpc CompleteFile(CompleteFileRequest) returns (CompleteFileResponse);
   rpc FailFile(FailFileRequest) returns (FailFileResponse);
 
+  // Analysis job submission
+  rpc SubmitAnalysisJob(SubmitAnalysisJobRequest) returns (SubmitAnalysisJobResponse);
+  rpc GetAnalysisJob(GetAnalysisJobRequest) returns (GetAnalysisJobResponse);
+
   // Worker management - Health & Block Management
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -136,6 +140,54 @@ message FailFileResponse {
   bool success = 1;
 }
 
+enum AnalysisJobStatus {
+  ANALYSIS_JOB_STATUS_UNSPECIFIED = 0;
+  ANALYSIS_JOB_STATUS_PENDING = 1;
+  ANALYSIS_JOB_STATUS_RUNNING = 2;
+  ANALYSIS_JOB_STATUS_SUCCEEDED = 3;
+  ANALYSIS_JOB_STATUS_FAILED = 4;
+}
+
+enum AnalysisTaskStatus {
+  ANALYSIS_TASK_STATUS_UNSPECIFIED = 0;
+  ANALYSIS_TASK_STATUS_PENDING = 1;
+  ANALYSIS_TASK_STATUS_RUNNING = 2;
+  ANALYSIS_TASK_STATUS_SUCCEEDED = 3;
+  ANALYSIS_TASK_STATUS_FAILED = 4;
+}
+
+message SubmitAnalysisJobRequest {
+  bytes encoded_plan = 1;
+}
+
+message SubmitAnalysisJobResponse {
+  string job_id = 1;
+  AnalysisJobStatus status = 2;
+  optional string error = 3;
+}
+
+message GetAnalysisJobRequest {
+  string job_id = 1;
+}
+
+message GetAnalysisJobResponse {
+  string job_id = 1;
+  AnalysisJobStatus status = 2;
+  uint32 total_tasks = 3;
+  uint32 completed_tasks = 4;
+  uint32 failed_tasks = 5;
+  repeated AnalysisTaskSummary tasks = 6;
+  optional string error = 7;
+}
+
+message AnalysisTaskSummary {
+  string task_id = 1;
+  AnalysisTaskStatus status = 2;
+  optional uint64 assigned_worker_id = 3;
+  optional string error = 4;
+  uint64 result_size_bytes = 5;
+}
+
 message BlockId {
   fixed64 high = 1;
   fixed64 low = 2;
@@ -253,7 +305,7 @@ message CoordinatorToWorker {
 message ExecuteTaskCommand {
   string task_id = 1;
   string job_id = 2;
-  bytes execution_plan = 3; // rkyv-serialized
+  bytes execution_plan = 3; // quark-plan encoded JobPlan
   uint32 partition_index = 4;
   string partition_path = 5;
 }

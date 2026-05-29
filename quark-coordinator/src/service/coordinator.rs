@@ -10,9 +10,12 @@ use quark_core::proto;
 use quark_core::proto::i_node::Info;
 use quark_core::proto::{
     BlockReportRequest, BlockReportResponse, CoordinatorToWorker, FailFileRequest,
-    FailFileResponse, WorkerToCoordinator,
+    FailFileResponse, GetAnalysisJobRequest, GetAnalysisJobResponse, SubmitAnalysisJobRequest,
+    SubmitAnalysisJobResponse, WorkerToCoordinator,
 };
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
 
@@ -317,6 +320,63 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(Response::new(FailFileResponse { success: true }))
     }
 
+    async fn submit_analysis_job(
+        &self,
+        request: Request<SubmitAnalysisJobRequest>,
+    ) -> Result<Response<SubmitAnalysisJobResponse>, Status> {
+        let inner = request.into_inner();
+        let plan = quark_plan::decode_plan(&inner.encoded_plan)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let job = self
+            .state
+            .analysis
+            .submit_job(
+                inner.encoded_plan,
+                plan,
+                &self.state.fs,
+                &self.state.blocks,
+                &self.state.cluster,
+            )
+            .await;
+
+        Ok(Response::new(SubmitAnalysisJobResponse {
+            job_id: job.job_id,
+            status: job.status as i32,
+            error: job.error,
+        }))
+    }
+
+    async fn get_analysis_job(
+        &self,
+        request: Request<GetAnalysisJobRequest>,
+    ) -> Result<Response<GetAnalysisJobResponse>, Status> {
+        let job_id = request.into_inner().job_id;
+        let job = self
+            .state
+            .analysis
+            .get_job(&job_id)
+            .ok_or_else(|| Status::not_found(format!("analysis job not found: {job_id}")))?;
+        let tasks = self.state.analysis.task_summaries(&job);
+        let completed_tasks = tasks
+            .iter()
+            .filter(|task| task.status == proto::AnalysisTaskStatus::Succeeded as i32)
+            .count() as u32;
+        let failed_tasks = tasks
+            .iter()
+            .filter(|task| task.status == proto::AnalysisTaskStatus::Failed as i32)
+            .count() as u32;
+
+        Ok(Response::new(GetAnalysisJobResponse {
+            job_id: job.job_id,
+            status: job.status as i32,
+            total_tasks: job.task_ids.len() as u32,
+            completed_tasks,
+            failed_tasks,
+            tasks,
+            error: job.error,
+        }))
+    }
+
     #[tracing::instrument(skip(self, request))]
     async fn register_worker(
         &self,
@@ -417,13 +477,82 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }
     }
 
-    type JobExecutionStreamStream = Streaming<CoordinatorToWorker>;
+    type JobExecutionStreamStream = ReceiverStream<Result<CoordinatorToWorker, Status>>;
 
     async fn job_execution_stream(
         &self,
-        _request: Request<Streaming<WorkerToCoordinator>>,
+        request: Request<Streaming<WorkerToCoordinator>>,
     ) -> Result<Response<Self::JobExecutionStreamStream>, Status> {
-        todo!()
+        let mut inbound = request.into_inner();
+        let init = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("missing worker stream init"))?;
+        let Some(proto::worker_to_coordinator::Message::Init(init)) = init.message else {
+            return Err(Status::invalid_argument(
+                "first worker stream message must be WorkerStreamInit",
+            ));
+        };
+        let worker_id = WorkerId(init.worker_id);
+        if !self.state.cluster.workers.contains_key(&worker_id) {
+            return Err(Status::unauthenticated(format!(
+                "unknown worker id {}",
+                worker_id.0
+            )));
+        }
+
+        let (sender, receiver) = mpsc::channel(32);
+        self.state
+            .analysis
+            .register_worker_stream(worker_id, sender)
+            .await;
+
+        let analysis = self.state.analysis.clone();
+        let blocks = self.state.blocks.clone();
+        tokio::spawn(async move {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(message)) => match message.message {
+                        Some(proto::worker_to_coordinator::Message::TaskUpdate(update)) => {
+                            analysis.handle_task_status(update);
+                        }
+                        Some(proto::worker_to_coordinator::Message::TaskResult(result)) => {
+                            analysis.handle_task_result(result);
+                        }
+                        Some(proto::worker_to_coordinator::Message::BlockUpdate(update)) => {
+                            if let Err(unknown) =
+                                blocks.handle_incremental_updates(worker_id, &[update])
+                            {
+                                warn!(
+                                    worker_id = worker_id.0,
+                                    unknown_blocks = unknown.len(),
+                                    "Received analysis stream block update for unknown blocks"
+                                );
+                            }
+                        }
+                        Some(proto::worker_to_coordinator::Message::Init(_)) => {
+                            warn!(
+                                worker_id = worker_id.0,
+                                "Ignoring duplicate worker stream init"
+                            );
+                        }
+                        None => {}
+                    },
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(
+                            worker_id = worker_id.0,
+                            error = %error,
+                            "Analysis job execution stream closed with error"
+                        );
+                        break;
+                    }
+                }
+            }
+            analysis.unregister_worker_stream(worker_id);
+        });
+
+        Ok(Response::new(ReceiverStream::new(receiver)))
     }
 }
 

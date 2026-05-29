@@ -1,6 +1,7 @@
 //! Local analysis context and dataset plan builders.
 
 use crate::{ClientIdentity, CoordinatorClient};
+use quark_core::proto::AnalysisJobStatus;
 use quark_plan::{
     CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink, line_schema,
     project_schema, validate_predicate, with_column_schema,
@@ -16,6 +17,12 @@ pub struct Dataset {
     ctx: QuarkContext,
     plan: LogicalPlan,
     schema: Schema,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobSubmission {
+    pub job_id: String,
+    pub status: AnalysisJobStatus,
 }
 
 impl QuarkContext {
@@ -172,6 +179,23 @@ impl Dataset {
                 path: path.into(),
                 format,
             },
+        })
+    }
+
+    pub async fn save(
+        self,
+        path: impl Into<String>,
+        format: OutputFormat,
+    ) -> crate::Result<JobSubmission> {
+        let ctx = self.ctx.clone();
+        let plan = self.save_plan(path, format)?;
+        let encoded_plan = quark_plan::encode_plan(&plan)?;
+        let mut coordinator = ctx.coordinator.clone();
+        let response = coordinator.submit_analysis_job(encoded_plan).await?;
+
+        Ok(JobSubmission {
+            job_id: response.job_id,
+            status: AnalysisJobStatus::try_from(response.status).unwrap_or_default(),
         })
     }
 }

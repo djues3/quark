@@ -11,7 +11,11 @@ figment = { workspace = true }
 opendal = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
+bytes = { workspace = true }
+quark-client = { workspace = true }
+quark-compute = { workspace = true }
 quark-core = { workspace = true }
+quark-plan = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

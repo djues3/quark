@@ -1,9 +1,11 @@
 use tokio::task::JoinHandle;
 use tonic::async_trait;
 
+pub mod analysis;
 pub mod heartbeat;
 pub mod part_file_sweeper;
 
+pub use analysis::*;
 pub use heartbeat::*;
 pub use part_file_sweeper::*;
 

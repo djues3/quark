@@ -1559,6 +1559,12 @@ dependencies = [
 [[package]]
 name = "quark-compute"
 version = "0.1.0"
+dependencies = [
+ "quark-plan",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "quark-coordinator"
@@ -1574,6 +1580,7 @@ dependencies = [
  "petname",
  "prost",
  "quark-core",
+ "quark-plan",
  "rand 0.10.1",
  "rkyv",
  "serde",
@@ -1637,12 +1644,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "bytes",
  "clap",
  "figment",
  "opendal",
  "opentelemetry",
  "opentelemetry-http",
+ "quark-client",
+ "quark-compute",
  "quark-core",
+ "quark-plan",
  "serde",
  "sha2",
  "tempfile",

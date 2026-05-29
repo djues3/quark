@@ -53,6 +53,66 @@ async fn supports_select_and_with_column_api_shape() {
 }
 
 #[tokio::test]
+async fn derives_structured_csv_select_and_with_column_schema() {
+    let ctx = local_context();
+
+    let dataset = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .filter(col("region").is_not_null())
+        .unwrap()
+        .with_column("is_server_error", col("status").gt_eq(lit(500_i64)))
+        .unwrap()
+        .with_column("status_plus_one", col("status") + lit(1_i64))
+        .unwrap()
+        .select([
+            col("path"),
+            col("is_server_error"),
+            col("status_plus_one"),
+            col("status").cast(DataType::Utf8).alias("status_text"),
+        ])
+        .unwrap();
+
+    assert!(matches!(dataset.plan(), LogicalPlan::Project { .. }));
+    assert_eq!(dataset.schema().fields().len(), 4);
+    assert_eq!(
+        dataset.schema().field("is_server_error").unwrap().data_type,
+        DataType::Boolean
+    );
+    assert_eq!(
+        dataset.schema().field("status_plus_one").unwrap().data_type,
+        DataType::Int64
+    );
+    assert_eq!(
+        dataset.schema().field("status_text").unwrap().data_type,
+        DataType::Utf8
+    );
+}
+
+#[tokio::test]
+async fn derives_structured_json_lines_schema_and_csv_save_plan() {
+    let ctx = local_context();
+
+    let job = ctx
+        .json_lines("qfs://events/requests.jsonl", structured_schema())
+        .filter(col("path").contains(lit("api")))
+        .unwrap()
+        .select([col("path"), col("region")])
+        .unwrap()
+        .save_plan("qfs://out/requests", OutputFormat::Csv)
+        .unwrap();
+
+    assert!(matches!(job.input, LogicalPlan::Project { .. }));
+    assert_eq!(job.input_schema.fields().len(), 2);
+    assert!(matches!(
+        job.sink,
+        Sink::Save {
+            format: OutputFormat::Csv,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn rejects_filter_on_unknown_column_before_coordinator_call() {
     let ctx = local_context();
 
@@ -88,4 +148,13 @@ fn assert_invalid_argument_contains(error: ClientError, expected: &str) {
         ),
         other => panic!("expected invalid argument error, got {other:?}"),
     }
+}
+
+fn structured_schema() -> Schema {
+    Schema::new([
+        Field::new("path", DataType::Utf8, false),
+        Field::new("status", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+    ])
+    .unwrap()
 }

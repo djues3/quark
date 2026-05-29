@@ -1,4 +1,4 @@
-use std::ops::{Add, Div, Mul, Sub, Not};
+use std::ops::{Add, Div, Mul, Not, Sub};
 
 use serde::{Deserialize, Serialize};
 
@@ -162,7 +162,6 @@ impl Expr {
     pub fn or(self, rhs: impl Into<Expr>) -> Self {
         self.binary(BinaryOp::Or, rhs)
     }
-
 
     #[must_use]
     pub fn is_null(self) -> Self {

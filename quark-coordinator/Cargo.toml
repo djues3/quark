@@ -17,6 +17,7 @@ opentelemetry-http = { workspace = true }
 petname = { workspace = true }
 prost = { workspace = true }
 quark-core = { workspace = true, features = ["executor"] }
+quark-plan = { workspace = true }
 rand = { workspace = true }
 rkyv = { workspace = true }
 serde = { workspace = true }
