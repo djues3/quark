@@ -1,4 +1,4 @@
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, Div, Mul, Sub, Not};
 
 use serde::{Deserialize, Serialize};
 
@@ -163,13 +163,6 @@ impl Expr {
         self.binary(BinaryOp::Or, rhs)
     }
 
-    #[must_use]
-    pub fn not(self) -> Self {
-        Self::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(self),
-        }
-    }
 
     #[must_use]
     pub fn is_null(self) -> Self {
@@ -288,6 +281,17 @@ impl Div for Expr {
 
     fn div(self, rhs: Expr) -> Self::Output {
         self.binary(BinaryOp::Divide, rhs)
+    }
+}
+
+impl Not for Expr {
+    type Output = Expr;
+
+    fn not(self) -> Self {
+        Self::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(self),
+        }
     }
 }
 

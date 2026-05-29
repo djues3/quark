@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(
             infer_expr_type(
                 &schema,
-                &col("ok").and(col("line").contains(lit("ERROR"))).not(),
+                &!col("ok").and(col("line").contains(lit("ERROR"))),
             )
             .unwrap(),
             DataType::Boolean
