@@ -40,14 +40,13 @@ async fn submits_and_executes_text_lines_analysis_job() {
 
     let worker_port = get_free_port();
     let worker_addr = format!("[::1]:{worker_port}");
-    let worker_uri = format!("http://{worker_addr}");
     let worker_storage = temp_dir.path().join("worker_storage");
     std::fs::create_dir(&worker_storage).unwrap();
     let builder = opendal::services::Fs::default().root(worker_storage.to_str().unwrap());
     let operator = opendal::Operator::new(builder).unwrap().finish();
     let (update_tx, _) = tokio::sync::mpsc::channel(100);
     let worker_service = WorkerService {
-        fs: operator,
+        fs: operator.clone(),
         update_tx,
     };
     let worker_addr_parsed = worker_addr.parse().unwrap();
@@ -69,8 +68,7 @@ async fn submits_and_executes_text_lines_analysis_job() {
     let channel = quark_core::net::connect_grpc(coord_uri.clone())
         .await
         .unwrap();
-    let analysis_daemon =
-        AnalysisDaemon::new(worker_id, channel, worker_uri.clone(), coord_uri.clone());
+    let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
         let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
     });
@@ -161,14 +159,13 @@ async fn submits_and_executes_structured_csv_analysis_job() {
 
     let worker_port = get_free_port();
     let worker_addr = format!("[::1]:{worker_port}");
-    let worker_uri = format!("http://{worker_addr}");
     let worker_storage = temp_dir.path().join("worker_storage");
     std::fs::create_dir(&worker_storage).unwrap();
     let builder = opendal::services::Fs::default().root(worker_storage.to_str().unwrap());
     let operator = opendal::Operator::new(builder).unwrap().finish();
     let (update_tx, _) = tokio::sync::mpsc::channel(100);
     let worker_service = WorkerService {
-        fs: operator,
+        fs: operator.clone(),
         update_tx,
     };
     let worker_addr_parsed = worker_addr.parse().unwrap();
@@ -190,8 +187,7 @@ async fn submits_and_executes_structured_csv_analysis_job() {
     let channel = quark_core::net::connect_grpc(coord_uri.clone())
         .await
         .unwrap();
-    let analysis_daemon =
-        AnalysisDaemon::new(worker_id, channel, worker_uri.clone(), coord_uri.clone());
+    let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
         let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
     });

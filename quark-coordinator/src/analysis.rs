@@ -14,6 +14,8 @@ use crate::storage::inode::INodeKind;
 use crate::storage::manager::FsManager;
 use crate::{BlockId, WorkerId};
 
+type PreparedTask = (TaskState, WorkerId, proto::ExecuteTaskCommand);
+
 #[derive(Debug, Error)]
 pub enum AnalysisError {
     #[error("invalid analysis plan: {0}")]
@@ -80,21 +82,22 @@ impl AnalysisJobManager {
         cluster: &Registry,
     ) -> JobState {
         let job_id = Uuid::now_v7().to_string();
-        let result = self
-            .prepare_tasks(&job_id, &encoded_plan, &plan, fs, blocks, cluster)
-            .await;
+        let result = Self::prepare_tasks(&job_id, &encoded_plan, &plan, fs, blocks, cluster).await;
 
-        let state = match result {
-            Ok(task_ids) => JobState {
+        let state = match &result {
+            Ok(prepared_tasks) => JobState {
                 job_id: job_id.clone(),
-                plan,
-                encoded_plan,
-                status: if task_ids.is_empty() {
+                plan: plan.clone(),
+                encoded_plan: encoded_plan.clone(),
+                status: if prepared_tasks.is_empty() {
                     proto::AnalysisJobStatus::Succeeded
                 } else {
                     proto::AnalysisJobStatus::Pending
                 },
-                task_ids,
+                task_ids: prepared_tasks
+                    .iter()
+                    .map(|(task, _, _)| task.task_id.clone())
+                    .collect(),
                 error: None,
             },
             Err(error) => JobState {
@@ -108,6 +111,17 @@ impl AnalysisJobManager {
         };
 
         self.jobs.insert(job_id, state.clone());
+
+        if let Ok(prepared_tasks) = result {
+            for (task, _, _) in &prepared_tasks {
+                self.tasks.insert(task.task_id.clone(), task.clone());
+            }
+            for (_, worker_id, command) in prepared_tasks {
+                self.queue_command(worker_id, command).await;
+            }
+            self.refresh_job_status(&state.job_id);
+        }
+
         state
     }
 
@@ -133,14 +147,13 @@ impl AnalysisJobManager {
     }
 
     async fn prepare_tasks(
-        &self,
         job_id: &str,
         encoded_plan: &[u8],
         plan: &JobPlan,
         fs: &FsManager,
         blocks: &BlockManager,
         cluster: &Registry,
-    ) -> Result<Vec<String>, AnalysisError> {
+    ) -> Result<Vec<PreparedTask>, AnalysisError> {
         validate_supported_plan(plan)?;
         let source_path = source_path(&plan.input)?;
         let entry = fs
@@ -157,7 +170,13 @@ impl AnalysisJobManager {
             )));
         };
 
-        let mut task_ids = Vec::with_capacity(source_blocks.len());
+        if source_blocks.len() > 1 {
+            return Err(AnalysisError::UnsupportedSource(format!(
+                "{source_path} spans multiple blocks; line-oriented sources require record-boundary partitioning"
+            )));
+        }
+
+        let mut prepared_tasks = Vec::with_capacity(source_blocks.len());
         for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
             let worker_id = select_worker(block_id, blocks, cluster)?;
             let task_id = format!("{job_id}-{partition_index}");
@@ -170,8 +189,7 @@ impl AnalysisJobManager {
                 partition_path: partition_path.clone(),
             };
 
-            self.tasks.insert(
-                task_id.clone(),
+            prepared_tasks.push((
                 TaskState {
                     job_id: job_id.to_string(),
                     task_id: task_id.clone(),
@@ -182,13 +200,12 @@ impl AnalysisJobManager {
                     error: None,
                     result_size_bytes: 0,
                 },
-            );
-
-            self.queue_command(worker_id, command).await;
-            task_ids.push(task_id);
+                worker_id,
+                command,
+            ));
         }
 
-        Ok(task_ids)
+        Ok(prepared_tasks)
     }
 
     pub async fn register_worker_stream(
@@ -254,15 +271,16 @@ impl AnalysisJobManager {
             return;
         };
 
-        let commands = self.drain_pending_commands(worker_id);
+        let mut commands: VecDeque<_> = self.drain_pending_commands(worker_id).into();
         let mut unsent = VecDeque::new();
-        for command in commands {
+        while let Some(command) = commands.pop_front() {
             let original_command = command.clone();
             let message = proto::CoordinatorToWorker {
                 message: Some(proto::coordinator_to_worker::Message::ExecuteTask(command)),
             };
             if sender.send(Ok(message)).await.is_err() {
                 unsent.push_back(original_command);
+                unsent.extend(commands);
                 self.unregister_worker_stream(worker_id);
                 break;
             }
@@ -399,6 +417,7 @@ fn select_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{FileSystem, blocks::BlockInfo};
     use quark_plan::{CsvOptions, DataType, Field, Schema, col, lit};
 
     fn schema() -> Schema {
@@ -418,6 +437,123 @@ mod tests {
                 format: OutputFormat::JsonLines,
             },
         }
+    }
+
+    fn command(task_id: &str) -> proto::ExecuteTaskCommand {
+        proto::ExecuteTaskCommand {
+            task_id: task_id.to_string(),
+            job_id: "job".to_string(),
+            execution_plan: Vec::new(),
+            partition_index: 0,
+            partition_path: "block".to_string(),
+        }
+    }
+
+    async fn fixture_with_file(block_count: usize) -> (FsManager, BlockManager, Registry, String) {
+        let fs = FsManager::new(FileSystem::default(), Option::<&str>::None).await;
+        fs.create_directory("/events").await.unwrap();
+        let file_id = fs.create_file("/events/requests.csv").await.unwrap();
+
+        let cluster = Registry::new();
+        let (worker_id, _) = cluster.insert_worker("127.0.0.1:50051".to_string());
+        let worker_id = WorkerId(worker_id);
+        cluster.workers.get_mut(&worker_id).unwrap().status = WorkerStatus::Live;
+
+        let blocks = BlockManager::new();
+        let block_ids = (0..block_count)
+            .map(|_| {
+                blocks.allocate_block(BlockInfo {
+                    locations: vec![worker_id],
+                    size: 16,
+                })
+            })
+            .collect();
+        fs.allocate_blocks(file_id, block_ids).await.unwrap();
+
+        (fs, blocks, cluster, "/events/requests.csv".to_string())
+    }
+
+    #[tokio::test]
+    async fn submit_job_registers_job_before_flushing_task_commands() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(1).await;
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let (sender, mut receiver) = mpsc::channel(1);
+        manager.register_worker_stream(worker_id, sender).await;
+
+        let state = manager
+            .submit_job(
+                vec![1, 2, 3],
+                job_plan(LogicalPlan::Csv {
+                    path: source_path,
+                    schema: schema(),
+                    options: CsvOptions::default(),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        let message = receiver.recv().await.unwrap().unwrap();
+        let Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) = message.message
+        else {
+            panic!("expected execute task command");
+        };
+        manager.handle_task_result(proto::TaskResult {
+            task_id: command.task_id,
+            result_data: Vec::new(),
+            result_size_bytes: 0,
+        });
+
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_job_rejects_multi_block_record_sources() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Csv {
+                    path: source_path,
+                    schema: schema(),
+                    options: CsvOptions::default(),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        assert_eq!(state.status, proto::AnalysisJobStatus::Failed);
+        assert!(state.error.unwrap().contains("spans multiple blocks"));
+        assert!(manager.pending_commands(WorkerId(0)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_worker_send_requeues_failed_and_remaining_commands() {
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(7);
+        for task_id in ["task-0", "task-1", "task-2"] {
+            manager.queue_command(worker_id, command(task_id)).await;
+        }
+
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        manager.register_worker_stream(worker_id, sender).await;
+
+        let pending_task_ids: Vec<_> = manager
+            .pending_commands(worker_id)
+            .into_iter()
+            .map(|command| command.task_id)
+            .collect();
+        assert_eq!(pending_task_ids, ["task-0", "task-1", "task-2"]);
     }
 
     #[test]

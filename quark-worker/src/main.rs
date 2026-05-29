@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
     let channel = connect_grpc(config.coordinator_addr.clone()).await?;
     let mut coordinator_client = CoordinatorServiceClient::new(channel.clone());
 
-    let (id, name, advertise_addr) =
+    let (id, name) =
         register_with_coordinator(&mut coordinator_client, &config, &hostname, addr).await?;
 
     let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let analysis = AnalysisDaemon::new(
         id,
         channel.clone(),
-        advertise_addr,
+        operator.clone(),
         config.coordinator_addr.clone(),
     );
 
@@ -133,7 +133,7 @@ async fn register_with_coordinator(
     config: &WorkerConfig,
     hostname: &str,
     local_addr: std::net::SocketAddr,
-) -> anyhow::Result<(u64, String, String)> {
+) -> anyhow::Result<(u64, String)> {
     let advertise_addr = config.advertise_addr.clone().unwrap_or_else(|| {
         if hostname == "localhost" {
             local_addr.to_string()
@@ -152,5 +152,5 @@ async fn register_with_coordinator(
         .into_inner();
     info!("Successfully registered with coordinator.");
 
-    Ok((res.id, res.node_name, advertise_addr))
+    Ok((res.id, res.node_name))
 }

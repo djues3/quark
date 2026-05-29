@@ -1,5 +1,7 @@
+use anyhow::Context;
 use bytes::Bytes;
-use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity, WorkerClient};
+use opendal::Operator;
+use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
 use quark_compute::ExecutionTask;
 use quark_core::proto;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
@@ -16,7 +18,7 @@ use crate::worker::WorkerDaemon;
 pub struct AnalysisDaemon {
     worker_id: u64,
     channel: Channel,
-    worker_addr: String,
+    fs: Operator,
     coordinator_addr: String,
 }
 
@@ -49,13 +51,13 @@ impl WorkerDaemon for AnalysisDaemon {
             match message.message {
                 Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
                     let sender = sender.clone();
-                    let worker_addr = self.worker_addr.clone();
+                    let fs = self.fs.clone();
                     let coordinator_addr = self.coordinator_addr.clone();
                     let worker_id = self.worker_id;
                     tokio::spawn(async move {
                         if let Err(error) = execute_command(
                             worker_id,
-                            worker_addr,
+                            fs,
                             coordinator_addr,
                             command,
                             sender.clone(),
@@ -84,13 +86,13 @@ impl AnalysisDaemon {
     pub fn new(
         worker_id: u64,
         channel: Channel,
-        worker_addr: impl Into<String>,
+        fs: Operator,
         coordinator_addr: impl Into<String>,
     ) -> Self {
         Self {
             worker_id,
             channel,
-            worker_addr: worker_addr.into(),
+            fs,
             coordinator_addr: coordinator_addr.into(),
         }
     }
@@ -98,7 +100,7 @@ impl AnalysisDaemon {
 
 async fn execute_command(
     worker_id: u64,
-    worker_addr: String,
+    fs: Operator,
     coordinator_addr: String,
     command: proto::ExecuteTaskCommand,
     sender: mpsc::Sender<proto::WorkerToCoordinator>,
@@ -111,7 +113,7 @@ async fn execute_command(
     )
     .await?;
 
-    let result = execute_command_inner(worker_id, worker_addr, coordinator_addr, &command).await;
+    let result = execute_command_inner(worker_id, fs, coordinator_addr, &command).await;
     match result {
         Ok(size) => {
             sender
@@ -140,12 +142,12 @@ async fn execute_command(
 
 async fn execute_command_inner(
     worker_id: u64,
-    worker_addr: String,
+    fs: Operator,
     coordinator_addr: String,
     command: &proto::ExecuteTaskCommand,
 ) -> anyhow::Result<u64> {
     let plan = quark_plan::decode_plan(&command.execution_plan)?;
-    let input = download_partition(&worker_addr, &command.partition_path).await?;
+    let input = read_local_partition(&fs, &command.partition_path).await?;
 
     let output = quark_compute::execute_task(
         ExecutionTask {
@@ -172,20 +174,16 @@ async fn execute_command_inner(
     Ok(size)
 }
 
-async fn download_partition(worker_addr: &str, partition_path: &str) -> anyhow::Result<Vec<u8>> {
-    let block_uuid = Uuid::parse_str(partition_path)?;
-    let mut client = WorkerClient::connect(grpc_endpoint(worker_addr)).await?;
-    let mut stream = client
-        .download_block(proto::BlockId::from_uuid(block_uuid))
-        .await?;
-    let mut data = Vec::new();
+async fn read_local_partition(fs: &Operator, partition_path: &str) -> anyhow::Result<Vec<u8>> {
+    let block_uuid = Uuid::parse_str(partition_path)
+        .with_context(|| format!("partition path `{partition_path}` is not a valid block UUID"))?;
+    let path = block_uuid.to_string();
+    let data = fs
+        .read(&path)
+        .await
+        .with_context(|| format!("failed to read local analysis block `{block_uuid}`"))?;
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        data.extend_from_slice(&chunk.data);
-    }
-
-    Ok(data)
+    Ok(data.to_vec())
 }
 
 async fn send_task_status(
@@ -209,13 +207,5 @@ async fn send_task_status(
 fn worker_message(message: proto::worker_to_coordinator::Message) -> proto::WorkerToCoordinator {
     proto::WorkerToCoordinator {
         message: Some(message),
-    }
-}
-
-fn grpc_endpoint(addr: &str) -> String {
-    if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
     }
 }

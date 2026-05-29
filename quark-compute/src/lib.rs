@@ -502,25 +502,33 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
         BinaryOp::Add => numeric_binary(
             left,
             right,
-            |left, right| left + right,
+            |left, right| Ok(left + right),
             |left, right| left + right,
         ),
         BinaryOp::Subtract => numeric_binary(
             left,
             right,
-            |left, right| left - right,
+            |left, right| Ok(left - right),
             |left, right| left - right,
         ),
         BinaryOp::Multiply => numeric_binary(
             left,
             right,
-            |left, right| left * right,
+            |left, right| Ok(left * right),
             |left, right| left * right,
         ),
         BinaryOp::Divide => numeric_binary(
             left,
             right,
-            |left, right| left / right,
+            |left, right| {
+                if right == 0 {
+                    Err(ComputeError::InvalidExpression(
+                        "division by zero".to_string(),
+                    ))
+                } else {
+                    Ok(left / right)
+                }
+            },
             |left, right| left / right,
         ),
     }
@@ -538,11 +546,11 @@ fn bool_binary(left: Value, right: Value, op: impl FnOnce(bool, bool) -> bool) -
 fn numeric_binary(
     left: Value,
     right: Value,
-    int_op: impl FnOnce(i64, i64) -> i64,
+    int_op: impl FnOnce(i64, i64) -> Result<i64>,
     float_op: impl FnOnce(f64, f64) -> f64,
 ) -> Result<Value> {
     match (left, right) {
-        (Value::Int64(left), Value::Int64(right)) => Ok(Value::Int64(int_op(left, right))),
+        (Value::Int64(left), Value::Int64(right)) => int_op(left, right).map(Value::Int64),
         (left, right) => {
             let Some(left) = number_as_f64(&left) else {
                 return Err(ComputeError::InvalidExpression(format!(
@@ -979,6 +987,22 @@ mod tests {
         .to_string();
 
         assert!(error.contains("field status is not an Int64"));
+    }
+
+    #[test]
+    fn rejects_int64_division_by_zero_without_panicking() {
+        let error = eval_expr(
+            &Expr::Binary {
+                left: Box::new(lit(10_i64)),
+                op: BinaryOp::Divide,
+                right: Box::new(lit(0_i64)),
+            },
+            &Row::new(),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("division by zero"));
     }
 
     fn task(input: LogicalPlan, format: OutputFormat) -> ExecutionTask {
