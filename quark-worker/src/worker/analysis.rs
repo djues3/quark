@@ -56,14 +56,9 @@ impl WorkerDaemon for AnalysisDaemon {
                     let coordinator_addr = self.coordinator_addr.clone();
                     let worker_id = self.worker_id;
                     tokio::spawn(async move {
-                        if let Err(error) = execute_command(
-                            worker_id,
-                            fs,
-                            coordinator_addr,
-                            command,
-                            sender.clone(),
-                        )
-                        .await
+                        // TODO handle analysis failure
+                        if let Err(error) =
+                            execute_command(worker_id, fs, coordinator_addr, command, sender).await
                         {
                             warn!(error = %error, "Analysis task failed before reporting result");
                         }
