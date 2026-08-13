@@ -1,0 +1,8 @@
+path,status,region,response_time_ms
+/api/reports,200,us-east,34
+/api/reports,201,ap-south,41
+/api/search,503,us-east,120
+/static/bundle.js,200,us-east,3
+/api/reports,200,eu-west,18
+/api/login,401,eu-west,8
+/api/login,500,us-east,60

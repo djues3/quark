@@ -1,9 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["quark-cli", "quark-client", "quark-compute", "quark-coordinator", "quark-core", "quark-plan", "quark-worker"]
+members = ["quark-cli", "quark-client", "quark-compute", "quark-coordinator", "quark-core", "quark-plan", "quark-worker", "quark-examples"]
 
 [workspace.dependencies]
-
 anyhow = "1"
 async-stream = "0.3.6"
 bytes = "1"

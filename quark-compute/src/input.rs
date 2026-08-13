@@ -50,6 +50,7 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
     // column, which the hand-rolled one never had.
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(options.delimiter)
+        // set to false since we handle the header separately
         .has_headers(false)
         .from_reader(text.as_bytes());
     let mut records = reader.records();

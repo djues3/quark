@@ -1653,6 +1653,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-examples"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "opendal",
+ "quark-client",
+ "quark-coordinator",
+ "quark-core",
+ "quark-worker",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "quark-plan"
 version = "0.1.0"
 dependencies = [

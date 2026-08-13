@@ -1,0 +1,8 @@
+path,status,region,response_time_ms
+/api/users,200,eu-west,12
+/api/users,201,eu-west,9
+/api/search,500,eu-west,87
+/static/app.js,200,us-east,2
+/api/login,500,eu-west,55
+/static/logo.svg,200,ap-south,1
+/api/payments,502,eu-west,201
