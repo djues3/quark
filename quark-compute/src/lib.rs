@@ -271,7 +271,8 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("ended inside a quoted field"));
+        assert!(error.contains("found record with 1 fields"));
+        assert!(error.contains("previous record has 5 fields"));
     }
 
     #[test]

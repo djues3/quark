@@ -4,17 +4,14 @@ use crate::error::{ComputeError, Result};
 use crate::row::Row;
 use crate::types::Value;
 
-fn lines(input: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(input)
-        .lines()
-        .map(ToString::to_string)
-        .collect()
-}
-
 pub(crate) fn scan_source(plan: &LogicalPlan, input: &[u8]) -> Result<Vec<Row>> {
     match plan {
         LogicalPlan::Lines { input: child } => match child.as_ref() {
-            LogicalPlan::TextFile { .. } => Ok(lines(input).into_iter().map(Row::line).collect()),
+            LogicalPlan::TextFile { .. } => Ok(String::from_utf8_lossy(input)
+                .lines()
+                // TODO: remove this alloc
+                .map(|line| Row::line(line.into()))
+                .collect()),
             _ => Err(ComputeError::UnsupportedPlan(
                 "Lines currently supports only TextFile input".to_string(),
             )),
@@ -36,20 +33,46 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
     let text = std::str::from_utf8(input).map_err(|error| {
         ComputeError::InvalidStructuredInput(format!("CSV input is not valid UTF-8: {error}"))
     })?;
-    let mut records = parse_csv_records(text, options.delimiter)?;
-    if records.is_empty() {
-        return Ok(Vec::new());
+
+    if options.delimiter == b'\n' || options.delimiter == b'\r' || options.delimiter == b'"' {
+        return Err(ComputeError::InvalidStructuredInput(
+            "CSV delimiter cannot be a newline or quote".to_string(),
+        ));
     }
 
+    // Let the `csv` crate do the parsing, but treat every record alike: the
+    // header, when present, is just the first record and is consumed
+    // explicitly below instead of being handled by the reader itself. Width
+    // validation is left to the crate's strict default: a record with more or
+    // fewer columns than the header is rejected with a positional error. This
+    // is stricter than the parser this replaces (which only checked width for
+    // headerless files) but the crate's error includes the offending line and
+    // column, which the hand-rolled one never had.
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(options.delimiter)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut records = reader.records();
+
+    // Resolve each schema field to a column position up front. With a header
+    // row the schema order and the file order can differ, so columns are
+    // looked up by name (which consumes the header record); an empty input
+    // has no header, and therefore no rows, so we can stop here. Without a
+    // header the schema order *is* the file order, so each field maps to its
+    // own index.
     let field_indexes = if options.has_header {
-        let header = records.remove(0);
+        let header = match records.next() {
+            Some(Ok(header)) => header,
+            Some(Err(error)) => return Err(csv_error(error)),
+            None => return Ok(Vec::new()),
+        };
         schema
             .fields()
             .iter()
             .map(|field| {
                 header
                     .iter()
-                    .position(|name| name == &field.name)
+                    .position(|name| name == field.name)
                     .ok_or_else(|| {
                         ComputeError::InvalidStructuredInput(format!(
                             "CSV header is missing field {}",
@@ -62,10 +85,25 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
         (0..schema.fields().len()).collect()
     };
 
+    // Pair each schema field with the column it comes from once. Rows are
+    // always decoded in schema order regardless of the column order in the
+    // file, and since the pairing is identical for every record it is built
+    // here once and reused below rather than rezipped inside the loop.
+    let fields: Vec<(&Field, usize)> = schema
+        .fields()
+        .iter()
+        .zip(field_indexes.iter().copied())
+        .collect();
+
     records
-        .into_iter()
         .enumerate()
         .map(|(row_index, record)| {
+            let record = record.map_err(csv_error)?;
+            // With a header, the crate already enforces that every record has
+            // the header's width. Without one there is no reference to compare
+            // against, and the crate only checks records against the *first*
+            // record's width -- so check every record against the schema
+            // width ourselves, which also catches a ragged first record.
             if !options.has_header && record.len() != schema.fields().len() {
                 return Err(ComputeError::InvalidStructuredInput(format!(
                     "CSV record {} has {} fields, expected {}",
@@ -75,11 +113,10 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
                 )));
             }
             let mut row = Row::new();
-            for (field, column_index) in schema.fields().iter().zip(field_indexes.iter().copied()) {
-                let raw = record.get(column_index).map(String::as_str);
+            for (field, column_index) in fields.iter().copied() {
                 row.insert(
                     field.name.clone(),
-                    decode_csv_field(raw, field, row_index + 1)?,
+                    decode_csv_field(record.get(column_index), field, row_index + 1)?,
                 );
             }
             Ok(row)
@@ -87,58 +124,8 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
         .collect()
 }
 
-fn parse_csv_records(text: &str, delimiter: u8) -> Result<Vec<Vec<String>>> {
-    if delimiter == b'\n' || delimiter == b'\r' || delimiter == b'"' {
-        return Err(ComputeError::InvalidStructuredInput(
-            "CSV delimiter cannot be a newline or quote".to_string(),
-        ));
-    }
-
-    let delimiter = delimiter as char;
-    let mut records = Vec::new();
-    let mut record = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-        } else if ch == '"' && field.is_empty() {
-            in_quotes = true;
-        } else if ch == delimiter {
-            record.push(std::mem::take(&mut field));
-        } else if ch == '\n' || ch == '\r' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            record.push(std::mem::take(&mut field));
-            records.push(std::mem::take(&mut record));
-        } else {
-            field.push(ch);
-        }
-    }
-
-    if in_quotes {
-        return Err(ComputeError::InvalidStructuredInput(
-            "CSV input ended inside a quoted field".to_string(),
-        ));
-    }
-    if !field.is_empty() || !record.is_empty() || text.ends_with(delimiter) {
-        record.push(field);
-        records.push(record);
-    }
-
-    Ok(records)
+fn csv_error(error: csv::Error) -> ComputeError {
+    ComputeError::InvalidStructuredInput(error.to_string())
 }
 
 fn decode_csv_field(raw: Option<&str>, field: &Field, row_number: usize) -> Result<Value> {

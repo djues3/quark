@@ -16,6 +16,8 @@ pub enum ComputeError {
     NullabilityViolation(String),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("csv serialization error: {0}")]
+    Csv(#[from] csv::Error),
 }
 
 pub type Result<T> = std::result::Result<T, ComputeError>;

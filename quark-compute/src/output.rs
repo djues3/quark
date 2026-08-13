@@ -1,14 +1,14 @@
 use quark_plan::OutputFormat;
 
-use crate::error::Result;
+use crate::error::{ComputeError, Result};
 use crate::row::Row;
 use crate::types::Value;
 
 pub(crate) fn serialize_rows(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
     match format {
         OutputFormat::JsonLines => serialize_json_lines(rows),
-        OutputFormat::Csv => Ok(serialize_csv(rows)),
-        OutputFormat::Text => Ok(serialize_text(rows)),
+        OutputFormat::Csv => serialize_csv(rows),
+        OutputFormat::Text => serialize_text(rows),
     }
 }
 
@@ -41,35 +41,40 @@ fn write_json_value(output: &mut Vec<u8>, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn serialize_text(rows: &[Row]) -> Vec<u8> {
-    rows.iter()
-        .map(|row| {
-            row.values()
-                .map(value_text)
-                .fold(String::new(), separate_with('\t'))
-        })
-        .fold(String::new(), lines)
-        .into_bytes()
-}
-
-fn serialize_csv(rows: &[Row]) -> Vec<u8> {
+// Column names come from the first row (all rows share one schema); every
+// following row contributes one record of values. NULL decodes to the empty
+// string in `value_text` and is emitted as an empty field.
+fn serialize_csv(rows: &[Row]) -> Result<Vec<u8>> {
     let Some(first) = rows.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
-    let csv = std::iter::once(
-        first
-            .iter()
-            .map(|(name, _)| escape_csv_field(name))
-            .fold(String::new(), separate_with(',')),
-    )
-    .chain(rows.iter().map(|row| {
-        row.values()
-            .map(|value| escape_csv_field(&value_text(value)))
-            .fold(String::new(), separate_with(','))
-    }))
-    .fold(String::new(), lines);
-    csv.into_bytes()
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer.write_record(first.iter().map(|(name, _)| name))?;
+    for row in rows {
+        writer.write_record(row.values().map(value_text))?;
+    }
+    writer_bytes(writer)
+}
+
+// TSV is just CSV with a tab delimiter, so the `csv` crate covers both
+// formats.
+fn serialize_text(rows: &[Row]) -> Result<Vec<u8>> {
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .from_writer(Vec::new());
+    for row in rows {
+        writer.write_record(row.values().map(value_text))?;
+    }
+    writer_bytes(writer)
+}
+
+// `into_inner` flushes the writer and hands back the buffer and this function transforms the error
+// into `csv::Error`
+fn writer_bytes(writer: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
+    writer
+        .into_inner()
+        .map_err(|error| ComputeError::Csv(csv::Error::from(error.into_error())))
 }
 
 fn value_text(value: &Value) -> String {
@@ -80,44 +85,4 @@ fn value_text(value: &Value) -> String {
         Value::Float64(value) => value.to_string(),
         Value::Boolean(value) => value.to_string(),
     }
-}
-
-fn separate_with(c: char) -> impl Fn(String, String) -> String {
-    move |mut acc, next| {
-        if !acc.is_empty() {
-            acc.push(c);
-        }
-        acc.push_str(&next);
-        acc
-    }
-}
-
-fn lines(mut acc: String, line: String) -> String {
-    acc.push_str(&line);
-    acc.push('\n');
-    acc
-}
-
-fn escape_csv_field(value: &str) -> String {
-    // CSV requires fields with special characters (comma, quote, CR, LF)
-    // to be escaped by quotes (so field: a,b,c becomes "a,b,c" in CSV).
-    // Quotes additionally need to be escaped with another quote
-    // (field: TV 55" becomes "TV 55""" in CSV).
-    if !value
-        .bytes()
-        .any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'))
-    {
-        return value.to_string();
-    }
-
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for c in value.chars() {
-        if c == '"' {
-            result.push('"');
-        }
-        result.push(c);
-    }
-    result.push('"');
-    result
 }
