@@ -168,12 +168,10 @@ async fn execute_command_inner(
         writer.upload_data(Bytes::from(output.bytes), &path).await?;
         size_bytes += output_size;
 
-        if matches!(output.format, quark_compute::TaskOutputFormat::JsonLines)
-            && path.contains("/shuffle/")
-        {
+        if let Some(partition_index) = output.shuffle_partition {
             shuffle_artifacts.push(proto::ShuffleArtifact {
                 stage_id,
-                partition_index: command.partition_index,
+                partition_index,
                 path,
                 size_bytes: output_size,
             });

@@ -31,6 +31,7 @@ pub async fn execute_task(task: ExecutionTask, input: &[u8]) -> Result<TaskOutpu
         },
         bytes,
         row_count: rows.len(),
+        shuffle_partition: None,
     })
 }
 

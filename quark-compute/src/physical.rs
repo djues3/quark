@@ -44,6 +44,7 @@ pub async fn execute_physical_task(
                     format: TaskOutputFormat::JsonLines,
                     bytes,
                     row_count: records.len(),
+                    shuffle_partition: Some(partition_index as u32),
                 });
             }
 
@@ -85,5 +86,6 @@ fn sink_output(sink: &Sink, stage_id: u32, task_id: String, rows: Vec<Row>) -> R
         },
         bytes,
         row_count: rows.len(),
+        shuffle_partition: None,
     })
 }

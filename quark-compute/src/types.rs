@@ -23,6 +23,8 @@ pub struct TaskOutput {
     pub format: TaskOutputFormat,
     pub bytes: Vec<u8>,
     pub row_count: usize,
+    /// Some(i) for shuffle partition outputs, None for sink outputs.
+    pub shuffle_partition: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
