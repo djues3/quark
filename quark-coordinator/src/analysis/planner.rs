@@ -77,12 +77,17 @@ fn select_worker(
         .ok_or(AnalysisError::NoAvailableWorker(block_id))
 }
 
-fn select_any_worker(cluster: &Registry) -> Result<WorkerId, AnalysisError> {
-    cluster
+fn select_reduce_workers(cluster: &Registry) -> Result<Vec<WorkerId>, AnalysisError> {
+    let workers = cluster
         .workers
         .iter()
-        .find_map(|entry| (entry.status == WorkerStatus::Live).then_some(*entry.key()))
-        .ok_or(AnalysisError::NoAvailableStageWorker)
+        .filter(|entry| entry.status == WorkerStatus::Live)
+        .map(|entry| *entry.key())
+        .collect::<Vec<_>>();
+    if workers.is_empty() {
+        return Err(AnalysisError::NoAvailableStageWorker);
+    }
+    Ok(workers)
 }
 
 fn plan_physical_tasks(
@@ -244,9 +249,10 @@ fn plan_aggregate_tasks(
         });
     }
 
-    let reduce_worker = select_any_worker(cluster)?;
+    let reduce_workers = select_reduce_workers(cluster)?;
     let mut final_task_ids = Vec::with_capacity(DEFAULT_SHUFFLE_PARTITIONS as usize);
     for partition_index in 0..DEFAULT_SHUFFLE_PARTITIONS {
+        let reduce_worker = reduce_workers[partition_index as usize % reduce_workers.len()];
         let task_id = format!("{job_id}-stage-1-task-{partition_index}");
         let physical_plan = PhysicalTaskPlan {
             job_id: job_id.to_string(),
