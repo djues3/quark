@@ -27,7 +27,7 @@ cargo test --locked --doc
 - `quark-client` — high-level client (`BlockWriter`/`BlockReader`, `QuarkContext`); used by the CLI *and* by workers during shuffle.
 - `quark-cli` — user CLI (`fs`, `get`, `put`).
 
-Config is figment-layered: defaults `< coordinator.toml|worker.toml` `< env `QUARK_COORD_*`/`QUARK_WORKER_*` `<` CLI flags. Coordinator default is `[::1]:50000` — IPv6 loopback; clients and workers address it as `http://[::1]:50000`.
+Config is figment-layered: defaults `< coordinator.toml|worker.toml` `< env`QUARK_COORD_*`/`QUARK_WORKER_*` `<` CLI flags. Coordinator default is `[::1]:50000` — IPv6 loopback; clients and workers address it as `http://[::1]:50000`.
 
 ## Dev loop
 
@@ -40,3 +40,7 @@ Config is figment-layered: defaults `< coordinator.toml|worker.toml` `< env `QUA
 - `plans/` is gitignored but holds approved design docs (e.g. multi-block deferred-head scan plan referencing exact files/line numbers in `quark-coordinator/src/analysis/`). Read the current plan before touching the analysis pipeline.
 - Analysis shuffle/tail artifacts live under `/_quark/analysis/{job}/...`; codec is rkyv (`quark-plan/src/codec.rs`).
 - Server binaries log via `quark_core::tracing::init_tracing_subscriber`; the `quark_worker` default log name is rewritten to `quark-worker-{hostname}` in `quark-worker/src/main.rs`.
+
+## Current project state
+
+- The project is in a before-alpha state. There are no users. Do not worry about backwards compatibility.
