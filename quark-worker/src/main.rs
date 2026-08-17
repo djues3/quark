@@ -9,16 +9,19 @@ use quark_core::proto::{
 use quark_core::tracing::{accept_trace, record_trace_id};
 use quark_worker::config::WorkerConfig;
 use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::{AnalysisDaemon, DaemonManager, Heartbeater, PartFileSweeper};
+use quark_worker::worker::{
+    AnalysisDaemon, DaemonExit, DaemonManager, Heartbeater, PartFileSweeper,
+};
 use std::fmt::Debug;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::http;
 use tonic::transport::{Channel, Server};
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -84,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Quark worker listening on {}", addr);
 
-    Server::builder()
+    let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel();
+    let server = Server::builder()
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_grpc().make_span_with(make_span))
@@ -92,11 +96,29 @@ async fn main() -> anyhow::Result<()> {
                 .map_request(accept_trace),
         )
         .add_service(WorkerServiceServer::new(worker))
-        .serve_with_incoming(TcpListenerStream::new(listener))
-        .await
-        .context("grpc server failed")?;
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+            let _ = server_shutdown_rx.await;
+        });
+    let mut server_handle = tokio::spawn(server);
 
-    // quark_core::net::serve_grpc(addr, router).await?;
+    let server_result = tokio::select! {
+        result = &mut server_handle => result,
+        exit = daemons.join_next() => {
+            match exit {
+                DaemonExit::Clean => info!("a daemon stopped; shutting down worker"),
+                DaemonExit::Failed(error) => {
+                    warn!("a daemon failed: {error:?}; shutting down worker")
+                }
+                DaemonExit::Panicked => warn!("a daemon panicked; shutting down worker"),
+            }
+            let _ = server_shutdown_tx.send(());
+            server_handle.await
+        }
+    };
+
+    info!("Shutting down daemons...");
+    daemons.shutdown_and_join().await;
+    server_result.context("grpc server task failed")??;
 
     Ok(())
 }

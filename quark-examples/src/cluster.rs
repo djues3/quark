@@ -95,7 +95,7 @@ impl Cluster {
             let channel = net::connect_grpc(coordinator_uri.clone()).await?;
             let daemon = AnalysisDaemon::new(worker_id, channel, operator, coordinator_uri.clone());
             tokio::spawn(async move {
-                let _ = WorkerDaemon::run(daemon).await;
+                let _ = WorkerDaemon::run(daemon, tokio_util::sync::CancellationToken::new()).await;
             });
 
             nodes.push(Node {

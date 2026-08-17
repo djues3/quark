@@ -9,6 +9,7 @@ use quark_worker::worker::WorkerDaemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use uuid::Uuid;
 
@@ -69,7 +70,7 @@ async fn test_incremental_update_e2e() {
         update_rx,
         update_tx.clone(),
     );
-    tokio::spawn(heartbeat_daemon.run());
+    tokio::spawn(heartbeat_daemon.run(CancellationToken::new()));
 
     // 5. Simulate a block upload in WorkerService
     let worker_service = WorkerService {

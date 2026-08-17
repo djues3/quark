@@ -7,6 +7,7 @@ use quark_worker::worker::{Heartbeater, WorkerDaemon};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use uuid::Uuid;
 
@@ -91,7 +92,7 @@ async fn test_block_report_e2e() {
     );
 
     // We expect the daemon to send the report on startup
-    tokio::spawn(heartbeat_daemon.run());
+    tokio::spawn(heartbeat_daemon.run(CancellationToken::new()));
 
     // 5. Verify coordinator state
     // Give some time for the report to be sent and processed
@@ -190,7 +191,7 @@ async fn test_block_report_multiple_workers() {
 
     // 3. Start daemons
     for daemon in worker_daemons {
-        tokio::spawn(daemon.run());
+        tokio::spawn(daemon.run(CancellationToken::new()));
     }
 
     // 4. Verify coordinator state

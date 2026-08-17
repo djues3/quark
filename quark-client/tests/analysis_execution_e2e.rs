@@ -7,6 +7,7 @@ use quark_worker::worker::AnalysisDaemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
 #[tokio::test]
@@ -70,7 +71,8 @@ async fn submits_and_executes_text_lines_analysis_job() {
         .unwrap();
     let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
-        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
+        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon, CancellationToken::new())
+            .await;
     });
 
     let mut setup_coordinator = quark_client::CoordinatorClient::connect(
@@ -192,7 +194,8 @@ async fn submits_and_executes_structured_csv_analysis_job() {
         .unwrap();
     let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
-        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
+        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon, CancellationToken::new())
+            .await;
     });
 
     let mut setup_coordinator = quark_client::CoordinatorClient::connect(
@@ -327,7 +330,8 @@ async fn submits_and_executes_grouped_csv_aggregate_job() {
         .unwrap();
     let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
-        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
+        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon, CancellationToken::new())
+            .await;
     });
 
     let mut setup_coordinator = quark_client::CoordinatorClient::connect(
@@ -479,7 +483,8 @@ async fn submits_and_executes_global_csv_aggregate_job() {
         .unwrap();
     let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
-        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
+        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon, CancellationToken::new())
+            .await;
     });
 
     let mut setup_coordinator = quark_client::CoordinatorClient::connect(
@@ -645,7 +650,8 @@ async fn spawn_cluster(temp_dir: &TempDir) -> TestCluster {
         .unwrap();
     let analysis_daemon = AnalysisDaemon::new(worker_id, channel, operator, coord_uri.clone());
     tokio::spawn(async move {
-        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon).await;
+        let _ = quark_worker::worker::WorkerDaemon::run(analysis_daemon, CancellationToken::new())
+            .await;
     });
 
     TestCluster { coord_uri }

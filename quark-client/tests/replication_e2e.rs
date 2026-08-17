@@ -11,6 +11,7 @@ use quark_worker::worker::WorkerDaemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
 #[tokio::test]
@@ -80,7 +81,7 @@ async fn test_replication_e2e() {
         update1_rx,
         update1_tx.clone(),
     );
-    tokio::spawn(heartbeat1.run());
+    tokio::spawn(heartbeat1.run(CancellationToken::new()));
 
     let worker1_service = WorkerService {
         fs: operator1.clone(),
@@ -154,7 +155,7 @@ async fn test_replication_e2e() {
         update2_rx,
         update2_tx.clone(),
     );
-    tokio::spawn(heartbeat2.run());
+    tokio::spawn(heartbeat2.run(CancellationToken::new()));
 
     let worker2_service = WorkerService {
         fs: operator2.clone(),

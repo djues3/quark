@@ -13,6 +13,8 @@ use tower::ServiceBuilder;
 use tracing::{Instrument, debug, info, warn};
 use uuid::Uuid;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::worker::WorkerDaemon;
 
 pub struct Heartbeater {
@@ -31,7 +33,7 @@ impl WorkerDaemon for Heartbeater {
         "heartbeat_daemon"
     }
 
-    async fn run(self) -> anyhow::Result<()> {
+    async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let name_token = MetadataValue::try_from(&self.worker_name).expect("Name should be ASCII");
         let id_token = MetadataValue::from(self.worker_id);
 
@@ -55,73 +57,85 @@ impl WorkerDaemon for Heartbeater {
         let mut client = CoordinatorServiceClient::new(channel);
         let mut interval = tokio::time::interval(self.interval);
         let mut update_rx = self.update_rx;
+        let mut pending_updates = Vec::new();
 
         loop {
-            interval.tick().await;
-
-            let mut incremental_updates = Vec::new();
-            while let Ok(update) = update_rx.try_recv() {
-                incremental_updates.push(update);
-            }
-
-            async {
-                debug!("Sending heartbeat to coordinator...");
-                let res = client
-                    .heartbeat(Request::new(HeartbeatRequest {
-                        incremental_updates,
-                    }))
-                    .await;
-                match res {
-                    Ok(res) => {
-                        debug!("Heartbeat ok");
-                        let inner = res.into_inner();
-                        for command in inner.commands {
-                            if let Some(command) = command.command {
-                                match command {
-                                    proto::worker_command::Command::Delete(delete) => {
-                                        if let Some(block_id) = delete.block_id {
-                                            let uuid = block_id.to_uuid();
-                                            info!("Deleting block {} per coordinator command", uuid);
-                                            if let Err(e) = self.fs.delete(&uuid.to_string()).await {
-                                                warn!("Failed to delete block {}: {}", uuid, e);
-                                            }
-                                        }
-                                    }
-                                    proto::worker_command::Command::Replicate(replicate) => {
-                                        let block_id = replicate.block_id;
-                                        let sources = replicate.source_workers;
-                                        let fs = self.fs.clone();
-                                        let update_tx = self.update_tx.clone();
-
-                                        tokio::spawn(async move {
-                                            if let Some(block_id) = block_id {
-                                                let uuid = block_id.to_uuid();
-                                                info!("Starting replication for block {} from {} sources", uuid, sources.len());
-                                                match Self::download_and_save(fs, block_id, sources).await {
-                                                    Ok(size) => {
-                                                        info!("Successfully replicated block {}, size: {}", uuid, size);
-                                                        let _ = update_tx.send(proto::BlockStatusUpdate {
-                                                            block_id: Some(block_id),
-                                                            status: proto::block_status_update::Status::Finalized as i32,
-                                                            size,
-                                                        }).await;
-                                                    }
-                                                    Err(e) => {
-                                                        warn!("Failed to replicate block {}: {}", uuid, e);
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("Heartbeat daemon shutting down");
+                    return Ok(());
+                }
+                _ = interval.tick() => {
+                    let updates = std::mem::take(&mut pending_updates);
+                    async {
+                        debug!("Sending heartbeat to coordinator...");
+                        let res = client
+                            .heartbeat(Request::new(HeartbeatRequest {
+                                incremental_updates: updates,
+                            }))
+                            .await;
+                        match res {
+                            Ok(res) => {
+                                debug!("Heartbeat ok");
+                                let inner = res.into_inner();
+                                for command in inner.commands {
+                                    if let Some(command) = command.command {
+                                        match command {
+                                            proto::worker_command::Command::Delete(delete) => {
+                                                if let Some(block_id) = delete.block_id {
+                                                    let uuid = block_id.to_uuid();
+                                                    info!("Deleting block {} per coordinator command", uuid);
+                                                    if let Err(e) = self.fs.delete(&uuid.to_string()).await {
+                                                        warn!("Failed to delete block {}: {}", uuid, e);
                                                     }
                                                 }
                                             }
-                                        });
+                                            proto::worker_command::Command::Replicate(replicate) => {
+                                                let block_id = replicate.block_id;
+                                                let sources = replicate.source_workers;
+                                                let fs = self.fs.clone();
+                                                let update_tx = self.update_tx.clone();
+
+                                                tokio::spawn(async move {
+                                                    if let Some(block_id) = block_id {
+                                                        let uuid = block_id.to_uuid();
+                                                        info!("Starting replication for block {} from {} sources", uuid, sources.len());
+                                                        match Self::download_and_save(fs, block_id, sources).await {
+                                                            Ok(size) => {
+                                                                info!("Successfully replicated block {}, size: {}", uuid, size);
+                                                                let _ = update_tx.send(proto::BlockStatusUpdate {
+                                                                    block_id: Some(block_id),
+                                                                    status: proto::block_status_update::Status::Finalized as i32,
+                                                                    size,
+                                                                }).await;
+                                                            }
+                                                            Err(e) => {
+                                                                warn!("Failed to replicate block {}: {}", uuid, e);
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            Err(err) => warn!("Error while sending heartbeat to coordinator: {err}"),
                         }
                     }
-                    Err(err) => warn!("Error while sending heartbeat to coordinator: {err}"),
+                        .instrument(tracing::info_span!("heartbeat"))
+                        .await;
+                }
+                update = update_rx.recv() => {
+                    match update {
+                        Some(update) => pending_updates.push(update),
+                        None => {
+                            info!("Block status update channel closed; stopping heartbeat");
+                            return Ok(());
+                        }
+                    }
                 }
             }
-                .instrument(tracing::info_span!("heartbeat"))
-                .await;
         }
     }
 }

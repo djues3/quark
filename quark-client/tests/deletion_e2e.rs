@@ -6,6 +6,7 @@ use quark_worker::worker::{Heartbeater, PartFileSweeper, WorkerDaemon};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
 #[tokio::test]
@@ -78,7 +79,7 @@ async fn test_deletion_e2e() {
         update_rx,
         update_tx,
     );
-    tokio::spawn(heartbeat_daemon.run());
+    tokio::spawn(heartbeat_daemon.run(CancellationToken::new()));
 
     let identity = ClientIdentity::new_client(123);
     let writer_config = BlockWriterConfig::default()
@@ -180,7 +181,7 @@ async fn test_part_file_gc() {
         Duration::from_millis(100),
     );
 
-    let handle = tokio::spawn(sweeper.run());
+    let handle = tokio::spawn(sweeper.run(CancellationToken::new()));
 
     tokio::time::sleep(Duration::from_millis(500)).await;
 

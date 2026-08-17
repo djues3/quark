@@ -14,6 +14,7 @@ use quark_plan::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 use tonic::transport::Channel;
 use tracing::{debug, info, warn};
@@ -34,7 +35,7 @@ impl WorkerDaemon for AnalysisDaemon {
         "analysis_daemon"
     }
 
-    async fn run(self) -> anyhow::Result<()> {
+    async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let (sender, receiver) = mpsc::channel(32);
         sender
             .send(worker_message(proto::worker_to_coordinator::Message::Init(
@@ -59,61 +60,71 @@ impl WorkerDaemon for AnalysisDaemon {
         let head_contexts: Arc<Mutex<HashMap<String, oneshot::Sender<proto::HeadContext>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        while let Some(message) = stream.next().await {
-            let message = message?;
-            match message.message {
-                Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
-                    let (head_tx, head_rx) = oneshot::channel();
-                    head_contexts
-                        .lock()
-                        .expect("head context map poisoned")
-                        .insert(command.task_id.clone(), head_tx);
-                    let sender = sender.clone();
-                    let fs = self.fs.clone();
-                    let coordinator_addr = self.coordinator_addr.clone();
-                    let worker_id = self.worker_id;
-                    let head_contexts = head_contexts.clone();
-                    tokio::spawn(async move {
-                        // TODO handle analysis failure
-                        if let Err(error) = execute_command(
-                            worker_id,
-                            fs,
-                            coordinator_addr,
-                            command,
-                            sender,
-                            head_rx,
-                            head_contexts,
-                        )
-                        .await
-                        {
-                            warn!(error = %error, "Analysis task failed before reporting result");
-                        }
-                    });
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("Analysis daemon shutting down");
+                    return Ok(());
                 }
-                Some(proto::coordinator_to_worker::Message::HeadContext(context)) => {
-                    let task_id = context.task_id.clone();
-                    if let Some(sender) = head_contexts
-                        .lock()
-                        .expect("head context map poisoned")
-                        .remove(&task_id)
-                    {
-                        if sender.send(context).is_err() {
-                            debug!(task_id = %task_id, "head context receiver already closed");
+                message = stream.next() => {
+                    let Some(message) = message else {
+                        info!("Coordinator closed the analysis stream; stopping");
+                        return Ok(());
+                    };
+                    let message = message?;
+                    match message.message {
+                        Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
+                            let (head_tx, head_rx) = oneshot::channel();
+                            head_contexts
+                                .lock()
+                                .expect("head context map poisoned")
+                                .insert(command.task_id.clone(), head_tx);
+                            let sender = sender.clone();
+                            let fs = self.fs.clone();
+                            let coordinator_addr = self.coordinator_addr.clone();
+                            let worker_id = self.worker_id;
+                            let head_contexts = head_contexts.clone();
+                            tokio::spawn(async move {
+                                // TODO handle analysis failure
+                                if let Err(error) = execute_command(
+                                    worker_id,
+                                    fs,
+                                    coordinator_addr,
+                                    command,
+                                    sender,
+                                    head_rx,
+                                    head_contexts,
+                                )
+                                .await
+                                {
+                                    warn!(error = %error, "Analysis task failed before reporting result");
+                                }
+                            });
                         }
-                    } else {
-                        warn!(task_id = %task_id, "head context for unknown or finished task");
+                        Some(proto::coordinator_to_worker::Message::HeadContext(context)) => {
+                            let task_id = context.task_id.clone();
+                            if let Some(sender) = head_contexts
+                                .lock()
+                                .expect("head context map poisoned")
+                                .remove(&task_id)
+                            {
+                                if sender.send(context).is_err() {
+                                    debug!(task_id = %task_id, "head context receiver already closed");
+                                }
+                            } else {
+                                warn!(task_id = %task_id, "head context for unknown or finished task");
+                            }
+                        }
+                        Some(proto::coordinator_to_worker::Message::ReplicateBlock(_))
+                        | Some(proto::coordinator_to_worker::Message::DeleteBlock(_))
+                        | Some(proto::coordinator_to_worker::Message::RequestFullReport(_)) => {
+                            debug!("Ignoring non-analysis command on analysis stream");
+                        }
+                        None => {}
                     }
                 }
-                Some(proto::coordinator_to_worker::Message::ReplicateBlock(_))
-                | Some(proto::coordinator_to_worker::Message::DeleteBlock(_))
-                | Some(proto::coordinator_to_worker::Message::RequestFullReport(_)) => {
-                    debug!("Ignoring non-analysis command on analysis stream");
-                }
-                None => {}
             }
         }
-
-        Ok(())
     }
 }
 

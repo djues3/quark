@@ -1,5 +1,8 @@
 use std::time::Duration;
 
+use async_stream::stream;
+use tokio_stream::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 use tracing::{info, warn};
 
@@ -18,6 +21,19 @@ impl PartFileSweeper {
             fs,
             threshold,
             interval,
+        }
+    }
+
+    /// Infinite stream of sweep ticks, terminating when `shutdown` is cancelled.
+    fn sweep_ticks(&self, shutdown: CancellationToken) -> impl Stream<Item = ()> + '_ {
+        stream! {
+            let mut interval = tokio::time::interval(self.interval);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = interval.tick() => yield (),
+                }
+            }
         }
     }
 
@@ -54,13 +70,13 @@ impl WorkerDaemon for PartFileSweeper {
         "part_file_sweeper_daemon"
     }
 
-    async fn run(self) -> anyhow::Result<()> {
-        let mut interval = tokio::time::interval(self.interval);
-        loop {
-            interval.tick().await;
+    async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let mut ticks = Box::pin(self.sweep_ticks(shutdown));
+        while let Some(()) = ticks.next().await {
             if let Err(e) = self.sweep().await {
                 warn!("Failed to sweep part files: {e}");
             }
         }
+        Ok(())
     }
 }
