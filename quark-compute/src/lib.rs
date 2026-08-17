@@ -727,6 +727,18 @@ mod tests {
     }
 
     #[test]
+    fn json_lines_chain_rejects_invalid_utf8_across_a_boundary() {
+        let plan = block_json_lines_plan();
+        let first = scan_block(&plan, b"{\"path\":\"/", false, false).unwrap();
+        let second = scan_block(&plan, b"\xff\",\"status\":1}\n", true, true).unwrap();
+
+        let result = merge_scan_block(&plan, second, &first.tail, None, true);
+        assert!(
+            matches!(result, Err(crate::ComputeError::InvalidStructuredInput(message)) if message.contains("UTF-8"))
+        );
+    }
+
+    #[test]
     fn multi_block_chain_matches_single_block_for_grouped_aggregate_input() {
         // The rows produced by the chain feed partial aggregation; validate
         // the chain against a single-block scan of the same data.
