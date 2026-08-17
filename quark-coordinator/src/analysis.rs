@@ -72,6 +72,10 @@ pub struct TaskState {
     pub queued: bool,
     pub command: proto::ExecuteTaskCommand,
     pub shuffle_artifacts: Vec<ShuffleInput>,
+    /// Tail artifact (path, size) reported by a chained task for its successor.
+    pub tail_artifact: Option<(String, u64)>,
+    /// CSV name->index column map reported by the task that consumed the header.
+    pub csv_column_map: std::collections::HashMap<String, u32>,
     pub error: Option<String>,
     pub result_size_bytes: u64,
 }
@@ -287,6 +291,8 @@ mod tests {
                 result_data: Vec::new(),
                 result_size_bytes: 0,
                 shuffle_artifacts: Vec::new(),
+                tail_artifact: None,
+                csv_column_map: std::collections::HashMap::new(),
             })
             .await;
 
@@ -376,6 +382,8 @@ mod tests {
                         .to_string(),
                     size_bytes: 16,
                 }],
+                tail_artifact: None,
+                csv_column_map: std::collections::HashMap::new(),
             })
             .await;
         let pending_commands = manager.pending_commands(worker_id);
@@ -393,9 +401,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_job_rejects_multi_block_record_sources() {
-        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+    async fn multi_block_job_plans_a_chained_task_per_block() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(3).await;
         let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
 
         let state = manager
             .submit_job(
@@ -411,9 +420,121 @@ mod tests {
             )
             .await;
 
-        assert_eq!(state.status, proto::AnalysisJobStatus::Failed);
-        assert!(state.error.unwrap().contains("spans multiple blocks"));
-        assert!(manager.pending_commands(WorkerId(0)).is_empty());
+        assert_eq!(state.status, proto::AnalysisJobStatus::Pending);
+        let commands = manager.pending_commands(worker_id);
+        assert_eq!(commands.len(), 3);
+        for command in &commands {
+            let physical_plan = decode_physical_task_plan(&command.execution_plan).unwrap();
+            let PhysicalTaskKind::ScanWrite { source, .. } = &physical_plan.kind else {
+                panic!("expected scan write task");
+            };
+            assert_eq!(source.partition_index, command.partition_index);
+            assert_eq!(source.is_last_block, command.partition_index == 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn succeeded_chained_task_pushes_head_context_to_successor() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let (sender, mut receiver) = mpsc::channel(4);
+        manager.register_worker_stream(worker_id, sender).await;
+
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        assert_eq!(state.stages[0].task_ids.len(), 2);
+        let successor_id = state.stages[0].task_ids[1].clone();
+        let predecessor_id = state.stages[0].task_ids[0].clone();
+
+        // Drain the two execute-task commands from the stream.
+        for _ in 0..2 {
+            let message = receiver.recv().await.unwrap().unwrap();
+            assert!(matches!(
+                message.message,
+                Some(proto::coordinator_to_worker::Message::ExecuteTask(_))
+            ));
+        }
+
+        manager
+            .handle_task_result(proto::TaskResult {
+                task_id: predecessor_id,
+                result_data: Vec::new(),
+                result_size_bytes: 9,
+                shuffle_artifacts: Vec::new(),
+                tail_artifact: Some(proto::TailArtifact {
+                    path: "/_quark/analysis/job/tails/part-0".to_string(),
+                    size_bytes: 9,
+                }),
+                csv_column_map: std::collections::HashMap::from([("path".to_string(), 3)]),
+            })
+            .await;
+
+        let message = receiver.recv().await.unwrap().unwrap();
+        let Some(proto::coordinator_to_worker::Message::HeadContext(context)) = message.message
+        else {
+            panic!("expected head context push, got: {message:?}");
+        };
+        assert_eq!(context.task_id, successor_id);
+        assert_eq!(context.tail_path, "/_quark/analysis/job/tails/part-0");
+        assert_eq!(context.tail_size_bytes, 9);
+        assert_eq!(
+            context.csv_column_map,
+            std::collections::HashMap::from([("path".to_string(), 3)])
+        );
+    }
+
+    #[tokio::test]
+    async fn last_block_task_does_not_push_head_context() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(1).await;
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let (sender, mut receiver) = mpsc::channel(1);
+        manager.register_worker_stream(worker_id, sender).await;
+
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        let message = receiver.recv().await.unwrap().unwrap();
+        let Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) = message.message
+        else {
+            panic!("expected execute task command");
+        };
+        manager
+            .handle_task_result(proto::TaskResult {
+                task_id: command.task_id,
+                result_data: Vec::new(),
+                result_size_bytes: 0,
+                shuffle_artifacts: Vec::new(),
+                tail_artifact: None,
+                csv_column_map: std::collections::HashMap::new(),
+            })
+            .await;
+
+        assert!(receiver.try_recv().is_err(), "no head context expected");
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Succeeded
+        );
     }
 
     #[tokio::test]

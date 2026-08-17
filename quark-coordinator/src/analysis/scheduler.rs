@@ -9,7 +9,7 @@ use tonic::Status;
 
 use crate::WorkerId;
 
-use super::{AnalysisJobManager, StageState};
+use super::{AnalysisJobManager, StageState, TaskKind};
 
 impl AnalysisJobManager {
     pub async fn register_worker_stream(
@@ -60,13 +60,69 @@ impl AnalysisJobManager {
                     size_bytes: artifact.size_bytes,
                 })
                 .collect();
+            task.tail_artifact = result
+                .tail_artifact
+                .map(|artifact| (artifact.path, artifact.size_bytes));
+            task.csv_column_map = result.csv_column_map;
             task.job_id.clone()
         } else {
             return;
         };
 
         self.enqueue_ready_stages(&job_id).await;
+        self.push_successor_head_context(&job_id, &result.task_id)
+            .await;
         self.refresh_job_status(&job_id);
+    }
+
+    /// Pushes the head context of a succeeded stage-0 task to its successor in
+    /// the same file's block chain: the predecessor's tail artifact plus the
+    /// CSV column map, so the successor can decode its held head record.
+    pub(super) async fn push_successor_head_context(&self, job_id: &str, predecessor_id: &str) {
+        let Some(predecessor) = self.tasks.get(predecessor_id) else {
+            return;
+        };
+        if predecessor.stage_id != 0
+            || !matches!(
+                predecessor.kind,
+                TaskKind::ScanWrite | TaskKind::PartialAggregate
+            )
+        {
+            return;
+        }
+        let successor_id = format!("{job_id}-stage-0-task-{}", predecessor.partition_index + 1);
+        let Some(successor) = self.tasks.get(&successor_id) else {
+            return;
+        };
+
+        let (tail_path, tail_size_bytes) = match &predecessor.tail_artifact {
+            Some((path, size)) => (path.clone(), *size),
+            None => (String::new(), 0),
+        };
+        let message = proto::CoordinatorToWorker {
+            message: Some(proto::coordinator_to_worker::Message::HeadContext(
+                proto::HeadContext {
+                    task_id: successor_id,
+                    tail_path,
+                    tail_size_bytes,
+                    csv_column_map: predecessor.csv_column_map.clone(),
+                },
+            )),
+        };
+
+        let Some(worker_id) = successor.assigned_worker else {
+            return;
+        };
+        let Some(sender) = self
+            .command_senders
+            .get(&worker_id)
+            .map(|sender| sender.clone())
+        else {
+            return;
+        };
+        if sender.send(Ok(message)).await.is_err() {
+            self.unregister_worker_stream(worker_id);
+        }
     }
 
     pub(super) async fn enqueue_ready_stages(&self, job_id: &str) {

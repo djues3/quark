@@ -9,16 +9,19 @@ mod row;
 mod types;
 
 pub use error::{ComputeError, Result};
+pub use input::{BlockScan, MergedBlock, merge_scan_block, scan_block};
 pub use logical::execute_task;
-pub use physical::execute_physical_task;
+pub use physical::{execute_physical_task, partial_aggregate_outputs, scan_write_output};
+pub use row::Row;
 pub use types::{ExecutionTask, PhysicalTaskInput, TaskOutput, TaskOutputFormat, Value};
 
 #[cfg(test)]
 mod tests {
     use crate::aggregate::{final_aggregate, partial_aggregate, serialize_shuffle_records};
     use crate::expr::eval_expr;
-    use crate::input::{decode_csv, decode_json_lines};
+    use crate::input::{decode_csv, decode_json_lines, merge_scan_block, scan_block};
     use crate::logical::execute_logical_plan;
+    use crate::output::serialize_rows;
     use crate::row::Row;
     use crate::{
         ExecutionTask, PhysicalTaskInput, TaskOutputFormat, Value, execute_physical_task,
@@ -498,6 +501,7 @@ mod tests {
             partition_index: 0,
             source_path: "/requests.csv".to_string(),
             block_id: "block".to_string(),
+            is_last_block: true,
         }
     }
 
@@ -510,5 +514,251 @@ mod tests {
             Field::new("region", DataType::Utf8, true),
         ])
         .unwrap()
+    }
+
+    /// Simulates the worker-side multi-block flow over a chain of blocks:
+    /// eager scan, head merge with the predecessor's tail, tail reporting, and
+    /// CSV column-map propagation. Returns the concatenated evaluated rows.
+    fn run_block_chain(plan: &LogicalPlan, blocks: &[&[u8]]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut pred_tail = Vec::new();
+        let mut csv_column_map = None;
+        for (index, block) in blocks.iter().enumerate() {
+            let has_predecessor = index > 0;
+            let is_last = index + 1 == blocks.len();
+            let scan = scan_block(plan, block, is_last, has_predecessor).unwrap();
+            if has_predecessor {
+                let merged =
+                    merge_scan_block(plan, scan, &pred_tail, csv_column_map.clone(), is_last)
+                        .unwrap();
+                rows.extend(merged.rows);
+                pred_tail = merged.tail;
+                if merged.csv_column_map.is_some() {
+                    csv_column_map = merged.csv_column_map;
+                }
+            } else {
+                rows.extend(scan.rows);
+                pred_tail = scan.tail;
+                if scan.csv_column_map.is_some() {
+                    csv_column_map = scan.csv_column_map;
+                }
+            }
+        }
+        rows
+    }
+
+    fn assert_chain_matches_single_block(plan: &LogicalPlan, blocks: &[&[u8]]) {
+        let whole: Vec<u8> = blocks.concat();
+        let single = execute_logical_plan(plan, &whole).unwrap();
+        let chained = run_block_chain(plan, blocks);
+        let single_encoded =
+            String::from_utf8(serialize_rows(&single, OutputFormat::JsonLines).unwrap()).unwrap();
+        let chained_encoded =
+            String::from_utf8(serialize_rows(&chained, OutputFormat::JsonLines).unwrap()).unwrap();
+        assert_eq!(
+            chained_encoded, single_encoded,
+            "chain results differ from single-block run for blocks {blocks:?}"
+        );
+    }
+
+    fn block_lines_plan() -> LogicalPlan {
+        LogicalPlan::Lines {
+            input: Box::new(LogicalPlan::TextFile {
+                path: "/input.log".to_string(),
+            }),
+        }
+    }
+
+    fn block_csv_plan() -> LogicalPlan {
+        LogicalPlan::Csv {
+            path: "/requests.csv".to_string(),
+            schema: Schema::new([
+                Field::new("path", DataType::Utf8, false),
+                Field::new("status", DataType::Int64, false),
+                Field::new("message", DataType::Utf8, true),
+            ])
+            .unwrap(),
+            options: CsvOptions::default(),
+        }
+    }
+
+    fn block_json_lines_plan() -> LogicalPlan {
+        LogicalPlan::JsonLines {
+            path: "/requests.jsonl".to_string(),
+            schema: Schema::new([
+                Field::new("path", DataType::Utf8, false),
+                Field::new("status", DataType::Int64, false),
+            ])
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn lines_chain_reconstructs_records_across_unaligned_boundaries() {
+        let plan = block_lines_plan();
+        let blocks: &[&[u8]] = &[b"INFO o", b"k\nERRO", b"R bro", b"ken\nER", b"ROR bad\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn lines_chain_boundary_landing_exactly_on_terminator() {
+        let plan = block_lines_plan();
+        let blocks: &[&[u8]] = &[b"a\n", b"b\n", b"c\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn lines_chain_record_spanning_three_blocks() {
+        let plan = block_lines_plan();
+        let blocks: &[&[u8]] = &[b"a\nbc", b"def", b"ghi\nj\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn lines_chain_file_without_trailing_newline() {
+        let plan = block_lines_plan();
+        let blocks: &[&[u8]] = &[b"a\n", b"b\n", b"c"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn lines_chain_empty_middle_block_keeps_tail_flowing() {
+        let plan = block_lines_plan();
+        let blocks: &[&[u8]] = &[b"a\nb", b"", b"c\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn lines_chain_with_filter_and_project() {
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(block_lines_plan()),
+                predicate: col("line").contains(lit("ERROR")),
+            }),
+            exprs: vec![col("line").alias("message")],
+        };
+        let blocks: &[&[u8]] = &[b"INFO o", b"k\nERRO", b"R bro", b"ken\nER", b"ROR bad\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_quoted_field_crossing_boundaries() {
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[
+            b"path,statu",
+            b"s,message\n",
+            b"/ok,200,\"b",
+            b"ad, with \"",
+            b"\"quotes\"\"\"",
+            b"\n/fail,50",
+            b"0,plain\n",
+        ];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_header_spans_first_block_boundary() {
+        let plan = block_csv_plan();
+        // Header "status,path,message" spans the first boundary; the schema
+        // order differs from the header order, exercising map resolution.
+        let blocks: &[&[u8]] = &[
+            b"status,p",
+            b"ath,message\n",
+            b"200,/ok,done\n",
+            b"500,/fail,\"bad, multi",
+            b"line\"\n",
+        ];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_header_order_differs_from_schema_order() {
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[
+            b"status,path,message\n",
+            b"200,/ok,one\n",
+            b"500,/fail,two\n",
+        ];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_record_spanning_three_blocks() {
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[b"path,status,message\n/a,1,\"x", b"y", b"z\"\n/b,2,plain\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_eof_without_trailing_newline() {
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[b"path,status,message\n", b"/a,1,plain"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_headerless_positional_decode() {
+        let plan = LogicalPlan::Csv {
+            path: "/requests.csv".to_string(),
+            schema: Schema::new([
+                Field::new("path", DataType::Utf8, false),
+                Field::new("status", DataType::Int64, false),
+                Field::new("message", DataType::Utf8, true),
+            ])
+            .unwrap(),
+            options: CsvOptions {
+                has_header: false,
+                delimiter: b',',
+            },
+        };
+        let blocks: &[&[u8]] = &[b"/a,1,x", b"\n/b,2,y\n"];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn json_lines_chain_reconstructs_records() {
+        let plan = block_json_lines_plan();
+        let blocks: &[&[u8]] = &[
+            b"{\"path\":\"/a\",\"statu",
+            b"s\":1}\n{\"path\":\"/b\"",
+            b",\"status\":2}\n",
+        ];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn multi_block_chain_matches_single_block_for_grouped_aggregate_input() {
+        // The rows produced by the chain feed partial aggregation; validate
+        // the chain against a single-block scan of the same data.
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[
+            b"path,status,message\n",
+            b"/a,200,one\n",
+            b"/b,500,tw",
+            b"o\n",
+            b"/a,503,three\n",
+        ];
+        assert_chain_matches_single_block(&plan, blocks);
+    }
+    #[test]
+    fn csv_chain_e2e_plan_with_filter_and_select() {
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(block_csv_plan()),
+                predicate: col("status").gt_eq(lit(500_i64)),
+            }),
+            exprs: vec![col("path"), col("status")],
+        };
+        let data = b"status,path,message\n200,/ok,done\n500,/fail,\"bad, with \"\"quotes\"\"\"\n204,/skip,\n";
+        let blocks: Vec<&[u8]> = data.chunks(8).collect();
+        assert_chain_matches_single_block(&plan, &blocks);
+    }
+
+    #[test]
+    fn csv_chain_quoted_field_ending_at_boundary_with_continuation() {
+        let plan = block_csv_plan();
+        let data = b"status,path,message\n200,/ok,done\n500,/fail,\"bad, with \"\"quotes\"\"\"\n204,/skip,\n";
+        let blocks: Vec<&[u8]> = data.chunks(8).collect();
+        assert_chain_matches_single_block(&plan, &blocks);
     }
 }

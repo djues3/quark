@@ -1,7 +1,7 @@
 use crate::Value;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Row(Vec<(String, Value)>);
+pub struct Row(Vec<(String, Value)>);
 
 impl Row {
     pub(crate) fn new() -> Self {

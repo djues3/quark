@@ -292,6 +292,13 @@ message TaskResult {
   bytes result_data = 2;
   uint64 result_size_bytes = 3;
   repeated ShuffleArtifact shuffle_artifacts = 4;
+  optional TailArtifact tail_artifact = 5;
+  map<string, uint32> csv_column_map = 6;
+}
+
+message TailArtifact {
+  string path = 1;
+  uint64 size_bytes = 2;
 }
 
 message ShuffleArtifact {
@@ -301,12 +308,23 @@ message ShuffleArtifact {
   uint64 size_bytes = 4;
 }
 
+// Head context pushed from a chained task (k-1) to the successor (k): the
+// predecessor's tail artifact plus the CSV name->index column map resolved by
+// the block that consumed the header.
+message HeadContext {
+  string task_id = 1;
+  string tail_path = 2;
+  uint64 tail_size_bytes = 3;
+  map<string, uint32> csv_column_map = 4;
+}
+
 message CoordinatorToWorker {
   oneof message {
     ExecuteTaskCommand execute_task = 1;
     ReplicateBlockCommand replicate_block = 2;
     DeleteBlockCommand delete_block = 3;
     RequestFullReportCommand request_full_report = 4;
+    HeadContext head_context = 5;
   }
 }
 

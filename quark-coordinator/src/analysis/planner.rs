@@ -41,12 +41,11 @@ impl AnalysisJobManager {
         };
 
         if source_blocks.len() > 1 {
-            return Err(AnalysisError::UnsupportedSource(format!(
-                "{source_path} spans multiple blocks; line-oriented sources require record-boundary partitioning"
-            )));
-        }
-
-        if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
+            ensure_job_directories(fs, job_id, &["tails"]).await?;
+            if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
+                ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
+            }
+        } else if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
             ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
         }
 
@@ -128,6 +127,7 @@ fn plan_scan_write_tasks(
 ) -> Result<PreparedJob, AnalysisError> {
     let mut tasks = Vec::with_capacity(source_blocks.len());
     let mut stage_task_ids = Vec::with_capacity(source_blocks.len());
+    let block_count = source_blocks.len();
 
     for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
         let worker_id = select_worker(block_id, blocks, cluster)?;
@@ -136,6 +136,7 @@ fn plan_scan_write_tasks(
             partition_index: partition_index as u32,
             source_path: source_path.to_string(),
             block_id: block_id.to_string(),
+            is_last_block: partition_index + 1 == block_count,
         };
         let physical_plan = PhysicalTaskPlan {
             job_id: job_id.to_string(),
@@ -168,6 +169,8 @@ fn plan_scan_write_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
+            tail_artifact: None,
+            csv_column_map: std::collections::HashMap::new(),
             error: None,
             result_size_bytes: 0,
         });
@@ -198,6 +201,7 @@ fn plan_aggregate_tasks(
 ) -> Result<PreparedJob, AnalysisError> {
     let mut tasks = Vec::with_capacity(source_blocks.len() + DEFAULT_SHUFFLE_PARTITIONS as usize);
     let mut partial_task_ids = Vec::with_capacity(source_blocks.len());
+    let block_count = source_blocks.len();
     let shuffle = ShuffleSpec {
         partition_count: DEFAULT_SHUFFLE_PARTITIONS,
         base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
@@ -210,6 +214,7 @@ fn plan_aggregate_tasks(
             partition_index: partition_index as u32,
             source_path: source_path.to_string(),
             block_id: block_id.to_string(),
+            is_last_block: partition_index + 1 == block_count,
         };
         let physical_plan = PhysicalTaskPlan {
             job_id: job_id.to_string(),
@@ -244,6 +249,8 @@ fn plan_aggregate_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
+            tail_artifact: None,
+            csv_column_map: std::collections::HashMap::new(),
             error: None,
             result_size_bytes: 0,
         });
@@ -287,6 +294,8 @@ fn plan_aggregate_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
+            tail_artifact: None,
+            csv_column_map: std::collections::HashMap::new(),
             error: None,
             result_size_bytes: 0,
         });
@@ -339,17 +348,7 @@ async fn ensure_shuffle_directories(
     job_id: &str,
     partition_count: u32,
 ) -> Result<(), AnalysisError> {
-    let base_dirs = [
-        "/_quark".to_string(),
-        "/_quark/analysis".to_string(),
-        format!("/_quark/analysis/{job_id}"),
-        format!("/_quark/analysis/{job_id}/shuffle"),
-        format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
-    ];
-
-    for path in base_dirs {
-        ensure_directory(fs, &path).await?;
-    }
+    ensure_job_directories(fs, job_id, &["shuffle", "shuffle/stage-0"]).await?;
     for partition_index in 0..partition_count {
         ensure_directory(
             fs,
@@ -358,6 +357,24 @@ async fn ensure_shuffle_directories(
         .await?;
     }
 
+    Ok(())
+}
+
+async fn ensure_job_directories(
+    fs: &FsManager,
+    job_id: &str,
+    subdirs: &[&str],
+) -> Result<(), AnalysisError> {
+    for path in [
+        "/_quark".to_string(),
+        "/_quark/analysis".to_string(),
+        format!("/_quark/analysis/{job_id}"),
+    ] {
+        ensure_directory(fs, &path).await?;
+    }
+    for subdir in subdirs {
+        ensure_directory(fs, &format!("/_quark/analysis/{job_id}/{subdir}")).await?;
+    }
     Ok(())
 }
 

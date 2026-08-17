@@ -37,6 +37,9 @@ pub struct SourcePartition {
     pub partition_index: u32,
     pub source_path: String,
     pub block_id: String,
+    /// Last block of the file: EOF acts as a record terminator (the final
+    /// record need not end with a newline), and the task reports no tail.
+    pub is_last_block: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

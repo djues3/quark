@@ -115,6 +115,7 @@ mod tests {
                     partition_index: 0,
                     source_path: "qfs://logs/app.log".to_string(),
                     block_id: "block-1".to_string(),
+                    is_last_block: true,
                 },
             },
         };

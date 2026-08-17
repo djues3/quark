@@ -36,15 +36,39 @@ pub async fn execute_task(task: ExecutionTask, input: &[u8]) -> Result<TaskOutpu
 }
 
 pub(crate) fn execute_logical_plan(plan: &LogicalPlan, input: &[u8]) -> Result<Vec<Row>> {
+    let rows = decode_source(plan, input)?;
+    apply_relational(plan, rows)
+}
+
+fn decode_source(plan: &LogicalPlan, input: &[u8]) -> Result<Vec<Row>> {
+    match plan {
+        LogicalPlan::TextFile { .. } => Err(ComputeError::UnsupportedPlan(
+            "TextFile must be followed by Lines".to_string(),
+        )),
+        LogicalPlan::Lines { .. } | LogicalPlan::Csv { .. } | LogicalPlan::JsonLines { .. } => {
+            scan_source(plan, input)
+        }
+        LogicalPlan::Filter { input: child, .. }
+        | LogicalPlan::Project { input: child, .. }
+        | LogicalPlan::WithColumn { input: child, .. } => decode_source(child, input),
+        LogicalPlan::Aggregate { .. } => Err(ComputeError::UnsupportedPlan(
+            "Aggregate is not supported by the execution MVP".to_string(),
+        )),
+    }
+}
+
+/// Applies the relational operators of a plan over already-decoded source
+/// rows. Source nodes pass their rows through.
+pub(crate) fn apply_relational(plan: &LogicalPlan, rows: Vec<Row>) -> Result<Vec<Row>> {
     match plan {
         LogicalPlan::TextFile { .. }
         | LogicalPlan::Lines { .. }
         | LogicalPlan::Csv { .. }
-        | LogicalPlan::JsonLines { .. } => scan_source(plan, input),
+        | LogicalPlan::JsonLines { .. } => Ok(rows),
         LogicalPlan::Filter {
             input: child,
             predicate,
-        } => execute_logical_plan(child, input)?
+        } => apply_relational(child, rows)?
             .into_iter()
             .filter_map(|row| match eval_expr(predicate, &row) {
                 Ok(Value::Boolean(true)) => Some(Ok(row)),
@@ -58,7 +82,7 @@ pub(crate) fn execute_logical_plan(plan: &LogicalPlan, input: &[u8]) -> Result<V
         LogicalPlan::Project {
             input: child,
             exprs,
-        } => execute_logical_plan(child, input)?
+        } => apply_relational(child, rows)?
             .into_iter()
             .map(|row| {
                 let mut projected = Row::new();
@@ -72,7 +96,7 @@ pub(crate) fn execute_logical_plan(plan: &LogicalPlan, input: &[u8]) -> Result<V
             input: child,
             name,
             expr,
-        } => execute_logical_plan(child, input)?
+        } => apply_relational(child, rows)?
             .into_iter()
             .map(|mut row| {
                 row.insert(name.clone(), eval_expr(expr, &row)?);
