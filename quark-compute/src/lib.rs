@@ -9,7 +9,7 @@ mod row;
 mod types;
 
 pub use error::{ComputeError, Result};
-pub use input::{BlockScan, MergedBlock, merge_scan_block, scan_block};
+pub use input::{BlockScan, CsvColumnMap, MergedBlock, merge_scan_block, scan_block};
 pub use logical::execute_task;
 pub use physical::{execute_physical_task, partial_aggregate_outputs, scan_write_output};
 pub use row::Row;
@@ -707,6 +707,35 @@ mod tests {
             b"500,/fail,two\n",
         ];
         assert_chain_matches_single_block(&plan, blocks);
+    }
+
+    #[test]
+    fn csv_chain_rejects_wider_record_against_header_width() {
+        // A record in a later block has more columns than the header. The
+        // propagated column map carries the header width so the chain rejects
+        // it with the same rule as a single-block decode.
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[b"path,status,message\n", b"/a,1,one,EXTRA\n", b"/b,2,two\n"];
+
+        let error = run_block_chain(&plan, blocks).unwrap_err().to_string();
+        assert!(
+            error.contains("expected header width 3"),
+            "unexpected chain error: {error}"
+        );
+        assert!(execute_logical_plan(&plan, &blocks.concat()).is_err());
+    }
+
+    #[test]
+    fn csv_chain_rejects_narrower_record_against_header_width() {
+        let plan = block_csv_plan();
+        let blocks: &[&[u8]] = &[b"path,status,message\n", b"/a,1\n", b"/b,2,two\n"];
+
+        let error = run_block_chain(&plan, blocks).unwrap_err().to_string();
+        assert!(
+            error.contains("expected header width 3"),
+            "unexpected chain error: {error}"
+        );
+        assert!(execute_logical_plan(&plan, &blocks.concat()).is_err());
     }
 
     #[test]

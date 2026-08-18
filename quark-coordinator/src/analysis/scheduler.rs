@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use quark_core::proto;
 use quark_plan::{
@@ -18,14 +19,30 @@ impl AnalysisJobManager {
         sender: mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>,
     ) {
         self.command_senders.insert(worker_id, sender);
-        self.flush_worker_commands(worker_id).await;
+        // Flush any commands and head contexts queued while the worker was
+        // disconnected, so nothing is lost across reconnects.
+        self.flush_worker_messages(worker_id).await;
     }
 
-    pub fn unregister_worker_stream(&self, worker_id: WorkerId) {
-        self.command_senders.remove(&worker_id);
+    /// Removes the worker's command stream only if it is still the given
+    /// sender, so a stale stream teardown cannot unregister a newer,
+    /// reconnected stream.
+    pub fn unregister_worker_stream(
+        &self,
+        worker_id: WorkerId,
+        sender: &mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>,
+    ) {
+        let matches = self
+            .command_senders
+            .get(&worker_id)
+            .map(|registered| registered.same_channel(sender))
+            .unwrap_or(false);
+        if matches {
+            self.command_senders.remove(&worker_id);
+        }
     }
 
-    pub fn handle_task_status(&self, update: proto::TaskStatusUpdate) {
+    pub async fn handle_task_status(&self, update: proto::TaskStatusUpdate) {
         let Ok(status) = proto::task_status_update::Status::try_from(update.status) else {
             return;
         };
@@ -34,19 +51,37 @@ impl AnalysisJobManager {
             | proto::task_status_update::Status::Running => proto::AnalysisTaskStatus::Running,
             proto::task_status_update::Status::Failed => proto::AnalysisTaskStatus::Failed,
         };
-        let job_id = if let Some(mut task) = self.tasks.get_mut(&update.task_id) {
+        let (job_id, failed) = if let Some(mut task) = self.tasks.get_mut(&update.task_id) {
+            // A Started/Running report racing with (or repeating after) a
+            // cancellation-triggered failure must not resurrect the task.
+            if task.status == proto::AnalysisTaskStatus::Failed
+                && task_status != proto::AnalysisTaskStatus::Failed
+            {
+                return;
+            }
+            let failed = task_status == proto::AnalysisTaskStatus::Failed;
             task.status = task_status;
-            task.error = update.error;
-            task.job_id.clone()
+            if update.error.is_some() {
+                task.error = update.error;
+            }
+            (task.job_id.clone(), failed)
         } else {
             return;
         };
 
+        if failed {
+            self.fail_dependent_tasks(&job_id, &update.task_id).await;
+        }
         self.refresh_job_status(&job_id);
     }
 
     pub async fn handle_task_result(&self, result: proto::TaskResult) {
         let job_id = if let Some(mut task) = self.tasks.get_mut(&result.task_id) {
+            if task.status == proto::AnalysisTaskStatus::Failed {
+                // A stale success report must not resurrect a task that was
+                // already failed (e.g. after cancellation propagation).
+                return;
+            }
             task.status = proto::AnalysisTaskStatus::Succeeded;
             task.error = None;
             task.result_size_bytes = result.result_size_bytes;
@@ -64,6 +99,7 @@ impl AnalysisJobManager {
                 .tail_artifact
                 .map(|artifact| (artifact.path, artifact.size_bytes));
             task.csv_column_map = result.csv_column_map;
+            task.csv_header_width = result.csv_header_width;
             task.job_id.clone()
         } else {
             return;
@@ -75,54 +111,117 @@ impl AnalysisJobManager {
         self.refresh_job_status(&job_id);
     }
 
-    /// Pushes the head context of a succeeded stage-0 task to its successor in
-    /// the same file's block chain: the predecessor's tail artifact plus the
-    /// CSV column map, so the successor can decode its held head record.
+    /// Marks every still-incomplete task of a failed task's job as failed and
+    /// cancels on their workers the tasks that were already dispatched, so a
+    /// chain successor waiting on a head context is released instead of
+    /// hanging forever.
+    pub(super) async fn fail_dependent_tasks(&self, job_id: &str, failed_task_id: &str) {
+        let dependents: Vec<(String, Option<WorkerId>, bool)> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.job_id == job_id
+                    && task.task_id != failed_task_id
+                    && task.status != proto::AnalysisTaskStatus::Succeeded
+                    && task.status != proto::AnalysisTaskStatus::Failed
+            })
+            .map(|task| (task.task_id.clone(), task.assigned_worker, task.queued))
+            .collect();
+        if dependents.is_empty() {
+            return;
+        }
+        let error = format!("predecessor task {failed_task_id} failed");
+        for (task_id, worker_id, queued) in dependents {
+            if let Some(mut task) = self.tasks.get_mut(&task_id) {
+                task.status = proto::AnalysisTaskStatus::Failed;
+                task.error.get_or_insert_with(|| error.clone());
+            }
+            if queued && let Some(worker_id) = worker_id {
+                self.queue_cancellation(worker_id, &task_id).await;
+            }
+        }
+    }
+
+    /// Queues a TaskCancelled command for a dispatched task and flushes it.
+    async fn queue_cancellation(&self, worker_id: WorkerId, task_id: &str) {
+        self.pending_messages
+            .entry(worker_id)
+            .or_default()
+            .push_back(proto::CoordinatorToWorker {
+                message: Some(proto::coordinator_to_worker::Message::TaskCancelled(
+                    proto::TaskCancelledCommand {
+                        task_id: task_id.to_string(),
+                    },
+                )),
+            });
+        self.flush_worker_messages(worker_id).await;
+    }
+
+    /// Delivers the head context of a succeeded stage-0 task to its successor.
+    ///
+    /// The context is stored on the successor task (durable in-memory) and
+    /// queued against the successor's worker, so it survives the worker being
+    /// disconnected and is delivered (exactly once) as soon as the worker's
+    /// stream is available -- never silently dropped.
     pub(super) async fn push_successor_head_context(&self, job_id: &str, predecessor_id: &str) {
-        let Some(predecessor) = self.tasks.get(predecessor_id) else {
-            return;
-        };
-        if predecessor.stage_id != 0
-            || !matches!(
-                predecessor.kind,
-                TaskKind::ScanWrite | TaskKind::PartialAggregate
-            )
-        {
-            return;
-        }
-        let successor_id = format!("{job_id}-stage-0-task-{}", predecessor.partition_index + 1);
-        let Some(successor) = self.tasks.get(&successor_id) else {
-            return;
+        // Compute the context and successor assignment into owned data,
+        // dropping every task-map guard before awaiting any send.
+        let (successor_id, context, worker_id) = {
+            let Some(predecessor) = self.tasks.get(predecessor_id) else {
+                return;
+            };
+            if predecessor.stage_id != 0
+                || !matches!(
+                    predecessor.kind,
+                    TaskKind::ScanWrite | TaskKind::PartialAggregate
+                )
+            {
+                return;
+            }
+            let successor_id = format!("{job_id}-stage-0-task-{}", predecessor.partition_index + 1);
+            let (tail_path, tail_size_bytes) = match &predecessor.tail_artifact {
+                Some((path, size)) => (path.clone(), *size),
+                None => (String::new(), 0),
+            };
+            let context = proto::HeadContext {
+                task_id: successor_id.clone(),
+                tail_path,
+                tail_size_bytes,
+                csv_column_map: predecessor.csv_column_map.clone(),
+                csv_header_width: predecessor.csv_header_width,
+            };
+            let worker_id = self
+                .tasks
+                .get(&successor_id)
+                .and_then(|successor| successor.assigned_worker);
+            (successor_id, context, worker_id)
         };
 
-        let (tail_path, tail_size_bytes) = match &predecessor.tail_artifact {
-            Some((path, size)) => (path.clone(), *size),
-            None => (String::new(), 0),
+        // Store the context on the successor before attempting delivery. If it
+        // was already delivered (a duplicate result report), do not re-queue.
+        let already_delivered = {
+            let Some(mut successor) = self.tasks.get_mut(&successor_id) else {
+                return;
+            };
+            let already_delivered = successor.head_context_delivered;
+            successor.head_context = Some(context.clone());
+            successor.head_context_delivered = false;
+            already_delivered
         };
-        let message = proto::CoordinatorToWorker {
-            message: Some(proto::coordinator_to_worker::Message::HeadContext(
-                proto::HeadContext {
-                    task_id: successor_id,
-                    tail_path,
-                    tail_size_bytes,
-                    csv_column_map: predecessor.csv_column_map.clone(),
-                },
-            )),
-        };
-
-        let Some(worker_id) = successor.assigned_worker else {
+        if already_delivered {
             return;
-        };
-        let Some(sender) = self
-            .command_senders
-            .get(&worker_id)
-            .map(|sender| sender.clone())
-        else {
-            return;
-        };
-        if sender.send(Ok(message)).await.is_err() {
-            self.unregister_worker_stream(worker_id);
         }
+
+        let Some(worker_id) = worker_id else {
+            return;
+        };
+        self.pending_messages
+            .entry(worker_id)
+            .or_default()
+            .push_back(proto::CoordinatorToWorker {
+                message: Some(proto::coordinator_to_worker::Message::HeadContext(context)),
+            });
+        self.flush_worker_messages(worker_id).await;
     }
 
     pub(super) async fn enqueue_ready_stages(&self, job_id: &str) {
@@ -216,6 +315,7 @@ impl AnalysisJobManager {
             return None;
         }
         task.queued = true;
+        task.started_at = Some(Instant::now());
         Some((task.assigned_worker?, task.command.clone()))
     }
 
@@ -224,14 +324,19 @@ impl AnalysisJobManager {
         worker_id: WorkerId,
         command: proto::ExecuteTaskCommand,
     ) {
-        self.pending_commands
+        self.pending_messages
             .entry(worker_id)
             .or_default()
-            .push_back(command);
-        self.flush_worker_commands(worker_id).await;
+            .push_back(proto::CoordinatorToWorker {
+                message: Some(proto::coordinator_to_worker::Message::ExecuteTask(command)),
+            });
+        self.flush_worker_messages(worker_id).await;
     }
 
-    async fn flush_worker_commands(&self, worker_id: WorkerId) {
+    /// Drains the worker's pending messages and sends them over its stream,
+    /// requeueing anything that could not be sent so it is retried after a
+    /// reconnect. Never holds a DashMap guard across an await.
+    async fn flush_worker_messages(&self, worker_id: WorkerId) {
         let Some(sender) = self
             .command_senders
             .get(&worker_id)
@@ -240,33 +345,40 @@ impl AnalysisJobManager {
             return;
         };
 
-        let mut commands: VecDeque<_> = self.drain_pending_commands(worker_id).into();
+        let mut messages: VecDeque<_> = self.drain_pending_messages(worker_id).into();
         let mut unsent = VecDeque::new();
-        while let Some(command) = commands.pop_front() {
-            let original_command = command.clone();
-            let message = proto::CoordinatorToWorker {
-                message: Some(proto::coordinator_to_worker::Message::ExecuteTask(command)),
-            };
+        while let Some(message) = messages.pop_front() {
+            let original = message.clone();
             if sender.send(Ok(message)).await.is_err() {
-                unsent.push_back(original_command);
-                unsent.extend(commands);
-                self.unregister_worker_stream(worker_id);
+                unsent.push_back(original);
+                unsent.extend(messages);
+                self.unregister_worker_stream(worker_id, &sender);
                 break;
             }
+            self.note_message_sent(&original);
         }
 
         if !unsent.is_empty() {
-            let mut queue = self.pending_commands.entry(worker_id).or_default();
-            while let Some(command) = unsent.pop_back() {
-                queue.push_front(command);
+            let mut queue = self.pending_messages.entry(worker_id).or_default();
+            while let Some(message) = unsent.pop_back() {
+                queue.push_front(message);
             }
         }
     }
 
-    fn drain_pending_commands(&self, worker_id: WorkerId) -> Vec<proto::ExecuteTaskCommand> {
-        self.pending_commands
+    /// Records delivery side effects after a message is sent successfully.
+    fn note_message_sent(&self, message: &proto::CoordinatorToWorker) {
+        if let Some(proto::coordinator_to_worker::Message::HeadContext(context)) = &message.message
+            && let Some(mut task) = self.tasks.get_mut(&context.task_id)
+        {
+            task.head_context_delivered = true;
+        }
+    }
+
+    fn drain_pending_messages(&self, worker_id: WorkerId) -> Vec<proto::CoordinatorToWorker> {
+        self.pending_messages
             .get_mut(&worker_id)
-            .map(|mut commands| commands.drain(..).collect())
+            .map(|mut messages| messages.drain(..).collect())
             .unwrap_or_default()
     }
 

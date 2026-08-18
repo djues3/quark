@@ -15,6 +15,10 @@ pub struct CoordinatorConfig {
     pub dead_timeout_secs: u64,
     pub safe_mode_threshold: f32,
     pub wal_path: Option<String>,
+    /// How long an analysis task may be queued or running before the
+    /// coordinator fails it (and the job) when its assigned worker has no live
+    /// stream. Guards against tasks whose terminal report can never arrive.
+    pub analysis_task_timeout_secs: u64,
 }
 
 impl CoordinatorConfig {
@@ -42,6 +46,7 @@ impl Default for CoordinatorConfig {
             dead_timeout_secs: 60,
             safe_mode_threshold: 0.9,
             wal_path: None,
+            analysis_task_timeout_secs: 60,
         }
     }
 }

@@ -49,8 +49,17 @@ fn source_node(plan: &LogicalPlan) -> Result<SourceKind<'_>> {
     }
 }
 
-/// CSV name->index column map propagated between blocks.
-pub(crate) type CsvColumnMap = Option<Vec<(String, u32)>>;
+/// CSV name->index column map propagated between blocks, plus the width of the
+/// header it was resolved from. Later blocks validate every record against the
+/// original header width, so malformed (wider or narrower) records fail the
+/// same way regardless of block boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvColumnMap {
+    /// Number of columns in the CSV header the map was resolved from.
+    pub width: usize,
+    /// Name->index pairs for each schema field, in schema order.
+    pub columns: Vec<(String, u32)>,
+}
 
 /// A block split into records without decoding them.
 struct Split<'a> {
@@ -79,7 +88,7 @@ pub struct BlockScan {
     /// Raw trailing partial record bytes (empty on the last block).
     pub tail: Vec<u8>,
     /// CSV name->index column map resolved by this block (the header consumer).
-    pub csv_column_map: Option<Vec<(String, u32)>>,
+    pub csv_column_map: Option<CsvColumnMap>,
 }
 
 /// The result of merging the predecessor's tail with the held head.
@@ -90,7 +99,7 @@ pub struct MergedBlock {
     pub tail: Vec<u8>,
     /// CSV name->index column map to report (propagated or resolved from the
     /// header by this block's merge).
-    pub csv_column_map: Option<Vec<(String, u32)>>,
+    pub csv_column_map: Option<CsvColumnMap>,
 }
 
 /// Scans a block for a multi-block source. The first record is held raw when
@@ -149,7 +158,7 @@ pub fn merge_scan_block(
     plan: &LogicalPlan,
     scan: BlockScan,
     pred_tail: &[u8],
-    context_map: Option<Vec<(String, u32)>>,
+    context_map: Option<CsvColumnMap>,
     is_last: bool,
 ) -> Result<MergedBlock> {
     let mut merged = Vec::with_capacity(pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len));
@@ -212,7 +221,7 @@ pub fn merge_scan_block(
             }
             block.extend_from_slice(&scan.tail);
             let split = split_lines(&block, is_last);
-            let (rows, column_map) = decode_records(plan, &split, true, context_map.as_deref())?;
+            let (rows, column_map) = decode_records(plan, &split, true, context_map.as_ref())?;
             Ok(MergedBlock {
                 rows,
                 tail: split.tail.to_vec(),
@@ -234,8 +243,8 @@ fn decode_records(
     plan: &LogicalPlan,
     split: &Split<'_>,
     include_head: bool,
-    column_map: Option<&[(String, u32)]>,
-) -> Result<(Vec<Row>, CsvColumnMap)> {
+    column_map: Option<&CsvColumnMap>,
+) -> Result<(Vec<Row>, Option<CsvColumnMap>)> {
     let mut buffer = Vec::new();
     if include_head
         && split.head_complete
@@ -327,27 +336,26 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
 /// by `decode_csv_field` whenever a whole file is decoded in one go.
 ///
 /// Returns the rows plus the name->index column map when this buffer consumed
-/// the header; the map is what later blocks need to decode without the header
-/// present.
+/// the header; the map (including the original header width) is what later
+/// blocks need to decode without the header present.
 fn decode_csv_with_map(
     input: &[u8],
     schema: &Schema,
     options: &CsvOptions,
-    column_map: Option<&[(String, u32)]>,
-) -> Result<(Vec<Row>, CsvColumnMap)> {
+    column_map: Option<&CsvColumnMap>,
+) -> Result<(Vec<Row>, Option<CsvColumnMap>)> {
     validate_csv_delimiter(options.delimiter)?;
     let text = std::str::from_utf8(input).map_err(|error| {
         ComputeError::InvalidStructuredInput(format!("CSV input is not valid UTF-8: {error}"))
     })?;
 
-    // Let the `csv` crate do the parsing, but treat every record alike: the
-    // header, when present, is just the first record and is consumed
+    // Let the `csv` crate do the record framing, but treat every record alike:
+    // the header, when present, is just the first record and is consumed
     // explicitly below instead of being handled by the reader itself. Width
-    // validation is left to the crate's strict default: a record with more or
-    // fewer columns than the header is rejected with a positional error. This
-    // is stricter than the parser this replaces (which only checked width for
-    // headerless files) but the crate's error includes the offending line and
-    // column, which the hand-rolled one never had.
+    // validation is performed against the original header width (carried in
+    // the propagated column map, or resolved from the header itself when this
+    // buffer consumes it) so that extra and missing columns are rejected the
+    // same way in single-block and multi-block execution.
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(options.delimiter)
         // set to false since we handle the header separately
@@ -355,9 +363,10 @@ fn decode_csv_with_map(
         .from_reader(text.as_bytes());
     let mut records = reader.records();
 
-    let (field_indexes, resolved_map) = match column_map {
+    let (field_indexes, resolved_map, expected_width) = match column_map {
         Some(map) => {
             let by_name: std::collections::HashMap<&str, usize> = map
+                .columns
                 .iter()
                 .map(|(name, index)| (name.as_str(), *index as usize))
                 .collect();
@@ -373,7 +382,7 @@ fn decode_csv_with_map(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            (indexes, None)
+            (indexes, None, Some(map.width))
         }
         None if options.has_header => {
             let header = match records.next() {
@@ -397,12 +406,17 @@ fn decode_csv_with_map(
                         })
                 })
                 .collect::<Result<_>>()?;
+            let column_map = CsvColumnMap {
+                width: header.len(),
+                columns: map.clone(),
+            };
             (
                 map.iter().map(|(_, index)| *index as usize).collect(),
-                Some(map),
+                Some(column_map),
+                Some(header.len()),
             )
         }
-        None => ((0..schema.fields().len()).collect(), None),
+        None => ((0..schema.fields().len()).collect(), None, None),
     };
 
     // Pair each schema field with the column it comes from once. Rows are
@@ -419,12 +433,35 @@ fn decode_csv_with_map(
         .enumerate()
         .map(|(row_index, record)| {
             let record = record.map_err(csv_error)?;
-            // With a header, the crate already enforces that every record has
-            // the header's width. Without one there is no reference to compare
-            // against, and the crate only checks records against the *first*
-            // record's width -- so check every record against the schema
-            // width ourselves, which also catches a ragged first record.
-            if !options.has_header && record.len() != schema.fields().len() {
+            // The newline ban is checked at the record level before width
+            // validation: a record spanning blocks inside a quoted field is
+            // decoded by the csv crate with the newline swallowed into a
+            // field, and should report the newline rather than a width
+            // mismatch.
+            let raw = record.as_slice();
+            if raw.contains('\n') || raw.contains('\r') {
+                return Err(ComputeError::InvalidStructuredInput(format!(
+                    "CSV record {} contains a newline; embedded newlines in CSV \
+                     records are not supported",
+                    row_index + 1
+                )));
+            }
+            // With a header (either consumed here or propagated via a column
+            // map), reject any record whose width differs from the header's.
+            // Without a header there is no reference to compare against, and
+            // the crate only checks records against the *first* record's width
+            // -- so check every record against the schema width ourselves,
+            // which also catches a ragged first record.
+            if let Some(expected_width) = expected_width {
+                if record.len() != expected_width {
+                    return Err(ComputeError::InvalidStructuredInput(format!(
+                        "CSV record {} has {} fields, expected header width {}",
+                        row_index + 1,
+                        record.len(),
+                        expected_width
+                    )));
+                }
+            } else if !options.has_header && record.len() != schema.fields().len() {
                 return Err(ComputeError::InvalidStructuredInput(format!(
                     "CSV record {} has {} fields, expected {}",
                     row_index + 1,

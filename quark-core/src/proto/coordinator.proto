@@ -294,6 +294,10 @@ message TaskResult {
   repeated ShuffleArtifact shuffle_artifacts = 4;
   optional TailArtifact tail_artifact = 5;
   map<string, uint32> csv_column_map = 6;
+  // Width (column count) of the CSV header the column map was resolved from,
+  // so every later block validates records against the original header. 0
+  // when there is no header.
+  uint32 csv_header_width = 7;
 }
 
 message TailArtifact {
@@ -316,6 +320,9 @@ message HeadContext {
   string tail_path = 2;
   uint64 tail_size_bytes = 3;
   map<string, uint32> csv_column_map = 4;
+  // Width (column count) of the CSV header the column map was resolved from;
+  // 0 when there is no header.
+  uint32 csv_header_width = 5;
 }
 
 message CoordinatorToWorker {
@@ -325,7 +332,14 @@ message CoordinatorToWorker {
     DeleteBlockCommand delete_block = 3;
     RequestFullReportCommand request_full_report = 4;
     HeadContext head_context = 5;
+    // Cancels a task that was dispatched but must not be allowed to complete,
+    // for example a chain successor whose predecessor failed.
+    TaskCancelledCommand task_cancelled = 6;
   }
+}
+
+message TaskCancelledCommand {
+  string task_id = 1;
 }
 
 message ExecuteTaskCommand {

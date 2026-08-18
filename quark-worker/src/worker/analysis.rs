@@ -1,22 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
 use opendal::Operator;
-use quark_client::{BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity};
+use quark_client::{
+    BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity, CoordinatorClient,
+};
 use quark_compute::PhysicalTaskInput;
 use quark_core::proto;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_plan::{
     LogicalPlan, PhysicalTaskKind, ShuffleInput, SourcePartition, decode_physical_task_plan,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use tonic::async_trait;
 use tonic::transport::Channel;
+use tonic::{Request, async_trait};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -29,6 +31,203 @@ pub struct AnalysisDaemon {
     coordinator_addr: String,
 }
 
+/// Bounded retry for connecting to the coordinator, so a transient outage (for
+/// example while the coordinator is restarting) does not fail a task that has
+/// already read and processed its input.
+const CONNECT_RETRIES: u32 = 20;
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+async fn connect_block_writer(
+    coordinator_addr: &str,
+    worker_id: u64,
+) -> anyhow::Result<BlockWriter> {
+    let mut attempt = 0;
+    loop {
+        match BlockWriter::new(
+            BlockWriterConfig::default().with_coordinator(coordinator_addr.to_string()),
+            ClientIdentity::new_worker(worker_id),
+        )
+        .await
+        {
+            Ok(writer) => return Ok(writer),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= CONNECT_RETRIES {
+                    return Err(error.into());
+                }
+                warn!(
+                    error = %error,
+                    attempt,
+                    "Retrying coordinator connection for block writer"
+                );
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+async fn connect_block_reader(
+    coordinator_addr: &str,
+    worker_id: u64,
+) -> anyhow::Result<BlockReader> {
+    let mut attempt = 0;
+    loop {
+        match BlockReader::new(
+            coordinator_addr.to_string(),
+            ClientIdentity::new_worker(worker_id),
+        )
+        .await
+        {
+            Ok(reader) => return Ok(reader),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= CONNECT_RETRIES {
+                    return Err(error.into());
+                }
+                warn!(
+                    error = %error,
+                    attempt,
+                    "Retrying coordinator connection for block reader"
+                );
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+/// A persistent, clonable outbound queue shared across stream reconnects.
+/// Tasks push reports here; the writer task drives it over the wire and
+/// replays anything still buffered after the stream is re-established, so a
+/// report is never dropped just because the connection was down.
+#[derive(Clone)]
+struct SharedOutbound {
+    inner: Arc<SharedOutboundInner>,
+}
+
+struct SharedOutboundInner {
+    queue: Mutex<VecDeque<proto::WorkerToCoordinator>>,
+    notify: Notify,
+}
+
+impl SharedOutbound {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(SharedOutboundInner {
+                queue: Mutex::new(VecDeque::new()),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    fn push(&self, message: proto::WorkerToCoordinator) {
+        self.inner.queue.lock().unwrap().push_back(message);
+        self.inner.notify.notify_one();
+    }
+
+    /// Prepends a message (used for the per-connection Init handshake so it is
+    /// always the first message the coordinator sees on a fresh stream).
+    fn push_front(&self, message: proto::WorkerToCoordinator) {
+        self.inner.queue.lock().unwrap().push_front(message);
+        self.inner.notify.notify_one();
+    }
+
+    /// A stream that drains this queue until the stream is dropped. Recreating
+    /// the stream over the same queue is what lets buffered reports survive a
+    /// reconnect.
+    fn into_stream(self) -> impl tokio_stream::Stream<Item = proto::WorkerToCoordinator> {
+        let inner = self.inner.clone();
+        async_stream::stream! {
+            loop {
+                let message = inner.queue.lock().unwrap().pop_front();
+                match message {
+                    Some(message) => yield message,
+                    None => inner.notify.notified().await,
+                }
+            }
+        }
+    }
+}
+
+enum PumpResult {
+    Shutdown,
+    Reconnect,
+}
+
+/// Owns the bidi job-execution stream. Reconnects (with backoff) whenever the
+/// stream is interrupted, re-sends Init, and keeps pumping outbound reports
+/// and inbound commands. Without this, a dropped stream would silently strand
+/// both task reports and head contexts.
+struct StreamWriter {
+    worker_id: u64,
+    channel: Channel,
+    outbound: SharedOutbound,
+    inbound: mpsc::Sender<proto::CoordinatorToWorker>,
+    shutdown: CancellationToken,
+}
+
+impl StreamWriter {
+    async fn run(self) {
+        let mut retry_delay = Duration::from_millis(200);
+        loop {
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            match self.pump().await {
+                PumpResult::Shutdown => return,
+                PumpResult::Reconnect => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_delay) => {}
+                        _ = self.shutdown.cancelled() => return,
+                    }
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    async fn pump(&self) -> PumpResult {
+        let mut client = CoordinatorServiceClient::new(self.channel.clone());
+        let outbound = self.outbound.clone();
+        self.outbound
+            .push_front(worker_message(proto::worker_to_coordinator::Message::Init(
+                proto::WorkerStreamInit {
+                    worker_id: self.worker_id,
+                },
+            )));
+        let stream = client
+            .job_execution_stream(Request::new(outbound.into_stream()))
+            .await;
+        let mut stream = match stream {
+            Ok(stream) => stream.into_inner(),
+            Err(error) => {
+                warn!(error = %error, "Failed to open analysis stream; reconnecting");
+                return PumpResult::Reconnect;
+            }
+        };
+
+        while !self.shutdown.is_cancelled() {
+            tokio::select! {
+                incoming = stream.next() => match incoming {
+                    Some(Ok(message)) => {
+                        if self.inbound.send(message).await.is_err() {
+                            return PumpResult::Shutdown;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        warn!(error = %error, "Analysis stream error; reconnecting");
+                        return PumpResult::Reconnect;
+                    }
+                    None => {
+                        info!("Coordinator closed the analysis stream; reconnecting");
+                        return PumpResult::Reconnect;
+                    }
+                },
+            }
+        }
+        PumpResult::Shutdown
+    }
+}
+
 #[async_trait]
 impl WorkerDaemon for AnalysisDaemon {
     fn name(&self) -> &'static str {
@@ -36,29 +235,32 @@ impl WorkerDaemon for AnalysisDaemon {
     }
 
     async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let (sender, receiver) = mpsc::channel(32);
-        sender
-            .send(worker_message(proto::worker_to_coordinator::Message::Init(
-                proto::WorkerStreamInit {
-                    worker_id: self.worker_id,
-                },
-            )))
-            .await?;
-
-        let mut client = CoordinatorServiceClient::new(self.channel.clone());
-        let mut stream = client
-            .job_execution_stream(ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
-
-        info!(worker_id = self.worker_id, "Analysis daemon connected");
+        let outbound = SharedOutbound::new();
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<proto::CoordinatorToWorker>(64);
+        let writer = StreamWriter {
+            worker_id: self.worker_id,
+            channel: self.channel.clone(),
+            outbound: outbound.clone(),
+            inbound: inbound_tx,
+            shutdown: shutdown.clone(),
+        };
+        tokio::spawn(writer.run());
 
         // Pending head contexts for multi-block chains, keyed by target task.
         // The daemon registers a channel when a task is dispatched; the
         // coordinator pushes the predecessor's head context over the same
-        // stream, so ordering guarantees registration happens first.
+        // stream. Because a head context may arrive before the ExecuteTask
+        // that registers the wait (e.g. after a reconnect), contexts that find
+        // no registered task are buffered and consumed on dispatch.
         let head_contexts: Arc<Mutex<HashMap<String, oneshot::Sender<proto::HeadContext>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let buffered_contexts: Arc<Mutex<HashMap<String, proto::HeadContext>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        // Tasks the coordinator cancelled; their ExecuteTask is skipped and any
+        // registered head-context wait is dropped so blocked tasks release.
+        let cancelled: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        info!(worker_id = self.worker_id, "Analysis daemon connected");
 
         loop {
             tokio::select! {
@@ -66,32 +268,46 @@ impl WorkerDaemon for AnalysisDaemon {
                     info!("Analysis daemon shutting down");
                     return Ok(());
                 }
-                message = stream.next() => {
+                message = inbound_rx.recv() => {
                     let Some(message) = message else {
-                        info!("Coordinator closed the analysis stream; stopping");
+                        info!("Analysis stream writer exited; stopping daemon");
                         return Ok(());
                     };
-                    let message = message?;
                     match message.message {
                         Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
-                            let (head_tx, head_rx) = oneshot::channel();
-                            head_contexts
+                            if cancelled.lock().unwrap().contains(&command.task_id) {
+                                debug!(task_id = %command.task_id, "Skipping cancelled task");
+                                continue;
+                            }
+                            let buffered = buffered_contexts
                                 .lock()
-                                .expect("head context map poisoned")
-                                .insert(command.task_id.clone(), head_tx);
-                            let sender = sender.clone();
+                                .unwrap()
+                                .remove(&command.task_id);
+                            let (head_tx, head_rx) = oneshot::channel();
+                            if let Some(context) = buffered {
+                                // The context arrived before the task was
+                                // dispatched; resolve the wait immediately.
+                                if head_tx.send(context).is_err() {
+                                    debug!(task_id = %command.task_id, "head context receiver already closed");
+                                }
+                            } else {
+                                head_contexts
+                                    .lock()
+                                    .expect("head context map poisoned")
+                                    .insert(command.task_id.clone(), head_tx);
+                            }
+                            let outbound = outbound.clone();
                             let fs = self.fs.clone();
                             let coordinator_addr = self.coordinator_addr.clone();
                             let worker_id = self.worker_id;
                             let head_contexts = head_contexts.clone();
                             tokio::spawn(async move {
-                                // TODO handle analysis failure
                                 if let Err(error) = execute_command(
                                     worker_id,
                                     fs,
                                     coordinator_addr,
                                     command,
-                                    sender,
+                                    outbound,
                                     head_rx,
                                     head_contexts,
                                 )
@@ -103,17 +319,25 @@ impl WorkerDaemon for AnalysisDaemon {
                         }
                         Some(proto::coordinator_to_worker::Message::HeadContext(context)) => {
                             let task_id = context.task_id.clone();
-                            if let Some(sender) = head_contexts
-                                .lock()
-                                .expect("head context map poisoned")
-                                .remove(&task_id)
-                            {
+                            let mut contexts = head_contexts.lock().unwrap();
+                            if let Some(sender) = contexts.remove(&task_id) {
                                 if sender.send(context).is_err() {
                                     debug!(task_id = %task_id, "head context receiver already closed");
                                 }
                             } else {
-                                warn!(task_id = %task_id, "head context for unknown or finished task");
+                                drop(contexts);
+                                buffered_contexts
+                                    .lock()
+                                    .unwrap()
+                                    .insert(task_id, context);
                             }
+                        }
+                        Some(proto::coordinator_to_worker::Message::TaskCancelled(command)) => {
+                            let task_id = command.task_id.clone();
+                            cancelled.lock().unwrap().insert(task_id.clone());
+                            head_contexts.lock().unwrap().remove(&task_id);
+                            buffered_contexts.lock().unwrap().remove(&task_id);
+                            debug!(task_id = %task_id, "Task cancelled by coordinator");
                         }
                         Some(proto::coordinator_to_worker::Message::ReplicateBlock(_))
                         | Some(proto::coordinator_to_worker::Message::DeleteBlock(_))
@@ -150,17 +374,16 @@ async fn execute_command(
     fs: Operator,
     coordinator_addr: String,
     command: proto::ExecuteTaskCommand,
-    sender: mpsc::Sender<proto::WorkerToCoordinator>,
+    outbound: SharedOutbound,
     head_context: oneshot::Receiver<proto::HeadContext>,
     head_contexts: Arc<Mutex<HashMap<String, oneshot::Sender<proto::HeadContext>>>>,
 ) -> anyhow::Result<()> {
     send_task_status(
-        &sender,
+        &outbound,
         &command.task_id,
         proto::task_status_update::Status::Started,
         None,
-    )
-    .await?;
+    );
 
     let result =
         execute_command_inner(worker_id, &fs, &coordinator_addr, &command, head_context).await;
@@ -170,27 +393,29 @@ async fn execute_command(
         .remove(&command.task_id);
     match result {
         Ok(output) => {
-            sender
-                .send(worker_message(
-                    proto::worker_to_coordinator::Message::TaskResult(proto::TaskResult {
-                        task_id: command.task_id,
-                        result_data: Vec::new(),
-                        result_size_bytes: output.size_bytes,
-                        shuffle_artifacts: output.shuffle_artifacts,
-                        tail_artifact: output.tail_artifact,
-                        csv_column_map: output.csv_column_map,
-                    }),
-                ))
-                .await?;
+            outbound.push(worker_message(
+                proto::worker_to_coordinator::Message::TaskResult(proto::TaskResult {
+                    task_id: command.task_id,
+                    result_data: Vec::new(),
+                    result_size_bytes: output.size_bytes,
+                    shuffle_artifacts: output.shuffle_artifacts,
+                    tail_artifact: output.tail_artifact,
+                    csv_column_map: output
+                        .csv_column_map
+                        .iter()
+                        .map(|(name, index)| (name.clone(), *index))
+                        .collect(),
+                    csv_header_width: output.csv_header_width as u32,
+                }),
+            ));
         }
         Err(error) => {
             send_task_status(
-                &sender,
+                &outbound,
                 &command.task_id,
                 proto::task_status_update::Status::Failed,
                 Some(error.to_string()),
-            )
-            .await?;
+            );
         }
     }
 
@@ -321,21 +546,20 @@ async fn scan_and_merge(
 
     let context = head_context
         .await
-        .context("head context channel closed before merge")?;
+        .context("head context channel closed before merge (task cancelled or stream lost)")?;
     let pred_tail = if context.tail_path.is_empty() {
         Vec::new()
     } else {
-        let mut reader = BlockReader::new(
-            coordinator_addr.to_string(),
-            ClientIdentity::new_worker(worker_id),
-        )
-        .await?;
+        let mut reader = connect_block_reader(coordinator_addr, worker_id).await?;
         reader.read_to_bytes(&context.tail_path).await?
     };
     let context_map = if context.csv_column_map.is_empty() {
         None
     } else {
-        Some(context.csv_column_map.into_iter().collect())
+        Some(quark_compute::CsvColumnMap {
+            width: context.csv_header_width as usize,
+            columns: context.csv_column_map.into_iter().collect(),
+        })
     };
     quark_compute::merge_scan_block(plan, scan, &pred_tail, context_map, source.is_last_block)
         .map_err(anyhow::Error::from)
@@ -348,52 +572,88 @@ async fn finish_execution(
     stage_id: u32,
     outputs: Vec<quark_compute::TaskOutput>,
     tail: Vec<u8>,
-    csv_column_map: Option<Vec<(String, u32)>>,
+    csv_column_map: Option<quark_compute::CsvColumnMap>,
 ) -> anyhow::Result<ExecutedCommand> {
-    let mut writer = BlockWriter::new(
-        BlockWriterConfig::default().with_coordinator(coordinator_addr.to_string()),
-        ClientIdentity::new_worker(worker_id),
-    )
-    .await?;
+    let mut writer = connect_block_writer(coordinator_addr, worker_id).await?;
     let mut size_bytes = 0;
     let mut shuffle_artifacts = Vec::new();
-    for output in outputs {
-        let output_size = output.bytes.len() as u64;
-        let path = output.path.clone();
-        writer.upload_data(Bytes::from(output.bytes), &path).await?;
-        size_bytes += output_size;
+    let mut uploaded_paths: Vec<String> = Vec::new();
 
-        if let Some(partition_index) = output.shuffle_partition {
-            shuffle_artifacts.push(proto::ShuffleArtifact {
-                stage_id,
-                partition_index,
-                path,
-                size_bytes: output_size,
-            });
+    let result = async {
+        for output in outputs {
+            let output_size = output.bytes.len() as u64;
+            let path = output.path.clone();
+            writer.upload_data(Bytes::from(output.bytes), &path).await?;
+            uploaded_paths.push(path.clone());
+            size_bytes += output_size;
+
+            if let Some(partition_index) = output.shuffle_partition {
+                shuffle_artifacts.push(proto::ShuffleArtifact {
+                    stage_id,
+                    partition_index,
+                    path,
+                    size_bytes: output_size,
+                });
+            }
         }
+
+        let tail_artifact = if tail.is_empty() {
+            None
+        } else {
+            let path = format!(
+                "/_quark/analysis/{}/tails/part-{}",
+                command.job_id, command.partition_index
+            );
+            let tail_size = tail.len() as u64;
+            writer.upload_data(Bytes::from(tail), &path).await?;
+            uploaded_paths.push(path.clone());
+            Some(proto::TailArtifact {
+                path,
+                size_bytes: tail_size,
+            })
+        };
+
+        let csv_header_width = csv_column_map.as_ref().map_or(0, |map| map.width);
+        Ok(ExecutedCommand {
+            size_bytes,
+            shuffle_artifacts,
+            tail_artifact,
+            csv_column_map: csv_column_map.map(|map| map.columns).unwrap_or_default(),
+            csv_header_width,
+        }) as Result<ExecutedCommand, anyhow::Error>
+    }
+    .await;
+
+    if let Err(error) = &result {
+        // Remove artifacts uploaded before the failure so a retried attempt
+        // cannot collide with leftovers and successors never read a partial
+        // file.
+        cleanup_uploaded_artifacts(coordinator_addr, worker_id, &uploaded_paths).await;
+        return Err(anyhow::anyhow!("{error}"));
     }
 
-    let tail_artifact = if tail.is_empty() {
-        None
-    } else {
-        let path = format!(
-            "/_quark/analysis/{}/tails/part-{}",
-            command.job_id, command.partition_index
-        );
-        let tail_size = tail.len() as u64;
-        writer.upload_data(Bytes::from(tail), &path).await?;
-        Some(proto::TailArtifact {
-            path,
-            size_bytes: tail_size,
-        })
-    };
+    result
+}
 
-    Ok(ExecutedCommand {
-        size_bytes,
-        shuffle_artifacts,
-        tail_artifact,
-        csv_column_map: csv_column_map.unwrap_or_default().into_iter().collect(),
-    })
+/// Best-effort deletion of analysis artifacts uploaded during a failed
+/// execution attempt.
+async fn cleanup_uploaded_artifacts(coordinator_addr: &str, worker_id: u64, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let Ok(mut client) = CoordinatorClient::connect(
+        coordinator_addr.to_string(),
+        ClientIdentity::new_worker(worker_id),
+    )
+    .await
+    else {
+        return;
+    };
+    for path in paths {
+        if let Err(error) = client.delete(path, false).await {
+            warn!(path = %path, error = %error, "Failed to clean up partial analysis artifact");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -401,7 +661,8 @@ struct ExecutedCommand {
     size_bytes: u64,
     shuffle_artifacts: Vec<proto::ShuffleArtifact>,
     tail_artifact: Option<proto::TailArtifact>,
-    csv_column_map: HashMap<String, u32>,
+    csv_column_map: Vec<(String, u32)>,
+    csv_header_width: usize,
 }
 
 async fn read_shuffle_inputs(
@@ -409,11 +670,7 @@ async fn read_shuffle_inputs(
     worker_id: u64,
     inputs: &[ShuffleInput],
 ) -> anyhow::Result<Vec<Vec<u8>>> {
-    let mut reader = BlockReader::new(
-        coordinator_addr.to_string(),
-        ClientIdentity::new_worker(worker_id),
-    )
-    .await?;
+    let mut reader = connect_block_reader(coordinator_addr, worker_id).await?;
     let mut shuffle_inputs = Vec::with_capacity(inputs.len());
     for input in inputs {
         shuffle_inputs.push(reader.read_to_bytes(&input.path).await?);
@@ -433,22 +690,19 @@ async fn read_local_partition(fs: &Operator, partition_path: &str) -> anyhow::Re
     Ok(data.to_vec())
 }
 
-async fn send_task_status(
-    sender: &mpsc::Sender<proto::WorkerToCoordinator>,
+fn send_task_status(
+    outbound: &SharedOutbound,
     task_id: &str,
     status: proto::task_status_update::Status,
     error: Option<String>,
-) -> anyhow::Result<()> {
-    sender
-        .send(worker_message(
-            proto::worker_to_coordinator::Message::TaskUpdate(proto::TaskStatusUpdate {
-                task_id: task_id.to_string(),
-                status: status as i32,
-                error,
-            }),
-        ))
-        .await?;
-    Ok(())
+) {
+    outbound.push(worker_message(
+        proto::worker_to_coordinator::Message::TaskUpdate(proto::TaskStatusUpdate {
+            task_id: task_id.to_string(),
+            status: status as i32,
+            error,
+        }),
+    ));
 }
 
 fn worker_message(message: proto::worker_to_coordinator::Message) -> proto::WorkerToCoordinator {

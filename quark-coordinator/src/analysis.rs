@@ -4,6 +4,8 @@ mod summary;
 mod validation;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use quark_core::proto;
@@ -21,6 +23,9 @@ use crate::{BlockId, WorkerId};
 use summary::task_summary;
 
 pub(super) const DEFAULT_SHUFFLE_PARTITIONS: u32 = 4;
+
+/// How often the stuck-task watchdog sweeps the task map.
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 pub enum AnalysisError {
@@ -76,6 +81,15 @@ pub struct TaskState {
     pub tail_artifact: Option<(String, u64)>,
     /// CSV name->index column map reported by the task that consumed the header.
     pub csv_column_map: std::collections::HashMap<String, u32>,
+    /// CSV header width reported with the column map (0 when no header).
+    pub csv_header_width: u32,
+    /// Head context (tail + column map) produced by this task's chained
+    /// predecessor and awaiting delivery to this task's worker.
+    pub head_context: Option<proto::HeadContext>,
+    /// True once the head context has been handed to the successor's worker.
+    pub head_context_delivered: bool,
+    /// When the task was queued for dispatch, for the stuck-task watchdog.
+    pub started_at: Option<Instant>,
     pub error: Option<String>,
     pub result_size_bytes: u64,
 }
@@ -97,7 +111,10 @@ pub(super) struct PreparedJob {
 pub struct AnalysisJobManager {
     pub(super) jobs: DashMap<String, JobState>,
     pub(super) tasks: DashMap<String, TaskState>,
-    pub(super) pending_commands: DashMap<WorkerId, VecDeque<proto::ExecuteTaskCommand>>,
+    /// Commands and head contexts queued per worker, awaiting a connected
+    /// stream. Draining a worker's queue and sending in order is what makes
+    /// delivery durable across worker (re)connects.
+    pub(super) pending_messages: DashMap<WorkerId, VecDeque<proto::CoordinatorToWorker>>,
     pub(super) command_senders:
         DashMap<WorkerId, mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>>,
 }
@@ -108,8 +125,70 @@ impl AnalysisJobManager {
         Self {
             jobs: DashMap::new(),
             tasks: DashMap::new(),
-            pending_commands: DashMap::new(),
+            pending_messages: DashMap::new(),
             command_senders: DashMap::new(),
+        }
+    }
+
+    /// Spawns a background sweep that fails jobs/tasks whose tasks have been
+    /// queued or running for too long while their assigned worker has no live
+    /// stream, so a worker that vanishes without reporting still yields a
+    /// terminal job status instead of hanging forever.
+    pub fn spawn_watchdog(self: &Arc<Self>, timeout: Duration) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                this.sweep_stale_tasks(timeout).await;
+            }
+        });
+    }
+
+    async fn sweep_stale_tasks(&self, timeout: Duration) {
+        let mut stale = Vec::new();
+        let now = Instant::now();
+        for task in self.tasks.iter() {
+            if task.status == proto::AnalysisTaskStatus::Succeeded
+                || task.status == proto::AnalysisTaskStatus::Failed
+            {
+                continue;
+            }
+            let Some(started_at) = task.started_at else {
+                continue;
+            };
+            if now.duration_since(started_at) < timeout {
+                continue;
+            }
+            let Some(worker_id) = task.assigned_worker else {
+                continue;
+            };
+            // A worker with a live stream may legitimately be slow (e.g. a
+            // chained successor waiting on its predecessor); only fail tasks
+            // whose worker has no connected stream at all.
+            if self.command_senders.contains_key(&worker_id) {
+                continue;
+            }
+            stale.push((
+                task.task_id.clone(),
+                task.job_id.clone(),
+                format!(
+                    "task timed out after {}s without a worker stream",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+
+        for (task_id, job_id, error) in stale {
+            if let Some(mut task) = self.tasks.get_mut(&task_id) {
+                task.status = proto::AnalysisTaskStatus::Failed;
+                task.error = Some(error.clone());
+            }
+            // Propagate to dependents too: a successor on a *live* worker may
+            // be waiting on this task's head context, which will never arrive.
+            self.fail_dependent_tasks(&job_id, &task_id).await;
+            self.refresh_job_status(&job_id);
         }
     }
 
@@ -180,10 +259,10 @@ impl AnalysisJobManager {
     }
 
     #[must_use]
-    pub fn pending_commands(&self, worker_id: WorkerId) -> Vec<proto::ExecuteTaskCommand> {
-        self.pending_commands
+    pub fn pending_messages(&self, worker_id: WorkerId) -> Vec<proto::CoordinatorToWorker> {
+        self.pending_messages
             .get(&worker_id)
-            .map(|commands| commands.iter().cloned().collect())
+            .map(|messages| messages.iter().cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -258,6 +337,18 @@ mod tests {
         (fs, blocks, cluster, "/events/requests.csv".to_string())
     }
 
+    fn empty_task_result(task_id: String) -> proto::TaskResult {
+        proto::TaskResult {
+            task_id,
+            result_data: Vec::new(),
+            result_size_bytes: 0,
+            shuffle_artifacts: Vec::new(),
+            tail_artifact: None,
+            csv_column_map: std::collections::HashMap::new(),
+            csv_header_width: 0,
+        }
+    }
+
     #[tokio::test]
     async fn submit_job_registers_job_before_flushing_task_commands() {
         let (fs, blocks, cluster, source_path) = fixture_with_file(1).await;
@@ -286,14 +377,7 @@ mod tests {
             panic!("expected execute task command");
         };
         manager
-            .handle_task_result(proto::TaskResult {
-                task_id: command.task_id,
-                result_data: Vec::new(),
-                result_size_bytes: 0,
-                shuffle_artifacts: Vec::new(),
-                tail_artifact: None,
-                csv_column_map: std::collections::HashMap::new(),
-            })
+            .handle_task_result(empty_task_result(command.task_id))
             .await;
 
         assert_eq!(
@@ -322,7 +406,7 @@ mod tests {
             )
             .await;
 
-        let commands = manager.pending_commands(worker_id);
+        let commands = execute_commands(&manager.pending_messages(worker_id));
         assert_eq!(commands.len(), 1);
         let physical_plan = decode_physical_task_plan(&commands[0].execution_plan).unwrap();
         assert_eq!(physical_plan.stage_id, 0);
@@ -362,7 +446,7 @@ mod tests {
         assert_eq!(state.stages.len(), 2);
         assert_eq!(state.stages[1].depends_on, vec![0]);
 
-        let initial_commands = manager.pending_commands(worker_id);
+        let initial_commands = execute_commands(&manager.pending_messages(worker_id));
         assert_eq!(initial_commands.len(), 1);
         let partial_plan = decode_physical_task_plan(&initial_commands[0].execution_plan).unwrap();
         assert!(matches!(
@@ -384,9 +468,10 @@ mod tests {
                 }],
                 tail_artifact: None,
                 csv_column_map: std::collections::HashMap::new(),
+                csv_header_width: 0,
             })
             .await;
-        let pending_commands = manager.pending_commands(worker_id);
+        let pending_commands = execute_commands(&manager.pending_messages(worker_id));
         // 1 initial command + DEFAULT_SHUFFLE_PARTITIONS * 1 shuffle commands
         assert_eq!(
             pending_commands.len(),
@@ -421,7 +506,7 @@ mod tests {
             .await;
 
         assert_eq!(state.status, proto::AnalysisJobStatus::Pending);
-        let commands = manager.pending_commands(worker_id);
+        let commands = execute_commands(&manager.pending_messages(worker_id));
         assert_eq!(commands.len(), 3);
         for command in &commands {
             let physical_plan = decode_physical_task_plan(&command.execution_plan).unwrap();
@@ -477,6 +562,7 @@ mod tests {
                     size_bytes: 9,
                 }),
                 csv_column_map: std::collections::HashMap::from([("path".to_string(), 3)]),
+                csv_header_width: 4,
             })
             .await;
 
@@ -488,10 +574,139 @@ mod tests {
         assert_eq!(context.task_id, successor_id);
         assert_eq!(context.tail_path, "/_quark/analysis/job/tails/part-0");
         assert_eq!(context.tail_size_bytes, 9);
+        assert_eq!(context.csv_header_width, 4);
         assert_eq!(
             context.csv_column_map,
             std::collections::HashMap::from([("path".to_string(), 3)])
         );
+    }
+
+    #[tokio::test]
+    async fn head_context_survives_disconnected_successor_worker() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+
+        // No stream registered: commands and the eventual head context must be
+        // buffered durably, not silently dropped.
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        let predecessor_id = state.stages[0].task_ids[0].clone();
+        let successor_id = state.stages[0].task_ids[1].clone();
+        assert_eq!(manager.pending_messages(worker_id).len(), 2);
+
+        manager
+            .handle_task_result(proto::TaskResult {
+                task_id: predecessor_id,
+                result_data: Vec::new(),
+                result_size_bytes: 9,
+                shuffle_artifacts: Vec::new(),
+                tail_artifact: Some(proto::TailArtifact {
+                    path: "/_quark/analysis/job/tails/part-0".to_string(),
+                    size_bytes: 9,
+                }),
+                csv_column_map: std::collections::HashMap::from([("path".to_string(), 3)]),
+                csv_header_width: 1,
+            })
+            .await;
+
+        // The head context is buffered (not dropped) with no stream connected.
+        let pending = manager.pending_messages(worker_id);
+        assert!(
+            pending.iter().any(|message| matches!(
+                &message.message,
+                Some(proto::coordinator_to_worker::Message::HeadContext(context))
+                    if context.task_id == successor_id
+            )),
+            "head context should be queued while the worker is disconnected"
+        );
+
+        // When the worker connects, commands then the head context flush.
+        let (sender, mut receiver) = mpsc::channel(4);
+        manager.register_worker_stream(worker_id, sender).await;
+        let mut saw_execute = false;
+        let mut saw_context = false;
+        for _ in 0..3 {
+            let message = receiver.recv().await.unwrap().unwrap();
+            match message.message {
+                Some(proto::coordinator_to_worker::Message::ExecuteTask(_)) => saw_execute = true,
+                Some(proto::coordinator_to_worker::Message::HeadContext(context)) => {
+                    assert_eq!(context.task_id, successor_id);
+                    saw_context = true;
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        assert!(saw_execute, "successor ExecuteTask must be delivered");
+        assert!(saw_context, "successor head context must be delivered");
+        assert_eq!(manager.pending_messages(worker_id).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_stage_zero_task_cancels_chained_successors() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(3).await;
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let (sender, mut receiver) = mpsc::channel(8);
+        manager.register_worker_stream(worker_id, sender).await;
+
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+
+        for _ in 0..3 {
+            let _ = receiver.recv().await.unwrap().unwrap();
+        }
+        let failed_task = state.stages[0].task_ids[0].clone();
+        let successors = &state.stages[0].task_ids[1..];
+
+        manager
+            .handle_task_status(proto::TaskStatusUpdate {
+                task_id: failed_task,
+                status: proto::task_status_update::Status::Failed as i32,
+                error: Some("boom".to_string()),
+            })
+            .await;
+
+        let mut cancellations = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            if let Some(proto::coordinator_to_worker::Message::TaskCancelled(command)) =
+                message.unwrap().message
+            {
+                cancellations.push(command.task_id);
+            }
+        }
+        // Cancellations target distinct tasks; their order on the wire is
+        // arbitrary, so compare as a set.
+        cancellations.sort();
+        let mut expected = successors.to_vec();
+        expected.sort();
+        assert_eq!(cancellations, expected);
+
+        let job = manager.get_job(&state.job_id).unwrap();
+        assert_eq!(job.status, proto::AnalysisJobStatus::Failed);
+        for task_id in successors {
+            let task = manager.tasks.get(task_id).unwrap();
+            assert_eq!(task.status, proto::AnalysisTaskStatus::Failed);
+        }
     }
 
     #[tokio::test]
@@ -520,14 +735,7 @@ mod tests {
             panic!("expected execute task command");
         };
         manager
-            .handle_task_result(proto::TaskResult {
-                task_id: command.task_id,
-                result_data: Vec::new(),
-                result_size_bytes: 0,
-                shuffle_artifacts: Vec::new(),
-                tail_artifact: None,
-                csv_column_map: std::collections::HashMap::new(),
-            })
+            .handle_task_result(empty_task_result(command.task_id))
             .await;
 
         assert!(receiver.try_recv().is_err(), "no head context expected");
@@ -549,12 +757,130 @@ mod tests {
         drop(receiver);
         manager.register_worker_stream(worker_id, sender).await;
 
-        let pending_task_ids: Vec<_> = manager
-            .pending_commands(worker_id)
+        let pending_task_ids: Vec<_> = execute_commands(&manager.pending_messages(worker_id))
             .into_iter()
             .map(|command| command.task_id)
             .collect();
         assert_eq!(pending_task_ids, ["task-0", "task-1", "task-2"]);
+    }
+
+    /// Extracts `ExecuteTaskCommand`s from the unified pending-message queue.
+    fn execute_commands(messages: &[proto::CoordinatorToWorker]) -> Vec<proto::ExecuteTaskCommand> {
+        messages
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
+                    Some(command.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn task_state(
+        task_id: &str,
+        job_id: &str,
+        worker_id: WorkerId,
+        status: proto::AnalysisTaskStatus,
+        queued: bool,
+        started_at: Option<Instant>,
+    ) -> TaskState {
+        TaskState {
+            job_id: job_id.to_string(),
+            task_id: task_id.to_string(),
+            stage_id: 0,
+            kind: TaskKind::ScanWrite,
+            partition_index: 0,
+            partition_path: "block".to_string(),
+            status,
+            assigned_worker: Some(worker_id),
+            queued,
+            command: command(task_id),
+            shuffle_artifacts: Vec::new(),
+            tail_artifact: None,
+            csv_column_map: std::collections::HashMap::new(),
+            csv_header_width: 0,
+            head_context: None,
+            head_context_delivered: false,
+            started_at,
+            error: None,
+            result_size_bytes: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn watchdog_fails_task_whose_worker_has_no_stream() {
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let timeout = Duration::from_secs(1);
+        let stale = Instant::now() - timeout - Duration::from_secs(1);
+        manager.tasks.insert(
+            "stale-task".to_string(),
+            task_state(
+                "stale-task",
+                "job",
+                worker_id,
+                proto::AnalysisTaskStatus::Pending,
+                true,
+                Some(stale),
+            ),
+        );
+        manager.tasks.insert(
+            "fresh-task".to_string(),
+            task_state(
+                "fresh-task",
+                "other-job",
+                worker_id,
+                proto::AnalysisTaskStatus::Running,
+                true,
+                Some(Instant::now()),
+            ),
+        );
+
+        // No command stream registered for the worker: the stale task must be
+        // failed so its terminal report gap cannot strand the job forever.
+        manager.sweep_stale_tasks(timeout).await;
+
+        let stale_task = manager.tasks.get("stale-task").unwrap();
+        assert_eq!(stale_task.status, proto::AnalysisTaskStatus::Failed);
+        assert!(
+            stale_task
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out")
+        );
+        let fresh_task = manager.tasks.get("fresh-task").unwrap();
+        assert_eq!(fresh_task.status, proto::AnalysisTaskStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn watchdog_skips_task_with_live_worker_stream() {
+        let manager = AnalysisJobManager::new();
+        let worker_id = WorkerId(0);
+        let (sender, _receiver) = mpsc::channel(1);
+        manager.command_senders.insert(worker_id, sender);
+
+        let timeout = Duration::from_secs(1);
+        let stale = Instant::now() - timeout - Duration::from_secs(1);
+        manager.tasks.insert(
+            "old-task".to_string(),
+            task_state(
+                "old-task",
+                "job",
+                worker_id,
+                proto::AnalysisTaskStatus::Running,
+                true,
+                Some(stale),
+            ),
+        );
+
+        // A live stream means the worker may legitimately be slow (e.g. a
+        // chained successor waiting on its predecessor); do not fail it.
+        manager.sweep_stale_tasks(timeout).await;
+
+        let task = manager.tasks.get("old-task").unwrap();
+        assert_eq!(task.status, proto::AnalysisTaskStatus::Running);
     }
 
     #[test]

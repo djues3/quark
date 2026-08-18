@@ -171,6 +171,10 @@ fn plan_scan_write_tasks(
             shuffle_artifacts: Vec::new(),
             tail_artifact: None,
             csv_column_map: std::collections::HashMap::new(),
+            csv_header_width: 0,
+            head_context: None,
+            head_context_delivered: false,
+            started_at: None,
             error: None,
             result_size_bytes: 0,
         });
@@ -251,6 +255,10 @@ fn plan_aggregate_tasks(
             shuffle_artifacts: Vec::new(),
             tail_artifact: None,
             csv_column_map: std::collections::HashMap::new(),
+            csv_header_width: 0,
+            head_context: None,
+            head_context_delivered: false,
+            started_at: None,
             error: None,
             result_size_bytes: 0,
         });
@@ -296,6 +304,10 @@ fn plan_aggregate_tasks(
             shuffle_artifacts: Vec::new(),
             tail_artifact: None,
             csv_column_map: std::collections::HashMap::new(),
+            csv_header_width: 0,
+            head_context: None,
+            head_context_delivered: false,
+            started_at: None,
             error: None,
             result_size_bytes: 0,
         });

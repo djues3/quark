@@ -504,7 +504,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         let (sender, receiver) = mpsc::channel(32);
         self.state
             .analysis
-            .register_worker_stream(worker_id, sender)
+            .register_worker_stream(worker_id, sender.clone())
             .await;
 
         let analysis = self.state.analysis.clone();
@@ -514,7 +514,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 match inbound.message().await {
                     Ok(Some(message)) => match message.message {
                         Some(proto::worker_to_coordinator::Message::TaskUpdate(update)) => {
-                            analysis.handle_task_status(update);
+                            analysis.handle_task_status(update).await;
                         }
                         Some(proto::worker_to_coordinator::Message::TaskResult(result)) => {
                             analysis.handle_task_result(result).await;
@@ -549,7 +549,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                     }
                 }
             }
-            analysis.unregister_worker_stream(worker_id);
+            analysis.unregister_worker_stream(worker_id, &sender);
         });
 
         Ok(Response::new(ReceiverStream::new(receiver)))

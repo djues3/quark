@@ -53,12 +53,16 @@ pub struct CoordinatorState {
 impl CoordinatorState {
     /// Creates a new `CoordinatorState`.
     pub async fn new(config: CoordinatorConfig) -> Self {
+        let analysis = Arc::new(analysis::AnalysisJobManager::new());
+        analysis.spawn_watchdog(std::time::Duration::from_secs(
+            config.analysis_task_timeout_secs,
+        ));
         Self {
             fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
             leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
             blocks: Arc::new(blocks::Manager::new()),
-            analysis: Arc::new(analysis::AnalysisJobManager::new()),
+            analysis,
             config,
         }
     }
