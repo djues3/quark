@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use quark_plan::OutputFormat;
 
 use crate::error::{ComputeError, Result};
@@ -52,7 +54,8 @@ fn serialize_csv(rows: &[Row]) -> Result<Vec<u8>> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record(first.iter().map(|(name, _)| name))?;
     for row in rows {
-        writer.write_record(row.values().map(value_text))?;
+        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
+        writer.write_record(values.iter().map(|value| value.as_ref()))?;
     }
     writer_bytes(writer)
 }
@@ -64,7 +67,8 @@ fn serialize_text(rows: &[Row]) -> Result<Vec<u8>> {
         .delimiter(b'\t')
         .from_writer(Vec::new());
     for row in rows {
-        writer.write_record(row.values().map(value_text))?;
+        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
+        writer.write_record(values.iter().map(|value| value.as_ref()))?;
     }
     writer_bytes(writer)
 }
@@ -77,12 +81,19 @@ fn writer_bytes(writer: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
         .map_err(|error| ComputeError::Csv(csv::Error::from(error.into_error())))
 }
 
-fn value_text(value: &Value) -> String {
+fn value_text(value: &Value) -> Result<Cow<'_, str>> {
     match value {
-        Value::Null => String::new(),
-        Value::Utf8(value) => value.clone(),
-        Value::Int64(value) => value.to_string(),
-        Value::Float64(value) => value.to_string(),
-        Value::Boolean(value) => value.to_string(),
+        Value::Null => Ok(Cow::Borrowed("")),
+        Value::Utf8(value) => {
+            if value.contains(['\n', '\r']) {
+                return Err(ComputeError::InvalidStructuredInput(format!(
+                    "cannot write a value containing a newline to a line-based sink: {value:?}"
+                )));
+            }
+            Ok(Cow::Borrowed(value))
+        }
+        Value::Int64(value) => Ok(Cow::Owned(value.to_string())),
+        Value::Float64(value) => Ok(Cow::Owned(value.to_string())),
+        Value::Boolean(value) => Ok(Cow::Owned(value.to_string())),
     }
 }

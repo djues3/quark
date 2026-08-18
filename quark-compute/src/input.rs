@@ -49,6 +49,9 @@ fn source_node(plan: &LogicalPlan) -> Result<SourceKind<'_>> {
     }
 }
 
+/// CSV name->index column map propagated between blocks.
+pub(crate) type CsvColumnMap = Option<Vec<(String, u32)>>;
+
 /// A block split into records without decoding them.
 struct Split<'a> {
     /// Raw first record including its terminator, or the whole block when it
@@ -61,12 +64,6 @@ struct Split<'a> {
     /// Raw trailing partial record (bytes after the last record terminator);
     /// empty when the block ends on a terminator or when EOF terminates it.
     tail: &'a [u8],
-}
-
-struct CsvScan {
-    rows: Vec<Row>,
-    tail: Vec<u8>,
-    column_map: Option<Vec<(String, u32)>>,
 }
 
 /// A block scanned without its predecessor's head context.
@@ -108,7 +105,7 @@ pub fn scan_block(
     match source_node(plan)? {
         SourceKind::Lines | SourceKind::JsonLines { .. } => {
             let split = split_lines(block, is_last);
-            let rows = decode_records(plan, &split, has_predecessor, None)?;
+            let (rows, _) = decode_records(plan, &split, !has_predecessor, None)?;
             Ok(BlockScan {
                 head: split.head.map(<[u8]>::to_vec),
                 head_complete: split.head_complete,
@@ -117,11 +114,14 @@ pub fn scan_block(
                 csv_column_map: None,
             })
         }
-        SourceKind::Csv { schema, options } => {
+        SourceKind::Csv { .. } => {
             if has_predecessor {
-                // The predecessor retained its final undecided record, so
-                // this block is joined to it before parsing. That makes the
-                // joined input start at a known CSV record boundary.
+                // CSV records never contain newlines, so a block boundary can
+                // only cut a record mid-line. The predecessor's tail holds the
+                // line fragment and every byte of this block is joined to it
+                // before parsing; nothing is decoded eagerly because the CSV
+                // column map is only resolvable once that joined head context
+                // arrives.
                 return Ok(BlockScan {
                     head: Some(block.to_vec()),
                     head_complete: false,
@@ -130,13 +130,14 @@ pub fn scan_block(
                     csv_column_map: None,
                 });
             }
-            let csv_scan = scan_csv_prefix(plan, block, schema, options, None, is_last)?;
+            let split = split_lines(block, is_last);
+            let (rows, column_map) = decode_records(plan, &split, true, None)?;
             Ok(BlockScan {
-                head: None,
-                head_complete: false,
-                rows: csv_scan.rows,
-                tail: csv_scan.tail,
-                csv_column_map: csv_scan.column_map,
+                head: split.head.map(<[u8]>::to_vec),
+                head_complete: split.head_complete,
+                rows,
+                tail: split.tail.to_vec(),
+                csv_column_map: column_map,
             })
         }
     }
@@ -195,7 +196,13 @@ pub fn merge_scan_block(
                 csv_column_map: None,
             })
         }
-        SourceKind::Csv { schema, options } => {
+        SourceKind::Csv { options, .. } => {
+            // Since records never contain newlines, the joined bytes split
+            // into records on `\n` alone. The joined first line completes the
+            // predecessor's partial record (or is itself still partial when
+            // the record spans more blocks); everything after it up to the
+            // last newline is complete records; the rest is the successor's
+            // tail.
             let mut block = Vec::with_capacity(
                 pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len) + scan.tail.len(),
             );
@@ -204,11 +211,20 @@ pub fn merge_scan_block(
                 block.extend_from_slice(head);
             }
             block.extend_from_slice(&scan.tail);
-            let csv_scan = scan_csv_prefix(plan, &block, schema, options, context_map, is_last)?;
+            let split = split_lines(&block, is_last);
+            let (rows, column_map) = decode_records(plan, &split, true, context_map.as_deref())?;
             Ok(MergedBlock {
-                rows: csv_scan.rows,
-                tail: csv_scan.tail,
-                csv_column_map: csv_scan.column_map,
+                rows,
+                tail: split.tail.to_vec(),
+                // The map is immutable once resolved, so a merge that only
+                // consumed the context map must still report it for the next
+                // successor; a merge that resolved it freshly (the split
+                // header) reports that instead.
+                csv_column_map: if options.has_header {
+                    column_map.or(context_map)
+                } else {
+                    None
+                },
             })
         }
     }
@@ -217,54 +233,25 @@ pub fn merge_scan_block(
 fn decode_records(
     plan: &LogicalPlan,
     split: &Split<'_>,
-    has_predecessor: bool,
+    include_head: bool,
     column_map: Option<&[(String, u32)]>,
-) -> Result<Vec<Row>> {
+) -> Result<(Vec<Row>, CsvColumnMap)> {
     let mut buffer = Vec::new();
-    if !has_predecessor
+    if include_head
         && split.head_complete
         && let Some(head) = &split.head
     {
         buffer.extend_from_slice(head);
     }
     buffer.extend_from_slice(split.records);
-    let rows = match source_node(plan)? {
-        SourceKind::Lines => decode_lines(&buffer),
-        SourceKind::JsonLines { schema } => decode_json_lines(&buffer, schema)?,
+    let (rows, resolved_map) = match source_node(plan)? {
+        SourceKind::Lines => (decode_lines(&buffer), None),
+        SourceKind::JsonLines { schema } => (decode_json_lines(&buffer, schema)?, None),
         SourceKind::Csv { schema, options } => {
             decode_csv_with_map(&buffer, schema, options, column_map)?
         }
     };
-    apply_relational(plan, rows)
-}
-
-fn scan_csv_prefix(
-    plan: &LogicalPlan,
-    input: &[u8],
-    schema: &Schema,
-    options: &CsvOptions,
-    mut column_map: Option<Vec<(String, u32)>>,
-    is_last: bool,
-) -> Result<CsvScan> {
-    let complete_end = csv_complete_prefix_end(input, options.delimiter, is_last)?;
-    let complete = &input[..complete_end];
-    let tail = input[complete_end..].to_vec();
-
-    let rows = if complete.is_empty() {
-        Vec::new()
-    } else {
-        let source_rows = decode_csv_with_map(complete, schema, options, column_map.as_deref())?;
-        if options.has_header && column_map.is_none() {
-            column_map = Some(resolve_csv_column_map(complete, schema, options)?);
-        }
-        apply_relational(plan, source_rows)?
-    };
-
-    Ok(CsvScan {
-        rows,
-        tail,
-        column_map: if options.has_header { column_map } else { None },
-    })
+    Ok((apply_relational(plan, rows)?, resolved_map))
 }
 
 fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
@@ -310,37 +297,6 @@ fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
     }
 }
 
-/// Finds the prefix ending before the last record recognized by the CSV
-/// parser. On non-final blocks that record remains undecided: it may only look
-/// complete because the parser reached the temporary end of the block while
-/// inside a quoted field. Retaining it means every subsequent parse starts at
-/// a known record boundary and needs no separately maintained quote state.
-fn csv_complete_prefix_end(input: &[u8], delimiter: u8, is_last: bool) -> Result<usize> {
-    validate_csv_delimiter(delimiter)?;
-    if input.is_empty() || is_last {
-        return Ok(input.len());
-    }
-
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(input);
-    let mut last_record_start = 0;
-    for record in reader.byte_records() {
-        let record = record.map_err(csv_error)?;
-        last_record_start = record
-            .position()
-            .map(|position| position.byte() as usize)
-            .ok_or_else(|| {
-                ComputeError::InvalidStructuredInput(
-                    "CSV parser did not report a record position".to_string(),
-                )
-            })?;
-    }
-    Ok(last_record_start)
-}
-
 fn decode_lines(input: &[u8]) -> Vec<Row> {
     String::from_utf8_lossy(input)
         .lines()
@@ -362,15 +318,23 @@ fn decode_lines_record(record: &[u8]) -> Row {
 }
 
 pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) -> Result<Vec<Row>> {
-    decode_csv_with_map(input, schema, options, None)
+    decode_csv_with_map(input, schema, options, None).map(|(rows, _)| rows)
 }
 
+/// Decodes CSV bytes that contain only complete records. Records must not
+/// contain newlines: the multi-block scanner splits blocks on `\n` alone, so a
+/// newline inside a quoted field would silently cut a record and is rejected
+/// by `decode_csv_field` whenever a whole file is decoded in one go.
+///
+/// Returns the rows plus the name->index column map when this buffer consumed
+/// the header; the map is what later blocks need to decode without the header
+/// present.
 fn decode_csv_with_map(
     input: &[u8],
     schema: &Schema,
     options: &CsvOptions,
     column_map: Option<&[(String, u32)]>,
-) -> Result<Vec<Row>> {
+) -> Result<(Vec<Row>, CsvColumnMap)> {
     validate_csv_delimiter(options.delimiter)?;
     let text = std::str::from_utf8(input).map_err(|error| {
         ComputeError::InvalidStructuredInput(format!("CSV input is not valid UTF-8: {error}"))
@@ -391,13 +355,13 @@ fn decode_csv_with_map(
         .from_reader(text.as_bytes());
     let mut records = reader.records();
 
-    let field_indexes = match column_map {
+    let (field_indexes, resolved_map) = match column_map {
         Some(map) => {
             let by_name: std::collections::HashMap<&str, usize> = map
                 .iter()
                 .map(|(name, index)| (name.as_str(), *index as usize))
                 .collect();
-            schema
+            let indexes = schema
                 .fields()
                 .iter()
                 .map(|field| {
@@ -408,21 +372,23 @@ fn decode_csv_with_map(
                         ))
                     })
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            (indexes, None)
         }
         None if options.has_header => {
             let header = match records.next() {
                 Some(Ok(header)) => header,
                 Some(Err(error)) => return Err(csv_error(error)),
-                None => return Ok(Vec::new()),
+                None => return Ok((Vec::new(), None)),
             };
-            schema
+            let map: Vec<(String, u32)> = schema
                 .fields()
                 .iter()
                 .map(|field| {
                     header
                         .iter()
                         .position(|name| name == field.name)
+                        .map(|index| (field.name.clone(), index as u32))
                         .ok_or_else(|| {
                             ComputeError::InvalidStructuredInput(format!(
                                 "CSV header is missing field {}",
@@ -430,9 +396,13 @@ fn decode_csv_with_map(
                             ))
                         })
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<_>>()?;
+            (
+                map.iter().map(|(_, index)| *index as usize).collect(),
+                Some(map),
+            )
         }
-        None => (0..schema.fields().len()).collect(),
+        None => ((0..schema.fields().len()).collect(), None),
     };
 
     // Pair each schema field with the column it comes from once. Rows are
@@ -445,7 +415,7 @@ fn decode_csv_with_map(
         .zip(field_indexes.iter().copied())
         .collect();
 
-    records
+    let rows = records
         .enumerate()
         .map(|(row_index, record)| {
             let record = record.map_err(csv_error)?;
@@ -471,7 +441,9 @@ fn decode_csv_with_map(
             }
             Ok(row)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok((rows, resolved_map))
 }
 
 fn validate_csv_delimiter(delimiter: u8) -> Result<()> {
@@ -481,36 +453,6 @@ fn validate_csv_delimiter(delimiter: u8) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn resolve_csv_column_map(
-    record: &[u8],
-    schema: &Schema,
-    options: &CsvOptions,
-) -> Result<Vec<(String, u32)>> {
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(options.delimiter)
-        .has_headers(false)
-        .from_reader(record);
-    let header = reader.records().next().transpose()?.ok_or_else(|| {
-        ComputeError::InvalidStructuredInput("CSV header record is empty".to_string())
-    })?;
-    schema
-        .fields()
-        .iter()
-        .map(|field| {
-            header
-                .iter()
-                .position(|name| name == field.name)
-                .map(|index| (field.name.clone(), index as u32))
-                .ok_or_else(|| {
-                    ComputeError::InvalidStructuredInput(format!(
-                        "CSV header is missing field {}",
-                        field.name
-                    ))
-                })
-        })
-        .collect()
 }
 
 fn csv_error(error: csv::Error) -> ComputeError {
@@ -524,7 +466,16 @@ fn decode_csv_field(raw: Option<&str>, field: &Field, row_number: usize) -> Resu
             "CSV row {row_number} field {} is required",
             field.name
         ))),
-        Some(value) => decode_text_value(value, field, format!("CSV row {row_number}")),
+        Some(value) => {
+            if value.contains(['\n', '\r']) {
+                return Err(ComputeError::InvalidStructuredInput(format!(
+                    "CSV row {row_number} field {} contains a newline; \
+                     embedded newlines in CSV records are not supported",
+                    field.name
+                )));
+            }
+            decode_text_value(value, field, format!("CSV row {row_number}"))
+        }
     }
 }
 

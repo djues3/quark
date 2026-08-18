@@ -8,6 +8,9 @@ pub enum SourceFormat {
     JsonLines,
 }
 
+/// Options for CSV sources and sinks. Records must not contain embedded
+/// newlines: the multi-block scanner splits blocks on `\n` alone, and both the
+/// reader (decode) and writer (serialize) reject them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CsvOptions {
     pub has_header: bool,

@@ -186,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_serializing_value_with_embedded_newline() {
+        let mut row = Row::new();
+        row.insert(
+            "message".to_string(),
+            Value::Utf8("multi\nline".to_string()),
+        );
+        let error = serialize_rows(&[row], OutputFormat::Csv)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("newline"));
+    }
+
+    #[test]
     fn decodes_csv_with_header_by_schema_name() {
         let rows = decode_csv(
             b"status,path,ratio,active,region\n200,/ok,1.5,true,eu-west\n500,/fail,2.0,false,\n",
@@ -237,6 +251,20 @@ mod tests {
             rows[0].get("message"),
             Some(&Value::Utf8("bad, request with \"quotes\"".to_string()))
         );
+    }
+
+    #[test]
+    fn rejects_csv_with_embedded_newline_in_field() {
+        let schema = Schema::new([Field::new("message", DataType::Utf8, false)]).unwrap();
+        let error = decode_csv(
+            b"message\n\"multi\nline\"\n",
+            &schema,
+            &CsvOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("contains a newline"));
     }
 
     #[test]
@@ -519,18 +547,17 @@ mod tests {
     /// Simulates the worker-side multi-block flow over a chain of blocks:
     /// eager scan, head merge with the predecessor's tail, tail reporting, and
     /// CSV column-map propagation. Returns the concatenated evaluated rows.
-    fn run_block_chain(plan: &LogicalPlan, blocks: &[&[u8]]) -> Vec<Row> {
+    fn run_block_chain(plan: &LogicalPlan, blocks: &[&[u8]]) -> crate::Result<Vec<Row>> {
         let mut rows = Vec::new();
         let mut pred_tail = Vec::new();
         let mut csv_column_map = None;
         for (index, block) in blocks.iter().enumerate() {
             let has_predecessor = index > 0;
             let is_last = index + 1 == blocks.len();
-            let scan = scan_block(plan, block, is_last, has_predecessor).unwrap();
+            let scan = scan_block(plan, block, is_last, has_predecessor)?;
             if has_predecessor {
                 let merged =
-                    merge_scan_block(plan, scan, &pred_tail, csv_column_map.clone(), is_last)
-                        .unwrap();
+                    merge_scan_block(plan, scan, &pred_tail, csv_column_map.clone(), is_last)?;
                 rows.extend(merged.rows);
                 pred_tail = merged.tail;
                 if merged.csv_column_map.is_some() {
@@ -544,13 +571,13 @@ mod tests {
                 }
             }
         }
-        rows
+        Ok(rows)
     }
 
     fn assert_chain_matches_single_block(plan: &LogicalPlan, blocks: &[&[u8]]) {
         let whole: Vec<u8> = blocks.concat();
         let single = execute_logical_plan(plan, &whole).unwrap();
-        let chained = run_block_chain(plan, blocks);
+        let chained = run_block_chain(plan, blocks).unwrap();
         let single_encoded =
             String::from_utf8(serialize_rows(&single, OutputFormat::JsonLines).unwrap()).unwrap();
         let chained_encoded =
@@ -772,5 +799,23 @@ mod tests {
         let data = b"status,path,message\n200,/ok,done\n500,/fail,\"bad, with \"\"quotes\"\"\"\n204,/skip,\n";
         let blocks: Vec<&[u8]> = data.chunks(8).collect();
         assert_chain_matches_single_block(&plan, &blocks);
+    }
+
+    #[test]
+    fn csv_chain_rejects_record_with_embedded_newline_split_across_blocks() {
+        let plan = block_csv_plan();
+        // `1,"p""q\nr,s",2` is one record with an embedded newline, cut
+        // between the two quotes of the escaped-quote pair so a block
+        // boundary lands inside the quoted region. Chained decoding must
+        // fail loudly instead of silently splitting the field into rows.
+        let blocks: &[&[u8]] = &[
+            b"path,status,message\n",
+            b"1,\"p\"\"q\n",
+            b"r,s\",2\n",
+            b"3,plain,4\n",
+        ];
+
+        let error = run_block_chain(&plan, blocks).unwrap_err().to_string();
+        assert!(error.contains("contains a newline"));
     }
 }
