@@ -1,9 +1,9 @@
 //! End-to-end demo of Quark's distributed analysis pipeline.
 //!
-//! Uses the `quark_examples` harness to boot a full cluster in-process — one
-//! coordinator plus `N` workers — then runs analysis jobs over data ingested
-//! through the `BlockWriter`. Input data lives in `examples/data/` (CSV
-//! web-request logs) and is embedded at compile time with `include_str!`.
+//! Uses the `quark_test_support` harness to boot a full cluster in-process —
+//! one coordinator plus `N` workers — then runs analysis jobs over data
+//! ingested through the `BlockWriter`. Input data lives in `examples/data/`
+//! (CSV web-request logs) and is embedded at compile time with `include_str!`.
 //!
 //! 1. **Scan / filter / project jobs** (single stage). Each job is executed by
 //!    whichever worker holds the source block.
@@ -24,7 +24,7 @@
 use bytes::Bytes;
 use quark_client::prelude::*;
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity, QuarkContext};
-use quark_examples::{Cluster, print_tasks, read_sink, wait_for_job};
+use quark_test_support::{Cluster, print_tasks, read_sink, wait_for_job};
 use tempfile::TempDir;
 
 const DEFAULT_WORKERS: u64 = 4;

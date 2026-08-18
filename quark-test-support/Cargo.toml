@@ -1,0 +1,24 @@
+[package]
+name = "quark-test-support"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+opendal = { workspace = true }
+quark-client = { workspace = true }
+quark-coordinator = { workspace = true }
+quark-core = { workspace = true }
+quark-worker = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio-stream = { workspace = true }
+uuid = { workspace = true }

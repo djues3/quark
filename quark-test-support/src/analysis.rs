@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use quark_client::{BlockReader, ClientIdentity};
+use anyhow::Context;
+use quark_client::{BlockReader, ClientIdentity, CoordinatorClient};
 use quark_core::proto;
 
 use crate::Cluster;
@@ -14,13 +15,74 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How many polls before giving up on a job.
 pub const POLL_LIMIT: usize = 100;
 
-/// Poll `GetAnalysisJob` until the job reaches a terminal state, printing
-/// status transitions as they happen.
+/// Poll `GetAnalysisJob` until the job reaches a terminal state (Succeeded or
+/// Failed), returning the final status. Errors only on timeout.
+pub async fn wait_for_terminal_job(
+    cluster: &Cluster,
+    job_id: &str,
+) -> anyhow::Result<proto::GetAnalysisJobResponse> {
+    wait_for_terminal_job_resilient(cluster, job_id).await
+}
+
+/// Like [`wait_for_terminal_job`], but reconnects on transient connection
+/// errors (e.g. while the coordinator server is being restarted).
+pub async fn wait_for_terminal_job_resilient(
+    cluster: &Cluster,
+    job_id: &str,
+) -> anyhow::Result<proto::GetAnalysisJobResponse> {
+    for _ in 0..POLL_LIMIT {
+        let mut coordinator = match CoordinatorClient::connect(
+            cluster.coordinator_uri.clone(),
+            ClientIdentity::new_client(1),
+        )
+        .await
+        {
+            Ok(coordinator) => coordinator,
+            Err(_) => {
+                // Coordinator still starting / restarting; retry.
+                tokio::time::sleep(POLL_INTERVAL).await;
+                continue;
+            }
+        };
+        match coordinator.get_analysis_job(job_id).await {
+            Ok(status) => {
+                let job_status =
+                    proto::AnalysisJobStatus::try_from(status.status).unwrap_or_default();
+                if job_status == proto::AnalysisJobStatus::Succeeded
+                    || job_status == proto::AnalysisJobStatus::Failed
+                {
+                    return Ok(status);
+                }
+            }
+            Err(_) => {
+                // Coordinator restarting mid-poll; retry.
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    CoordinatorClient::connect(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(1),
+    )
+    .await?
+    .get_analysis_job(job_id)
+    .await
+    .context("job did not reach a terminal state within the poll limit")
+}
+
+/// Poll `GetAnalysisJob` until the job succeeds, printing status transitions
+/// as they happen; errors if the job fails or does not finish in time.
+/// Intended for the runnable example programs.
 pub async fn wait_for_job(
     cluster: &Cluster,
     job_id: &str,
 ) -> anyhow::Result<proto::GetAnalysisJobResponse> {
-    let mut coordinator = cluster.connect(ClientIdentity::new_client(1)).await?;
+    let mut coordinator = CoordinatorClient::connect(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(1),
+    )
+    .await?;
 
     let mut previous_status = String::new();
     for _ in 0..POLL_LIMIT {
@@ -96,6 +158,24 @@ pub async fn read_sink(cluster: &Cluster, sink: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read every file directly under `root`, returning those containing `needle`
+/// as lossy UTF-8 strings.
+pub fn worker_files_containing(root: &std::path::Path, needle: &[u8]) -> Vec<String> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter(|data| data.windows(needle.len()).any(|window| window == needle))
+        .map(|data| String::from_utf8(data).unwrap())
+        .collect()
+}
+
+/// Read the first file under `root` containing `needle`, if any.
+pub fn read_worker_file_containing(root: &std::path::Path, needle: &[u8]) -> Option<String> {
+    worker_files_containing(root, needle).into_iter().next()
 }
 
 /// Human-readable label for a job status code.

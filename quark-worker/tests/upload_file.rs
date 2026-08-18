@@ -1,22 +1,13 @@
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, UploadBlockRequest};
-use quark_worker::service::worker::WorkerService;
+use quark_test_support::spawn_worker_server;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 use tempfile::TempDir;
 use tokio_stream as stream;
 use tonic::Request;
-use tonic::transport::{Server, Uri};
+use tonic::transport::Uri;
 
-/// A helper function which gets a free port from the OS
-fn get_free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("Failed to bind to a free port")
-        .local_addr()
-        .expect("Failed to get local address")
-        .port()
-}
 /// A helper function to set up a test environment.
 /// It initializes temp storage, starts the gRPC server on a random free port,
 /// and returns a connected client, the server address, and the storage operator.
@@ -26,39 +17,17 @@ async fn setup_test_env() -> (
     opendal::Operator,
 ) {
     let temp_dir = TempDir::new().expect("Failed to create temp_dir");
-    let dir = temp_dir.path().to_str().unwrap();
-    tracing::info!("TempDir: {dir}");
-    let builder = opendal::services::Fs::default();
-    let builder = builder.root(temp_dir.path().to_str().unwrap());
-    let operator = opendal::Operator::new(builder).unwrap().finish();
+    let storage_dir = temp_dir.path().join("storage");
+    let server = spawn_worker_server(&storage_dir)
+        .await
+        .expect("Failed to spawn worker server");
+    tracing::info!("TempDir: {}", storage_dir.display());
 
-    let (update_tx, _) = tokio::sync::mpsc::channel(1);
-    let service = WorkerService {
-        fs: operator.clone(),
-        update_tx,
-    };
-    let service = proto::worker_service_server::WorkerServiceServer::new(service);
-
-    // 3. Bind the server to a random, free port
-    let port = get_free_port();
-    let addr = format!("[::1]:{}", port).parse().unwrap();
-
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(service)
-            .serve(addr)
-            .await
-            .unwrap();
-    });
-
-    // Give the server a moment to start up
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // 4. Create a client and connect to the server
-    let uri: Uri = format!("http://[::1]:{}", port).parse().unwrap();
+    // Create a client and connect to the server
+    let uri: Uri = format!("http://{}", server.addr).parse().unwrap();
     let client = WorkerServiceClient::connect(uri).await.unwrap();
 
-    (client, format!("[::1]:{}", port), operator)
+    (client, server.addr, server.operator)
 }
 
 #[tokio::test]

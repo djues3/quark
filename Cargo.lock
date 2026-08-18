@@ -1561,20 +1561,14 @@ name = "quark-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "opendal",
- "quark-coordinator",
  "quark-core",
  "quark-plan",
- "quark-worker",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
- "tokio-util",
  "tonic",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -1659,15 +1653,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "opendal",
  "quark-client",
- "quark-coordinator",
- "quark-core",
- "quark-worker",
+ "quark-test-support",
  "tempfile",
  "tokio",
- "tokio-util",
- "tonic",
  "tracing-subscriber",
 ]
 
@@ -1678,6 +1667,27 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "quark-test-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "opendal",
+ "quark-client",
+ "quark-coordinator",
+ "quark-core",
+ "quark-worker",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1696,6 +1706,7 @@ dependencies = [
  "quark-compute",
  "quark-core",
  "quark-plan",
+ "quark-test-support",
  "serde",
  "sha2",
  "tempfile",

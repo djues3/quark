@@ -1,85 +1,27 @@
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity, CoordinatorClient};
-use quark_coordinator::{CoordinatorConfig, CoordinatorState, service::CoordinatorService};
-use quark_core::proto;
-use quark_worker::service::worker::WorkerService;
-use quark_worker::worker::{Heartbeater, PartFileSweeper, WorkerDaemon};
-use std::sync::Arc;
+use quark_test_support::{
+    init_tracing, spawn_coordinator, spawn_worker_with_heartbeat, test_coordinator_config,
+    worker_operator,
+};
+use quark_worker::worker::{PartFileSweeper, WorkerDaemon};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Server;
 
 #[tokio::test]
 async fn test_deletion_e2e() {
-    let _ = tracing_subscriber::fmt::try_init();
+    init_tracing();
 
     let temp_dir = TempDir::new().unwrap();
-    let wal_path = temp_dir.path().join("coordinator_del.wal");
-
-    let coord_port = get_free_port();
-    let coord_addr = format!("[::1]:{}", coord_port);
-    let coord_uri = format!("http://{}", coord_addr);
-
-    let config = CoordinatorConfig {
-        default_replication_factor: 1,
-        wal_path: Some(wal_path.to_str().unwrap().to_string()),
-        ..Default::default()
-    };
-    let state = Arc::new(CoordinatorState::new(config).await);
-    let service = CoordinatorService::new(state.clone());
-
-    let coord_addr_parsed = coord_addr.parse().unwrap();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(proto::coordinator_service_server::CoordinatorServiceServer::new(service))
-            .serve(coord_addr_parsed)
-            .await
-            .unwrap();
-    });
-
-    let worker_port = get_free_port();
-    let worker_addr = format!("[::1]:{}", worker_port);
-    let worker_storage = temp_dir.path().join("worker_storage_del");
-    std::fs::create_dir(&worker_storage).unwrap();
-
-    let builder = opendal::services::Fs::default().root(worker_storage.to_str().unwrap());
-    let operator = opendal::Operator::new(builder).unwrap().finish();
-
-    let (update_tx, update_rx) = tokio::sync::mpsc::channel(100);
-    let worker_service = WorkerService {
-        fs: operator.clone(),
-        update_tx: update_tx.clone(),
-    };
-    let worker_addr_parsed = worker_addr.parse().unwrap();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(proto::worker_service_server::WorkerServiceServer::new(
-                worker_service,
-            ))
-            .serve(worker_addr_parsed)
-            .await
-            .unwrap();
-    });
-
-    // Give servers a bit of time to start
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let coord_channel = quark_core::net::connect_grpc(coord_uri.clone())
+    let coordinator = spawn_coordinator(test_coordinator_config(temp_dir.path(), 1))
         .await
         .unwrap();
-    let (worker_id, worker_name) = state.cluster.insert_worker(worker_addr);
-    state.cluster.handle_heartbeat(worker_id).unwrap();
+    let coord_uri = coordinator.uri.clone();
 
-    let heartbeat_daemon = Heartbeater::new(
-        worker_id,
-        worker_name,
-        coord_channel,
-        Duration::from_millis(200), // Fast heartbeat for test
-        operator.clone(),
-        update_rx,
-        update_tx,
-    );
-    tokio::spawn(heartbeat_daemon.run(CancellationToken::new()));
+    let worker_storage = temp_dir.path().join("worker_storage");
+    spawn_worker_with_heartbeat(&coordinator, &worker_storage, Duration::from_millis(200))
+        .await
+        .unwrap();
 
     let identity = ClientIdentity::new_client(123);
     let writer_config = BlockWriterConfig::default()
@@ -149,21 +91,18 @@ async fn test_deletion_e2e() {
     );
 
     assert!(
-        state.blocks.blocks.is_empty(),
+        coordinator.state.blocks.blocks.is_empty(),
         "Block still exists in coordinator's block manager"
     );
 }
 
 #[tokio::test]
 async fn test_part_file_gc() {
-    let _ = tracing_subscriber::fmt::try_init();
+    init_tracing();
 
     let temp_dir = TempDir::new().unwrap();
     let worker_storage = temp_dir.path().join("worker_storage_gc");
-    std::fs::create_dir(&worker_storage).unwrap();
-
-    let builder = opendal::services::Fs::default().root(worker_storage.to_str().unwrap());
-    let operator = opendal::Operator::new(builder).unwrap().finish();
+    let operator = worker_operator(&worker_storage).unwrap();
 
     // Create a "new" part file and then wait a bit to create another one
     let old_part = "old.part";
@@ -198,12 +137,4 @@ async fn test_part_file_gc() {
     );
 
     handle.abort();
-}
-
-fn get_free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }

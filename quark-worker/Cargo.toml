@@ -29,4 +29,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+quark-test-support = { workspace = true }
 tempfile = { workspace = true }
