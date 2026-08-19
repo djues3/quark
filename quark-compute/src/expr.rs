@@ -55,8 +55,18 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value> {
 
 fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
     match op {
-        BinaryOp::Eq => Ok(Value::Boolean(left == right)),
-        BinaryOp::NotEq => Ok(Value::Boolean(left != right)),
+        BinaryOp::Eq => {
+            let (left, right) = coerce_pair(left, right)?;
+            Ok(Value::Boolean(
+                compare_values(&left, &right)? == std::cmp::Ordering::Equal,
+            ))
+        }
+        BinaryOp::NotEq => {
+            let (left, right) = coerce_pair(left, right)?;
+            Ok(Value::Boolean(
+                compare_values(&left, &right)? != std::cmp::Ordering::Equal,
+            ))
+        }
         BinaryOp::Gt => compare(left, right, |ordering| ordering.is_gt()),
         BinaryOp::GtEq => compare(left, right, |ordering| ordering.is_ge()),
         BinaryOp::Lt => compare(left, right, |ordering| ordering.is_lt()),
@@ -144,6 +154,7 @@ fn compare(
     right: Value,
     op: impl FnOnce(std::cmp::Ordering) -> bool,
 ) -> Result<Value> {
+    let (left, right) = coerce_pair(left, right)?;
     let ordering = match (&left, &right) {
         (Value::Utf8(left), Value::Utf8(right)) => left.cmp(right),
         (Value::Int64(left), Value::Int64(right)) => left.cmp(right),
@@ -167,6 +178,34 @@ fn compare(
     };
 
     Ok(Value::Boolean(op(ordering)))
+}
+
+/// Implicitly coerces a string/number pair for comparison and equality:
+/// when one side is `Utf8` and the other is numeric, the string side is parsed
+/// into the numeric side's type so that `col("status") >= 200` compares
+/// numerically. String/string pairs are left untouched (lexical comparison).
+fn coerce_pair(left: Value, right: Value) -> Result<(Value, Value)> {
+    let left = coerce_string_number(left, &right)?;
+    let right = coerce_string_number(right, &left)?;
+    Ok((left, right))
+}
+
+fn coerce_string_number(value: Value, other: &Value) -> Result<Value> {
+    match (value, other) {
+        (Value::Utf8(text), Value::Int64(_)) => {
+            text.parse::<i64>().map(Value::Int64).map_err(|error| {
+                ComputeError::InvalidExpression(format!("cannot parse {text:?} as Int64: {error}"))
+            })
+        }
+        (Value::Utf8(text), Value::Float64(_)) => {
+            text.parse::<f64>().map(Value::Float64).map_err(|error| {
+                ComputeError::InvalidExpression(format!(
+                    "cannot parse {text:?} as Float64: {error}"
+                ))
+            })
+        }
+        (value, _) => Ok(value),
+    }
 }
 
 pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<std::cmp::Ordering> {

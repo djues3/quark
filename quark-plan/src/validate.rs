@@ -250,7 +250,10 @@ fn numeric_result_type(left: &DataType, right: &DataType) -> DataType {
 }
 
 fn compatible_comparison(left: &DataType, right: &DataType) -> bool {
-    left == right || is_numeric(left) && is_numeric(right)
+    left == right
+        || is_numeric(left) && is_numeric(right)
+        || is_numeric(left) && *right == DataType::Utf8
+        || *left == DataType::Utf8 && is_numeric(right)
 }
 
 fn invalid_binary_op(op: BinaryOp, left: DataType, right: DataType) -> PlanError {
@@ -327,6 +330,38 @@ mod tests {
         let error = validate_predicate(&test_schema(), &col("line")).unwrap_err();
 
         assert_eq!(error, PlanError::NonBooleanPredicate(DataType::Utf8));
+    }
+
+    #[test]
+    fn comparisons_coerce_utf8_to_numeric() {
+        let schema = test_schema();
+
+        assert_eq!(
+            infer_expr_type(&schema, &col("line").gt_eq(lit(500_i32))).unwrap(),
+            DataType::Boolean
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &lit(500_i32).lt(col("line"))).unwrap(),
+            DataType::Boolean
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &col("line").eq(lit(302_i32))).unwrap(),
+            DataType::Boolean
+        );
+    }
+
+    #[test]
+    fn comparisons_reject_utf8_to_boolean_coercion() {
+        let error = infer_expr_type(&test_schema(), &col("line").eq(lit(true))).unwrap_err();
+
+        assert_eq!(
+            error,
+            PlanError::InvalidBinaryOp {
+                op: BinaryOp::Eq,
+                left: DataType::Utf8,
+                right: DataType::Boolean,
+            }
+        );
     }
 
     #[test]

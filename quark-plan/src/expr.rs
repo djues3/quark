@@ -245,6 +245,48 @@ impl From<Literal> for Expr {
     }
 }
 
+impl From<i64> for Expr {
+    fn from(value: i64) -> Self {
+        lit(value)
+    }
+}
+
+impl From<i32> for Expr {
+    fn from(value: i32) -> Self {
+        lit(value)
+    }
+}
+
+impl From<f64> for Expr {
+    fn from(value: f64) -> Self {
+        lit(value)
+    }
+}
+
+impl From<f32> for Expr {
+    fn from(value: f32) -> Self {
+        lit(value)
+    }
+}
+
+impl From<bool> for Expr {
+    fn from(value: bool) -> Self {
+        lit(value)
+    }
+}
+
+impl From<&str> for Expr {
+    fn from(value: &str) -> Self {
+        lit(value)
+    }
+}
+
+impl From<String> for Expr {
+    fn from(value: String) -> Self {
+        lit(value)
+    }
+}
+
 impl From<&str> for Literal {
     fn from(value: &str) -> Self {
         Self::Utf8(value.to_string())
@@ -386,6 +428,22 @@ mod tests {
         assert!(matches!(projected, Expr::Alias { .. }));
         assert_eq!(aggregate.function, AggregateFunction::CountIf);
         assert_eq!(aggregate.alias, Some("errors".to_string()));
+    }
+
+    #[test]
+    fn scalar_types_convert_into_literal_expressions() {
+        assert_eq!(Expr::from(42_i64), lit(42_i64));
+        assert_eq!(Expr::from(42_i32), lit(42_i32));
+        assert_eq!(Expr::from(1.5_f64), lit(1.5_f64));
+        assert_eq!(Expr::from(1.5_f32), lit(1.5_f32));
+        assert_eq!(Expr::from(true), lit(true));
+        assert_eq!(Expr::from("abc"), lit("abc"));
+        assert_eq!(Expr::from(String::from("abc")), lit("abc"));
+
+        assert_eq!(col("x").eq(200), col("x").eq(lit(200_i32)));
+        assert_eq!(col("x").eq(200_i64), col("x").eq(lit(200_i64)));
+        assert_eq!(col("x").gt(1.5_f64), col("x").gt(lit(1.5_f64)));
+        assert_eq!(col("x").contains("ERROR"), col("x").contains(lit("ERROR")));
     }
 
     #[test]

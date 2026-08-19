@@ -335,6 +335,79 @@ mod tests {
         assert!(error.contains("division by zero"));
     }
 
+    #[test]
+    fn utf8_comparisons_coerce_numeric_literals() {
+        let row = Row::line("302".to_string());
+
+        assert_eq!(
+            eval_expr(&col("line").gt_eq(lit(200_i64)), &row).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval_expr(&col("line").lt(lit(200_i64)), &row).unwrap(),
+            Value::Boolean(false)
+        );
+        assert_eq!(
+            eval_expr(
+                &col("line").gt_eq(lit(200_i64)),
+                &Row::line("9".to_string())
+            )
+            .unwrap(),
+            Value::Boolean(false)
+        );
+        assert_eq!(
+            eval_expr(&col("line").eq(lit(302_i64)), &row).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval_expr(&col("line").eq(lit(302.0_f64)), &row).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval_expr(&lit(200_i64).lt(col("line")), &row).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn string_string_comparisons_remain_lexical() {
+        assert_eq!(
+            eval_expr(&col("line").eq(lit("302")), &Row::line("302".to_string())).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval_expr(&col("line").gt(lit("200")), &Row::line("9".to_string())).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn mixed_numeric_comparisons_compare_numerically() {
+        let mut row = Row::new();
+        row.insert("ratio".to_string(), Value::Float64(2.0));
+
+        assert_eq!(
+            eval_expr(&col("ratio").eq(lit(2_i64)), &row).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval_expr(&lit(2_i64).eq(col("ratio")), &row).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn unparseable_utf8_comparison_fails_loudly() {
+        let error = eval_expr(
+            &col("line").gt_eq(lit(200_i64)),
+            &Row::line("abc".to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("cannot parse \"abc\" as Int64"));
+    }
+
     #[tokio::test]
     async fn executes_grouped_partial_and_final_hash_aggregate() {
         let partial = PhysicalTaskPlan {
