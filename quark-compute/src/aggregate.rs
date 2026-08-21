@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::collections::{HashMap, hash_map::DefaultHasher, hash_map::Entry};
 use std::hash::{Hash, Hasher};
 
 use quark_plan::{AggregateExpr, AggregateFunction, Expr};
@@ -22,7 +22,7 @@ enum ValueKey {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct ShuffleRecord {
+pub struct ShuffleRecord {
     keys: Vec<Value>,
     states: Vec<AggregateState>,
 }
@@ -47,7 +47,7 @@ enum AggregateAccumulator {
     Avg { sum: f64, count: i64 },
 }
 
-pub(crate) fn partial_aggregate(
+pub fn partial_aggregate(
     rows: &[Row],
     group_exprs: &[Expr],
     aggr_exprs: &[AggregateExpr],
@@ -72,13 +72,6 @@ pub(crate) fn partial_aggregate(
         }
     }
 
-    if rows.is_empty() && group_exprs.is_empty() {
-        groups.insert(
-            GroupKey(Vec::new()),
-            (Vec::new(), aggr_exprs.iter().map(new_accumulator).collect()),
-        );
-    }
-
     groups
         .into_values()
         .map(|(keys, accumulators)| {
@@ -98,35 +91,100 @@ pub(crate) fn final_aggregate(
     group_exprs: &[Expr],
     aggr_exprs: &[AggregateExpr],
 ) -> Result<Vec<Row>> {
+    let states = inputs
+        .iter()
+        .map(|input| deserialize_shuffle_records(input))
+        .collect::<Result<Vec<_>>>()?;
+    let mut records = merge_shuffle_records(states)?;
+    // A global aggregate over a source with no blocks at all has no shuffle
+    // inputs to merge; emit the identity record here. Empty *partitions* of a
+    // real job are not re-fallbacked: the partial stage already emitted the
+    // identity once when it saw no rows.
+    if inputs.is_empty() && group_exprs.is_empty() {
+        records.push(empty_input_global_record(aggr_exprs)?);
+    }
+    records
+        .into_iter()
+        .map(|record| {
+            let accumulators = record
+                .states
+                .into_iter()
+                .map(AggregateAccumulator::from_state)
+                .collect();
+            aggregate_row(record.keys, accumulators, group_exprs, aggr_exprs)
+        })
+        .collect()
+}
+
+/// Merges partial-aggregate states for the same group key into one record per
+/// key. State merging is order-independent, so chunks aggregated in any order
+/// combine into the same result. Does not apply the empty-input fallback;
+/// callers do that exactly once via `apply_empty_input_fallback`.
+pub fn merge_shuffle_records(states: Vec<Vec<ShuffleRecord>>) -> Result<Vec<ShuffleRecord>> {
     let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggregateAccumulator>)> = HashMap::new();
 
-    for input in inputs {
-        for record in deserialize_shuffle_records(input)? {
+    for records in states {
+        for record in records {
             let key = group_key(&record.keys);
-            let (_, accumulators) = groups.entry(key).or_insert_with(|| {
-                (
-                    record.keys.clone(),
-                    aggr_exprs.iter().map(new_accumulator).collect(),
-                )
-            });
-
-            for (accumulator, state) in accumulators.iter_mut().zip(record.states) {
-                accumulator.merge(state)?;
+            match groups.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    let (_, accumulators) = entry.get_mut();
+                    for (accumulator, state) in accumulators.iter_mut().zip(record.states) {
+                        accumulator.merge(state)?;
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((
+                        record.keys,
+                        record
+                            .states
+                            .into_iter()
+                            .map(AggregateAccumulator::from_state)
+                            .collect(),
+                    ));
+                }
             }
         }
     }
 
-    if inputs.is_empty() && group_exprs.is_empty() {
-        groups.insert(
-            GroupKey(Vec::new()),
-            (Vec::new(), aggr_exprs.iter().map(new_accumulator).collect()),
-        );
-    }
-
     groups
         .into_values()
-        .map(|(keys, accumulators)| aggregate_row(keys, accumulators, group_exprs, aggr_exprs))
+        .map(|(keys, accumulators)| {
+            Ok(ShuffleRecord {
+                keys,
+                states: accumulators
+                    .into_iter()
+                    .map(|accumulator| accumulator.state())
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        })
         .collect()
+}
+
+/// Emits a single identity record for a global aggregate (no group
+/// expressions) over empty input. Used exactly once across the split chunks
+/// of a partial task, so the fallback is never duplicated per chunk.
+pub fn apply_empty_input_fallback(
+    records: Vec<ShuffleRecord>,
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+) -> Result<Vec<ShuffleRecord>> {
+    if records.is_empty() && group_exprs.is_empty() {
+        Ok(vec![empty_input_global_record(aggr_exprs)?])
+    } else {
+        Ok(records)
+    }
+}
+
+fn empty_input_global_record(aggr_exprs: &[AggregateExpr]) -> Result<ShuffleRecord> {
+    Ok(ShuffleRecord {
+        keys: Vec::new(),
+        states: aggr_exprs
+            .iter()
+            .map(new_accumulator)
+            .map(|accumulator| accumulator.state())
+            .collect::<Result<Vec<_>>>()?,
+    })
 }
 
 fn new_accumulator(aggr_expr: &AggregateExpr) -> AggregateAccumulator {
@@ -312,6 +370,19 @@ impl AggregateAccumulator {
             Self::Max(value) => AggregateState::Max { value },
             Self::Avg { sum, count } => AggregateState::Avg { sum, count },
         })
+    }
+
+    /// Reconstitutes an accumulator from a serialized state. The state encodes
+    /// its own variant, so no expression metadata is needed.
+    fn from_state(state: AggregateState) -> Self {
+        match state {
+            AggregateState::Count { count } => Self::Count(count),
+            AggregateState::CountIf { count } => Self::CountIf(count),
+            AggregateState::Sum { value } => Self::Sum(value),
+            AggregateState::Min { value } => Self::Min(value),
+            AggregateState::Max { value } => Self::Max(value),
+            AggregateState::Avg { sum, count } => Self::Avg { sum, count },
+        }
     }
 
     fn final_value(self) -> Result<Value> {

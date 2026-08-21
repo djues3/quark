@@ -3,11 +3,12 @@ use quark_plan::{
 };
 
 use crate::aggregate::{
-    final_aggregate, partial_aggregate, partition_shuffle_records, serialize_shuffle_records,
+    ShuffleRecord, apply_empty_input_fallback, final_aggregate, merge_shuffle_records,
+    partial_aggregate, partition_shuffle_records, serialize_shuffle_records,
 };
 use crate::error::Result;
 use crate::logical::execute_logical_plan;
-use crate::output::serialize_rows;
+use crate::output::{serialize_rows, serialize_rows_header, serialize_rows_without_header};
 use crate::row::Row;
 use crate::types::{PhysicalTaskInput, TaskOutput, TaskOutputFormat};
 
@@ -51,7 +52,16 @@ pub fn scan_write_output(
     task_id: String,
     rows: Vec<Row>,
 ) -> Result<Vec<TaskOutput>> {
-    Ok(vec![sink_output(sink, stage_id, task_id, rows)?])
+    let Sink::Save { path, format } = sink;
+    let bytes = serialize_rows(&rows, *format)?;
+    Ok(vec![sink_output(
+        path,
+        *format,
+        stage_id,
+        task_id,
+        bytes,
+        rows.len(),
+    )])
 }
 
 /// Hashes pre-evaluated rows into shuffle partition outputs.
@@ -63,6 +73,18 @@ pub fn partial_aggregate_outputs(
     rows: Vec<Row>,
 ) -> Result<Vec<TaskOutput>> {
     let records = partial_aggregate(&rows, group_exprs, aggr_exprs)?;
+    let records = merge_shuffle_records(vec![records])?;
+    let records = apply_empty_input_fallback(records, group_exprs, aggr_exprs)?;
+    finish_partial_aggregate(records, shuffle, task_id)
+}
+
+/// Serializes already-merged partial-aggregate records into shuffle partition
+/// outputs.
+pub fn finish_partial_aggregate(
+    records: Vec<ShuffleRecord>,
+    shuffle: &ShuffleSpec,
+    task_id: String,
+) -> Result<Vec<TaskOutput>> {
     let partitions = partition_shuffle_records(records, shuffle.partition_count)?;
     let mut outputs = Vec::with_capacity(partitions.len());
 
@@ -85,16 +107,69 @@ pub fn partial_aggregate_outputs(
     Ok(outputs)
 }
 
-fn sink_output(sink: &Sink, stage_id: u32, task_id: String, rows: Vec<Row>) -> Result<TaskOutput> {
+/// Eagerly serialized records plus the metadata needed to combine them with a
+/// head chunk after predecessor resolution.
+pub struct SerializedRecordsChunk {
+    bytes: Vec<u8>,
+    csv_header: Vec<u8>,
+    row_count: usize,
+}
+
+/// Serializes a chunk of rows into a sink's line format, retaining a fallback
+/// CSV header in case predecessor resolution produces no head rows.
+pub fn serialize_records_chunk(sink: &Sink, rows: &[Row]) -> Result<SerializedRecordsChunk> {
+    let Sink::Save { format, .. } = sink;
+    let bytes = serialize_rows_without_header(rows, *format)?;
+    let csv_header = serialize_rows_header(rows, *format)?;
+    Ok(SerializedRecordsChunk {
+        bytes,
+        csv_header,
+        row_count: rows.len(),
+    })
+}
+
+/// Serializes the head chunk and appends the eagerly serialized records. CSV
+/// output takes its single header from the head when present, or from the first
+/// eager record when predecessor resolution produces no rows.
+pub fn scan_write_output_chunks(
+    sink: &Sink,
+    stage_id: u32,
+    task_id: String,
+    head_rows: Vec<Row>,
+    records: SerializedRecordsChunk,
+) -> Result<Vec<TaskOutput>> {
     let Sink::Save { path, format } = sink;
-    let bytes = serialize_rows(&rows, *format)?;
+    let mut bytes = serialize_rows(&head_rows, *format)?;
+    if head_rows.is_empty() {
+        bytes.extend_from_slice(&records.csv_header);
+    }
+    bytes.extend_from_slice(&records.bytes);
+
+    Ok(vec![sink_output(
+        path,
+        *format,
+        stage_id,
+        task_id,
+        bytes,
+        head_rows.len() + records.row_count,
+    )])
+}
+
+fn sink_output(
+    path: &str,
+    format: OutputFormat,
+    stage_id: u32,
+    task_id: String,
+    bytes: Vec<u8>,
+    row_count: usize,
+) -> TaskOutput {
     let extension = match format {
         OutputFormat::JsonLines => "jsonl",
         OutputFormat::Csv => "csv",
         OutputFormat::Text => "txt",
     };
 
-    Ok(TaskOutput {
+    TaskOutput {
         path: format!(
             "{}/stage-{}-{}.{}",
             path.trim_end_matches('/'),
@@ -108,7 +183,7 @@ fn sink_output(sink: &Sink, stage_id: u32, task_id: String, rows: Vec<Row>) -> R
             OutputFormat::Text => TaskOutputFormat::Text,
         },
         bytes,
-        row_count: rows.len(),
+        row_count,
         shuffle_partition: None,
-    })
+    }
 }

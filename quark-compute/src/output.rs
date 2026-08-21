@@ -7,9 +7,32 @@ use crate::row::Row;
 use crate::types::Value;
 
 pub(crate) fn serialize_rows(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+    serialize_rows_with_header(rows, format, true)
+}
+
+/// Like `serialize_rows` but omits the CSV header. Used for the eagerly
+/// serialized records chunk of a block; header ownership is resolved later.
+pub(crate) fn serialize_rows_without_header(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+    serialize_rows_with_header(rows, format, false)
+}
+
+/// Serializes only the CSV header for `rows`. Other sink formats have no
+/// header and return an empty buffer.
+pub(crate) fn serialize_rows_header(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+    match format {
+        OutputFormat::Csv => serialize_csv_header(rows),
+        OutputFormat::JsonLines | OutputFormat::Text => Ok(Vec::new()),
+    }
+}
+
+fn serialize_rows_with_header(
+    rows: &[Row],
+    format: OutputFormat,
+    with_header: bool,
+) -> Result<Vec<u8>> {
     match format {
         OutputFormat::JsonLines => serialize_json_lines(rows),
-        OutputFormat::Csv => serialize_csv(rows),
+        OutputFormat::Csv => serialize_csv(rows, with_header),
         OutputFormat::Text => serialize_text(rows),
     }
 }
@@ -46,17 +69,29 @@ fn write_json_value(output: &mut Vec<u8>, value: &Value) -> Result<()> {
 // Column names come from the first row (all rows share one schema); every
 // following row contributes one record of values. NULL decodes to the empty
 // string in `value_text` and is emitted as an empty field.
-fn serialize_csv(rows: &[Row]) -> Result<Vec<u8>> {
+fn serialize_csv(rows: &[Row], with_header: bool) -> Result<Vec<u8>> {
+    let Some(first) = rows.first() else {
+        return Ok(Vec::new());
+    };
+
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    if with_header {
+        writer.write_record(first.iter().map(|(name, _)| name))?;
+    }
+    for row in rows {
+        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
+        writer.write_record(values.iter().map(|value| value.as_ref()))?;
+    }
+    writer_bytes(writer)
+}
+
+fn serialize_csv_header(rows: &[Row]) -> Result<Vec<u8>> {
     let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
 
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record(first.iter().map(|(name, _)| name))?;
-    for row in rows {
-        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
-        writer.write_record(values.iter().map(|value| value.as_ref()))?;
-    }
     writer_bytes(writer)
 }
 

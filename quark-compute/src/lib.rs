@@ -8,24 +8,32 @@ mod physical;
 mod row;
 mod types;
 
+pub use aggregate::{apply_empty_input_fallback, merge_shuffle_records, partial_aggregate};
 pub use error::{ComputeError, Result};
 pub use input::{BlockScan, CsvColumnMap, MergedBlock, merge_scan_block, scan_block};
 pub use logical::execute_task;
-pub use physical::{execute_physical_task, partial_aggregate_outputs, scan_write_output};
+pub use physical::{
+    SerializedRecordsChunk, execute_physical_task, finish_partial_aggregate,
+    partial_aggregate_outputs, scan_write_output, scan_write_output_chunks,
+    serialize_records_chunk,
+};
 pub use row::Row;
 pub use types::{ExecutionTask, PhysicalTaskInput, TaskOutput, TaskOutputFormat, Value};
 
 #[cfg(test)]
 mod tests {
-    use crate::aggregate::{final_aggregate, partial_aggregate, serialize_shuffle_records};
+    use crate::aggregate::{
+        apply_empty_input_fallback, final_aggregate, merge_shuffle_records, partial_aggregate,
+        serialize_shuffle_records,
+    };
     use crate::expr::eval_expr;
     use crate::input::{decode_csv, decode_json_lines, merge_scan_block, scan_block};
     use crate::logical::execute_logical_plan;
-    use crate::output::serialize_rows;
+    use crate::output::{serialize_rows, serialize_rows_without_header};
     use crate::row::Row;
     use crate::{
         ExecutionTask, PhysicalTaskInput, TaskOutputFormat, Value, execute_physical_task,
-        execute_task,
+        execute_task, scan_write_output, scan_write_output_chunks, serialize_records_chunk,
     };
     use quark_plan::{
         AggregateExpr, AggregateFunction, BinaryOp, CsvOptions, DataType, Expr, Field, JobPlan,
@@ -629,9 +637,11 @@ mod tests {
             let is_last = index + 1 == blocks.len();
             let scan = scan_block(plan, block, is_last, has_predecessor)?;
             if has_predecessor {
+                let eager_rows = scan.rows.clone();
                 let merged =
                     merge_scan_block(plan, scan, &pred_tail, csv_column_map.clone(), is_last)?;
                 rows.extend(merged.rows);
+                rows.extend(eager_rows);
                 pred_tail = merged.tail;
                 if merged.csv_column_map.is_some() {
                     csv_column_map = merged.csv_column_map;
@@ -919,5 +929,126 @@ mod tests {
 
         let error = run_block_chain(&plan, blocks).unwrap_err().to_string();
         assert!(error.contains("contains a newline"));
+    }
+
+    fn sample_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (path, status) in [("/a", 200_i64), ("/b", 500), ("/c", 503)] {
+            let mut row = Row::new();
+            row.insert("path".to_string(), Value::Utf8(path.to_string()));
+            row.insert("status".to_string(), Value::Int64(status));
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn split_aggregation_matches_whole_aggregation() {
+        let group_exprs = vec![col("region")];
+        let aggr_exprs = vec![
+            count().alias("requests"),
+            sum(col("status")).alias("status_sum"),
+            avg(col("status")).alias("avg_status"),
+        ];
+        let rows = execute_logical_plan(
+            &csv_plan(),
+            b"path,status,ratio,active,region\n/a,100,1.0,true,eu\n/b,200,1.0,true,us\n/c,300,1.0,true,eu\n",
+        )
+        .unwrap();
+        let head_rows = &rows[..1];
+        let records_rows = &rows[1..];
+
+        let whole = partial_aggregate(&rows, &group_exprs, &aggr_exprs).unwrap();
+        let split = merge_shuffle_records(vec![
+            partial_aggregate(head_rows, &group_exprs, &aggr_exprs).unwrap(),
+            partial_aggregate(records_rows, &group_exprs, &aggr_exprs).unwrap(),
+        ])
+        .unwrap();
+
+        let encoded = |records: &[crate::aggregate::ShuffleRecord]| -> Vec<String> {
+            let mut lines = String::from_utf8(serialize_shuffle_records(records).unwrap())
+                .unwrap()
+                .lines()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            lines.sort();
+            lines
+        };
+        assert_eq!(encoded(&split), encoded(&whole));
+    }
+
+    #[test]
+    fn empty_input_global_aggregate_across_split_chunks() {
+        let group_exprs: Vec<Expr> = Vec::new();
+        let aggr_exprs = vec![
+            count().alias("count"),
+            sum(col("status")).alias("status_sum"),
+        ];
+        let eager = partial_aggregate(&[], &group_exprs, &aggr_exprs).unwrap();
+        let head = partial_aggregate(&[], &group_exprs, &aggr_exprs).unwrap();
+        let merged = merge_shuffle_records(vec![eager, head]).unwrap();
+        let merged = apply_empty_input_fallback(merged, &group_exprs, &aggr_exprs).unwrap();
+        assert_eq!(merged.len(), 1);
+
+        let rows = final_aggregate(
+            &[serialize_shuffle_records(&merged).unwrap()],
+            &group_exprs,
+            &aggr_exprs,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("count"), Some(&Value::Int64(0)));
+        assert_eq!(rows[0].get("status_sum"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn split_sink_serialization_matches_whole_chunk() {
+        let rows = sample_rows();
+        let head = &rows[..1];
+        let records = &rows[1..];
+        for format in [
+            OutputFormat::JsonLines,
+            OutputFormat::Text,
+            OutputFormat::Csv,
+        ] {
+            let whole = serialize_rows(&rows, format).unwrap();
+            let mut split = serialize_rows(head, format).unwrap();
+            split.extend(serialize_rows_without_header(records, format).unwrap());
+            assert_eq!(split, whole, "format {format:?}");
+        }
+    }
+
+    #[test]
+    fn scan_write_output_chunks_matches_scan_write_output() {
+        let sink = Sink::Save {
+            path: "/out".to_string(),
+            format: OutputFormat::Csv,
+        };
+        let rows = sample_rows();
+        let whole = scan_write_output(&sink, 1, "task".to_string(), rows.clone()).unwrap();
+        let records = serialize_records_chunk(&sink, &rows[1..]).unwrap();
+        let split =
+            scan_write_output_chunks(&sink, 1, "task".to_string(), rows[..1].to_vec(), records)
+                .unwrap();
+
+        assert_eq!(whole[0].path, split[0].path);
+        assert_eq!(whole[0].bytes, split[0].bytes);
+        assert_eq!(whole[0].row_count, split[0].row_count);
+    }
+
+    #[test]
+    fn scan_write_output_chunks_emits_csv_header_when_head_is_empty() {
+        let sink = Sink::Save {
+            path: "/out".to_string(),
+            format: OutputFormat::Csv,
+        };
+        let rows = sample_rows();
+        let whole = scan_write_output(&sink, 1, "task".to_string(), rows.clone()).unwrap();
+        let records = serialize_records_chunk(&sink, &rows).unwrap();
+        let split =
+            scan_write_output_chunks(&sink, 1, "task".to_string(), Vec::new(), records).unwrap();
+
+        assert_eq!(whole[0].bytes, split[0].bytes);
+        assert_eq!(whole[0].row_count, split[0].row_count);
     }
 }

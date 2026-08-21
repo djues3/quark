@@ -85,6 +85,10 @@ pub struct BlockScan {
     /// Decoded and evaluated rows (relational ops applied). Empty when
     /// decoding was deferred to the head merge.
     pub rows: Vec<Row>,
+    /// Raw complete records after the head (newline-terminated, except the
+    /// final one at EOF). Held undecoded for header-CSV blocks whose column
+    /// map only arrives with the head context; empty otherwise.
+    records: Vec<u8>,
     /// Raw trailing partial record bytes (empty on the last block).
     pub tail: Vec<u8>,
     /// CSV name->index column map resolved by this block (the header consumer).
@@ -93,7 +97,10 @@ pub struct BlockScan {
 
 /// The result of merging the predecessor's tail with the held head.
 pub struct MergedBlock {
-    /// All rows for the block in file order, relational ops applied.
+    /// Rows resolved by the head merge: the single head record for
+    /// Lines/JSONL/headerless CSV, or the head plus deferred records for header
+    /// CSV once the column map arrives. Eagerly scanned rows are not included;
+    /// callers order `merged.rows ++ scan.rows`.
     pub rows: Vec<Row>,
     /// Raw trailing partial record bytes to report for the successor.
     pub tail: Vec<u8>,
@@ -119,32 +126,41 @@ pub fn scan_block(
                 head: split.head.map(<[u8]>::to_vec),
                 head_complete: split.head_complete,
                 rows,
+                records: Vec::new(),
                 tail: split.tail.to_vec(),
                 csv_column_map: None,
             })
         }
-        SourceKind::Csv { .. } => {
+        SourceKind::Csv { options, .. } => {
+            let split = split_lines(block, is_last);
             if has_predecessor {
                 // CSV records never contain newlines, so a block boundary can
                 // only cut a record mid-line. The predecessor's tail holds the
-                // line fragment and every byte of this block is joined to it
-                // before parsing; nothing is decoded eagerly because the CSV
-                // column map is only resolvable once that joined head context
-                // arrives.
+                // line fragment and this block's first line is joined to it by
+                // the merge. Headerless CSV (positional schema) decodes its
+                // complete records eagerly; header-CSV defers them because the
+                // name->index column map only arrives with the head context.
+                let (rows, records) = if options.has_header {
+                    (Vec::new(), split.records.to_vec())
+                } else {
+                    let (rows, _) = decode_records(plan, &split, false, None)?;
+                    (rows, Vec::new())
+                };
                 return Ok(BlockScan {
-                    head: Some(block.to_vec()),
-                    head_complete: false,
-                    rows: Vec::new(),
-                    tail: Vec::new(),
+                    head: split.head.map(<[u8]>::to_vec),
+                    head_complete: split.head_complete,
+                    rows,
+                    records,
+                    tail: split.tail.to_vec(),
                     csv_column_map: None,
                 });
             }
-            let split = split_lines(block, is_last);
             let (rows, column_map) = decode_records(plan, &split, true, None)?;
             Ok(BlockScan {
                 head: split.head.map(<[u8]>::to_vec),
                 head_complete: split.head_complete,
                 rows,
+                records: Vec::new(),
                 tail: split.tail.to_vec(),
                 csv_column_map: column_map,
             })
@@ -179,7 +195,6 @@ pub fn merge_scan_block(
                     tail = merged;
                 }
             }
-            rows.extend(scan.rows);
             Ok(MergedBlock {
                 rows,
                 tail,
@@ -198,39 +213,66 @@ pub fn merge_scan_block(
                     tail = merged;
                 }
             }
-            rows.extend(scan.rows);
             Ok(MergedBlock {
                 rows,
                 tail,
                 csv_column_map: None,
             })
         }
-        SourceKind::Csv { options, .. } => {
-            // Since records never contain newlines, the joined bytes split
-            // into records on `\n` alone. The joined first line completes the
-            // predecessor's partial record (or is itself still partial when
-            // the record spans more blocks); everything after it up to the
-            // last newline is complete records; the rest is the successor's
-            // tail.
-            let mut block = Vec::with_capacity(
-                pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len) + scan.tail.len(),
-            );
-            block.extend_from_slice(pred_tail);
+        SourceKind::Csv { schema, options } => {
+            // Since records never contain newlines, a record boundary is
+            // always a `\n`. The joined head record completes the
+            // predecessor's partial line (or is still partial when it spans
+            // more blocks); the block's complete records follow it and decode
+            // once the column map is known.
+            let mut joined =
+                Vec::with_capacity(pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len));
+            joined.extend_from_slice(pred_tail);
             if let Some(head) = &scan.head {
-                block.extend_from_slice(head);
+                joined.extend_from_slice(head);
             }
-            block.extend_from_slice(&scan.tail);
-            let split = split_lines(&block, is_last);
-            let (rows, column_map) = decode_records(plan, &split, true, context_map.as_ref())?;
+            let complete = scan.head_complete || is_last || joined.is_empty();
+
+            // Resolve the column map from the joined head record (a header
+            // spanning the boundary) or decode it against the propagated map.
+            // Partial records are held as the successor's tail instead.
+            let (head_rows, resolved_map) = if joined.is_empty() {
+                (Vec::new(), None)
+            } else if complete {
+                let (rows, map) =
+                    decode_csv_with_map(&joined, schema, options, context_map.as_ref())?;
+                (apply_relational(plan, rows)?, map)
+            } else {
+                (Vec::new(), None)
+            };
+
+            // The block's complete records decode with the freshly resolved
+            // map (when this merge consumed the header) or the propagated one.
+            // Headerless CSV decoded its records eagerly and defers nothing.
+            let records_rows = if options.has_header {
+                let records_map = resolved_map.as_ref().or(context_map.as_ref());
+                let (rows, _) = decode_csv_with_map(&scan.records, schema, options, records_map)?;
+                apply_relational(plan, rows)?
+            } else {
+                Vec::new()
+            };
+
+            let mut rows = head_rows;
+            rows.extend(records_rows);
+
             Ok(MergedBlock {
                 rows,
-                tail: split.tail.to_vec(),
+                tail: if !complete && !joined.is_empty() {
+                    joined
+                } else {
+                    scan.tail
+                },
                 // The map is immutable once resolved, so a merge that only
-                // consumed the context map must still report it for the next
-                // successor; a merge that resolved it freshly (the split
+                // consumed the propagated map must still report it for the
+                // next successor; a merge that resolved it freshly (the split
                 // header) reports that instead.
                 csv_column_map: if options.has_header {
-                    column_map.or(context_map)
+                    resolved_map.or(context_map)
                 } else {
                     None
                 },

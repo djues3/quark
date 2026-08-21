@@ -461,17 +461,41 @@ async fn execute_command_inner(
             sink,
             source,
         } => {
-            let merged = scan_and_merge(
+            let scan = scan_block_local(plan, source, fs, command).await?;
+            if source.partition_index == 0 {
+                // First block has no predecessor; the whole block is the head
+                // chunk and serializes with the sink header directly.
+                let outputs = quark_compute::scan_write_output(sink, stage_id, task_id, scan.rows)?;
+                return finish_execution(
+                    worker_id,
+                    coordinator_addr,
+                    command,
+                    stage_id,
+                    outputs,
+                    scan.tail,
+                    scan.csv_column_map,
+                )
+                .await;
+            }
+            // Serialize the eagerly scanned records before waiting on the
+            // predecessor, retaining a fallback header if the head is filtered.
+            let records = quark_compute::serialize_records_chunk(sink, &scan.rows)?;
+            let merged = resolve_head(
                 plan,
-                source,
-                fs,
+                head_context,
                 coordinator_addr,
                 worker_id,
-                command,
-                head_context,
+                source,
+                scan,
             )
             .await?;
-            let outputs = quark_compute::scan_write_output(sink, stage_id, task_id, merged.rows)?;
+            let outputs = quark_compute::scan_write_output_chunks(
+                sink,
+                stage_id,
+                task_id,
+                merged.rows,
+                records,
+            )?;
             finish_execution(
                 worker_id,
                 coordinator_addr,
@@ -490,31 +514,44 @@ async fn execute_command_inner(
             source,
             shuffle,
         } => {
-            let merged = scan_and_merge(
-                plan,
-                source,
-                fs,
-                coordinator_addr,
-                worker_id,
-                command,
-                head_context,
-            )
-            .await?;
-            let outputs = quark_compute::partial_aggregate_outputs(
-                group_exprs,
-                aggr_exprs,
-                shuffle,
-                task_id,
-                merged.rows,
-            )?;
+            let scan = scan_block_local(plan, source, fs, command).await?;
+            // Aggregate the eagerly scanned records before the head wait.
+            let eager_records =
+                quark_compute::partial_aggregate(&scan.rows, group_exprs, aggr_exprs)?;
+            let (tail, csv_column_map, records) = if source.partition_index == 0 {
+                let records = quark_compute::merge_shuffle_records(vec![eager_records])?;
+                let records =
+                    quark_compute::apply_empty_input_fallback(records, group_exprs, aggr_exprs)?;
+                (scan.tail, scan.csv_column_map, records)
+            } else {
+                let merged = resolve_head(
+                    plan,
+                    head_context,
+                    coordinator_addr,
+                    worker_id,
+                    source,
+                    scan,
+                )
+                .await?;
+                let merged_records =
+                    quark_compute::partial_aggregate(&merged.rows, group_exprs, aggr_exprs)?;
+                // State merging is order-independent; the empty-input fallback
+                // is applied exactly once across the split chunks.
+                let records =
+                    quark_compute::merge_shuffle_records(vec![merged_records, eager_records])?;
+                let records =
+                    quark_compute::apply_empty_input_fallback(records, group_exprs, aggr_exprs)?;
+                (merged.tail, merged.csv_column_map, records)
+            };
+            let outputs = quark_compute::finish_partial_aggregate(records, shuffle, task_id)?;
             finish_execution(
                 worker_id,
                 coordinator_addr,
                 command,
                 stage_id,
                 outputs,
-                merged.tail,
-                merged.csv_column_map,
+                tail,
+                csv_column_map,
             )
             .await
         }
@@ -522,28 +559,34 @@ async fn execute_command_inner(
     }
 }
 
-/// Scans the block and, when the block has a predecessor, merges the head
-/// context pushed by the coordinator before producing the task's rows.
-async fn scan_and_merge(
+/// Reads the local block and eagerly scans it (decode + relational ops),
+/// before any head-context wait.
+async fn scan_block_local(
     plan: &LogicalPlan,
     source: &SourcePartition,
     fs: &Operator,
-    coordinator_addr: &str,
-    worker_id: u64,
     command: &proto::ExecuteTaskCommand,
-    head_context: oneshot::Receiver<proto::HeadContext>,
-) -> anyhow::Result<quark_compute::MergedBlock> {
+) -> anyhow::Result<quark_compute::BlockScan> {
     let block = read_local_partition(fs, &command.partition_path).await?;
     let has_predecessor = source.partition_index > 0;
-    let scan = quark_compute::scan_block(plan, &block, source.is_last_block, has_predecessor)?;
-    if !has_predecessor {
-        return Ok(quark_compute::MergedBlock {
-            rows: scan.rows,
-            tail: scan.tail,
-            csv_column_map: scan.csv_column_map,
-        });
-    }
+    Ok(quark_compute::scan_block(
+        plan,
+        &block,
+        source.is_last_block,
+        has_predecessor,
+    )?)
+}
 
+/// Awaits the head context pushed by the coordinator, reads the predecessor's
+/// tail artifact, and merges the held head to complete the block's rows.
+async fn resolve_head(
+    plan: &LogicalPlan,
+    head_context: oneshot::Receiver<proto::HeadContext>,
+    coordinator_addr: &str,
+    worker_id: u64,
+    source: &SourcePartition,
+    scan: quark_compute::BlockScan,
+) -> anyhow::Result<quark_compute::MergedBlock> {
     let context = head_context
         .await
         .context("head context channel closed before merge (task cancelled or stream lost)")?;
