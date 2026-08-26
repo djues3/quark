@@ -10,7 +10,7 @@ use tonic::Status;
 
 use crate::WorkerId;
 
-use super::{AnalysisJobManager, StageState, TaskKind};
+use super::{AnalysisJobManager, StageState, TaskKind, stage_task_id};
 
 impl AnalysisJobManager {
     pub async fn register_worker_stream(
@@ -178,7 +178,11 @@ impl AnalysisJobManager {
             {
                 return;
             }
-            let successor_id = format!("{job_id}-stage-0-task-{}", predecessor.partition_index + 1);
+            let successor_id = stage_task_id(
+                job_id,
+                predecessor.stage_id,
+                predecessor.partition_index + 1,
+            );
             let (tail_path, tail_size_bytes) = match &predecessor.tail_artifact {
                 Some((path, size)) => (path.clone(), *size),
                 None => (String::new(), 0),

@@ -594,7 +594,19 @@ async fn resolve_head(
         Vec::new()
     } else {
         let mut reader = connect_block_reader(coordinator_addr, worker_id).await?;
-        reader.read_to_bytes(&context.tail_path).await?
+        let bytes = reader.read_to_bytes(&context.tail_path).await?;
+        // The predecessor reported the tail size with its result; a mismatch
+        // means the artifact was truncated or replaced, and merging it would
+        // silently corrupt the boundary record.
+        if bytes.len() as u64 != context.tail_size_bytes {
+            return Err(anyhow::anyhow!(
+                "tail artifact {} is {} bytes, expected {}",
+                context.tail_path,
+                bytes.len(),
+                context.tail_size_bytes
+            ));
+        }
+        bytes
     };
     let context_map = if context.csv_column_map.is_empty() {
         None

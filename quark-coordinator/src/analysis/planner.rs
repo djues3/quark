@@ -13,7 +13,7 @@ use crate::{BlockId, WorkerId};
 use super::validation::{source_path, validate_supported_plan};
 use super::{
     AnalysisError, AnalysisJobManager, DEFAULT_SHUFFLE_PARTITIONS, PreparedJob, StageState,
-    TaskKind, TaskState,
+    TaskKind, TaskState, stage_task_id,
 };
 
 impl AnalysisJobManager {
@@ -42,10 +42,8 @@ impl AnalysisJobManager {
 
         if source_blocks.len() > 1 {
             ensure_job_directories(fs, job_id, &["tails"]).await?;
-            if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
-                ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
-            }
-        } else if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
+        }
+        if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
             ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
         }
 
@@ -131,7 +129,7 @@ fn plan_scan_write_tasks(
 
     for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
         let worker_id = select_worker(block_id, blocks, cluster)?;
-        let task_id = format!("{job_id}-stage-0-task-{partition_index}");
+        let task_id = stage_task_id(job_id, 0, partition_index as u32);
         let source = SourcePartition {
             partition_index: partition_index as u32,
             source_path: source_path.to_string(),
@@ -213,7 +211,7 @@ fn plan_aggregate_tasks(
 
     for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
         let worker_id = select_worker(block_id, blocks, cluster)?;
-        let task_id = format!("{job_id}-stage-0-task-{partition_index}");
+        let task_id = stage_task_id(job_id, 0, partition_index as u32);
         let source = SourcePartition {
             partition_index: partition_index as u32,
             source_path: source_path.to_string(),
@@ -268,7 +266,7 @@ fn plan_aggregate_tasks(
     let mut final_task_ids = Vec::with_capacity(DEFAULT_SHUFFLE_PARTITIONS as usize);
     for partition_index in 0..DEFAULT_SHUFFLE_PARTITIONS {
         let reduce_worker = reduce_workers[partition_index as usize % reduce_workers.len()];
-        let task_id = format!("{job_id}-stage-1-task-{partition_index}");
+        let task_id = stage_task_id(job_id, 1, partition_index);
         let physical_plan = PhysicalTaskPlan {
             job_id: job_id.to_string(),
             stage_id: 1,

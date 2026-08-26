@@ -11,11 +11,11 @@ Quark: distributed data storage + analysis system (Rust workspace, edition 2024)
 ```sh
 cargo fmt --check
 cargo clippy --all-features --all-targets -- -D warnings
-cargo test --locked --all-targets
+cargo nextest run --locked --all-targets
 cargo test --locked --doc
 ```
 
-`Cargo.lock` is committed and CI builds `--locked`.
+Tests run under `cargo nextest run`; nextest does not support doctests, so the doc-test pass stays on `cargo test`. `Cargo.lock` is committed and CI builds `--locked`.
 
 ## Crate map
 
@@ -27,13 +27,14 @@ cargo test --locked --doc
 - `quark-client` — high-level client (`BlockWriter`/`BlockReader`, `QuarkContext`); used by the CLI *and* by workers during shuffle.
 - `quark-cli` — user CLI (`fs`, `get`, `put`).
 - `quark-test-support` — `publish = false`, only ever a `dev-dependency` (or used by `quark-examples`). In-process cluster harness (`Cluster::boot`, `spawn_coordinator`, `spawn_worker*`) + analysis polling helpers; hosts the workspace's e2e tests under `quark-test-support/tests/`.
+- `quark-examples` — runnable examples over the in-process harness (`examples/analysis_pipeline.rs`).
 
 Config is figment-layered: defaults `< coordinator.toml|worker.toml` `< env`QUARK_COORD_*`/`QUARK_WORKER_*` `<` CLI flags. Coordinator default is `[::1]:50000` — IPv6 loopback; clients and workers address it as `http://[::1]:50000`.
 
 ## Dev loop
 
 - Launch a local cluster: `cargo run -p quark-cli --bin cluster -- --workers 4 [--release]`. Prebuilds `quark-coordinator` + `quark-worker`, wipes `/tmp/quark`, multiplexes colored logs (sets `RUST_LOG` itself).
-- e2e tests (`quark-test-support/tests/*_e2e.rs`, `quark-worker/tests/upload_file.rs`) run real in-process tonic servers on free ports plus temp dirs/WAL — no external services, IPv6 `[::1]` bindings. Single test: `cargo test -p quark-test-support --test upload_e2e`. They use `quark_test_support::init_tracing` (never `.init()` in tests).
+- e2e tests (`quark-test-support/tests/*_e2e.rs`, `quark-worker/tests/upload_file.rs`) run real in-process tonic servers on free ports plus temp dirs/WAL — no external services, IPv6 `[::1]` bindings. Single test: `cargo nextest run -p quark-test-support --test upload_e2e`. They use `quark_test_support::init_tracing` (never `.init()` in tests).
 - Cowboy conventions worth keeping: `rustfmt` default config (no rustfmt.toml), clippy pedantic is NOT enforced, but CI clippy is `-D warnings`.
 
 ## Gotchas

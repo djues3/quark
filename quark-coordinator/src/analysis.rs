@@ -22,7 +22,15 @@ use crate::{BlockId, WorkerId};
 
 use summary::task_summary;
 
-pub(super) const DEFAULT_SHUFFLE_PARTITIONS: u32 = 4;
+pub(in crate::analysis) const DEFAULT_SHUFFLE_PARTITIONS: u32 = 4;
+
+pub(in crate::analysis) fn stage_task_id(
+    job_id: &str,
+    stage_id: u32,
+    partition_index: u32,
+) -> String {
+    format!("{job_id}-stage-{stage_id}-task-{partition_index}")
+}
 
 /// How often the stuck-task watchdog sweeps the task map.
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
