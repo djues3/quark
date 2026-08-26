@@ -22,9 +22,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         run: |
           if command -v sudo >/dev/null 2>&1; then
@@ -35,11 +33,11 @@ jobs:
             apt-get install -qq protobuf-compiler
           fi
       - name: Install stable
-        uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
+        uses: ./.forgejo/actions/rust-toolchain
         with:
           toolchain: stable
           components: rustfmt
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -60,9 +58,7 @@ jobs:
       matrix:
         toolchain: [stable, beta]
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         run: |
           if command -v sudo >/dev/null 2>&1; then
@@ -73,11 +69,11 @@ jobs:
             apt-get install -qq protobuf-compiler
           fi
       - name: Install ${{ matrix.toolchain }}
-        uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
+        uses: ./.forgejo/actions/rust-toolchain
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -93,9 +89,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         run: |
           if command -v sudo >/dev/null 2>&1; then
@@ -106,10 +100,10 @@ jobs:
             apt-get install -qq protobuf-compiler
           fi
       - name: Install stable
-        uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
+        uses: ./.forgejo/actions/rust-toolchain
         with:
           toolchain: stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.CARGO_HOME }}
@@ -131,9 +125,7 @@ jobs:
       matrix:
         toolchain: [stable, beta]
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         run: |
           if command -v sudo >/dev/null 2>&1; then
@@ -144,10 +136,10 @@ jobs:
             apt-get install -qq protobuf-compiler
           fi
       - name: Install ${{ matrix.toolchain }}
-        uses: https://forgejo.ellis.link/continuwuation/continuwuity/.forgejo/actions/rust-toolchain@main
+        uses: ./.forgejo/actions/rust-toolchain
         with:
           toolchain: ${{ matrix.toolchain }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.CARGO_HOME }}
