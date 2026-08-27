@@ -5,7 +5,6 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use petname::{Generator, Petnames};
 use thiserror::Error;
 use tracing::{debug, info};
 
@@ -74,8 +73,7 @@ impl Registry {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
 
-        let petnames = Petnames::default();
-        let name = petnames.generate_one(3, "-").expect("bug in petnames");
+        let name = petname::petname(3, "-").unwrap_or_else(|| "petname-not-working".into());
 
         let info = WorkerInfo {
             id,

@@ -147,7 +147,7 @@ async fn setup_storage(config: &WorkerConfig, hostname: &str) -> anyhow::Result<
         .with_context(|| format!("Failed to create directory {:?}", data_path))?;
 
     let builder = opendal::services::Fs::default().root(data_path.to_str().unwrap());
-    Ok(Operator::new(builder)?.finish())
+    Ok(Operator::new(builder)?)
 }
 
 async fn register_with_coordinator(

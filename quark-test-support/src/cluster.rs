@@ -127,7 +127,7 @@ pub fn worker_operator(storage_dir: &Path) -> anyhow::Result<Operator> {
     std::fs::create_dir_all(storage_dir)
         .with_context(|| format!("create worker storage {}", storage_dir.display()))?;
     let builder = opendal::services::Fs::default().root(storage_dir.to_str().unwrap());
-    Ok(Operator::new(builder)?.finish())
+    Ok(Operator::new(builder)?)
 }
 
 /// Spawn a `WorkerService` server on an ephemeral `[::1]` port with block
