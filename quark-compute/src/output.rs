@@ -6,19 +6,22 @@ use crate::error::{ComputeError, Result};
 use crate::row::Row;
 use crate::types::Value;
 
-pub(crate) fn serialize_rows(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+pub(crate) fn serialize_rows(rows: &[Row<'_>], format: OutputFormat) -> Result<Vec<u8>> {
     serialize_rows_with_header(rows, format, true)
 }
 
 /// Like `serialize_rows` but omits the CSV header. Used for the eagerly
 /// serialized records chunk of a block; header ownership is resolved later.
-pub(crate) fn serialize_rows_without_header(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+pub(crate) fn serialize_rows_without_header(
+    rows: &[Row<'_>],
+    format: OutputFormat,
+) -> Result<Vec<u8>> {
     serialize_rows_with_header(rows, format, false)
 }
 
 /// Serializes only the CSV header for `rows`. Other sink formats have no
 /// header and return an empty buffer.
-pub(crate) fn serialize_rows_header(rows: &[Row], format: OutputFormat) -> Result<Vec<u8>> {
+pub(crate) fn serialize_rows_header(rows: &[Row<'_>], format: OutputFormat) -> Result<Vec<u8>> {
     match format {
         OutputFormat::Csv => serialize_csv_header(rows),
         OutputFormat::JsonLines | OutputFormat::Text => Ok(Vec::new()),
@@ -26,7 +29,7 @@ pub(crate) fn serialize_rows_header(rows: &[Row], format: OutputFormat) -> Resul
 }
 
 fn serialize_rows_with_header(
-    rows: &[Row],
+    rows: &[Row<'_>],
     format: OutputFormat,
     with_header: bool,
 ) -> Result<Vec<u8>> {
@@ -37,7 +40,7 @@ fn serialize_rows_with_header(
     }
 }
 
-fn serialize_json_lines(rows: &[Row]) -> Result<Vec<u8>> {
+fn serialize_json_lines(rows: &[Row<'_>]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for row in rows {
         output.push(b'{');
@@ -55,7 +58,7 @@ fn serialize_json_lines(rows: &[Row]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn write_json_value(output: &mut Vec<u8>, value: &Value) -> Result<()> {
+fn write_json_value(output: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
     match value {
         Value::Null => serde_json::to_writer(output, &None::<()>)?,
         Value::Utf8(value) => serde_json::to_writer(output, value)?,
@@ -69,7 +72,7 @@ fn write_json_value(output: &mut Vec<u8>, value: &Value) -> Result<()> {
 // Column names come from the first row (all rows share one schema); every
 // following row contributes one record of values. NULL decodes to the empty
 // string in `value_text` and is emitted as an empty field.
-fn serialize_csv(rows: &[Row], with_header: bool) -> Result<Vec<u8>> {
+fn serialize_csv(rows: &[Row<'_>], with_header: bool) -> Result<Vec<u8>> {
     let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
@@ -85,7 +88,7 @@ fn serialize_csv(rows: &[Row], with_header: bool) -> Result<Vec<u8>> {
     writer_bytes(writer)
 }
 
-fn serialize_csv_header(rows: &[Row]) -> Result<Vec<u8>> {
+fn serialize_csv_header(rows: &[Row<'_>]) -> Result<Vec<u8>> {
     let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
@@ -97,7 +100,7 @@ fn serialize_csv_header(rows: &[Row]) -> Result<Vec<u8>> {
 
 // TSV is just CSV with a tab delimiter, so the `csv` crate covers both
 // formats.
-fn serialize_text(rows: &[Row]) -> Result<Vec<u8>> {
+fn serialize_text(rows: &[Row<'_>]) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .delimiter(b'\t')
         .from_writer(Vec::new());
@@ -116,7 +119,7 @@ fn writer_bytes(writer: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
         .map_err(|error| ComputeError::Csv(csv::Error::from(error.into_error())))
 }
 
-fn value_text(value: &Value) -> Result<Cow<'_, str>> {
+fn value_text<'v>(value: &'v Value<'_>) -> Result<Cow<'v, str>> {
     match value {
         Value::Null => Ok(Cow::Borrowed("")),
         Value::Utf8(value) => {
@@ -125,7 +128,7 @@ fn value_text(value: &Value) -> Result<Cow<'_, str>> {
                     "cannot write a value containing a newline to a line-based sink: {value:?}"
                 )));
             }
-            Ok(Cow::Borrowed(value))
+            Ok(Cow::Borrowed(value.as_ref()))
         }
         Value::Int64(value) => Ok(Cow::Owned(value.to_string())),
         Value::Float64(value) => Ok(Cow::Owned(value.to_string())),

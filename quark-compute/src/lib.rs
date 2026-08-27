@@ -196,10 +196,7 @@ mod tests {
     #[test]
     fn rejects_serializing_value_with_embedded_newline() {
         let mut row = Row::new();
-        row.insert(
-            "message".to_string(),
-            Value::Utf8("multi\nline".to_string()),
-        );
+        row.insert("message", Value::Utf8("multi\nline".into()));
         let error = serialize_rows(&[row], OutputFormat::Csv)
             .unwrap_err()
             .to_string();
@@ -209,30 +206,29 @@ mod tests {
 
     #[test]
     fn decodes_csv_with_header_by_schema_name() {
+        let schema = structured_schema();
         let rows = decode_csv(
             b"status,path,ratio,active,region\n200,/ok,1.5,true,eu-west\n500,/fail,2.0,false,\n",
-            &structured_schema(),
+            &schema,
             &CsvOptions::default(),
         )
         .unwrap();
 
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("path"), Some(&Value::Utf8("/ok".to_string())));
+        assert_eq!(rows[0].get("path"), Some(&Value::Utf8("/ok".into())));
         assert_eq!(rows[0].get("status"), Some(&Value::Int64(200)));
         assert_eq!(rows[0].get("ratio"), Some(&Value::Float64(1.5)));
         assert_eq!(rows[0].get("active"), Some(&Value::Boolean(true)));
-        assert_eq!(
-            rows[0].get("region"),
-            Some(&Value::Utf8("eu-west".to_string()))
-        );
+        assert_eq!(rows[0].get("region"), Some(&Value::Utf8("eu-west".into())));
         assert_eq!(rows[1].get("region"), Some(&Value::Null));
     }
 
     #[test]
     fn decodes_csv_without_header_by_schema_order() {
+        let schema = structured_schema();
         let rows = decode_csv(
             b"/ok,200,1.5,true,eu-west\n/fail,500,2.0,false,us-east\n",
-            &structured_schema(),
+            &schema,
             &CsvOptions {
                 has_header: false,
                 delimiter: b',',
@@ -241,7 +237,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].get("path"), Some(&Value::Utf8("/fail".to_string())));
+        assert_eq!(rows[1].get("path"), Some(&Value::Utf8("/fail".into())));
         assert_eq!(rows[1].get("status"), Some(&Value::Int64(500)));
     }
 
@@ -257,7 +253,7 @@ mod tests {
 
         assert_eq!(
             rows[0].get("message"),
-            Some(&Value::Utf8("bad, request with \"quotes\"".to_string()))
+            Some(&Value::Utf8("bad, request with \"quotes\"".into()))
         );
     }
 
@@ -277,15 +273,49 @@ mod tests {
 
     #[test]
     fn decodes_json_lines_objects() {
+        let schema = structured_schema();
         let rows = decode_json_lines(
             b"{\"path\":\"/ok\",\"status\":200,\"ratio\":1.5,\"active\":true,\"region\":\"eu-west\"}\n{\"path\":\"/fail\",\"status\":500,\"ratio\":2.0,\"active\":false,\"region\":null}\n",
-            &structured_schema(),
+            &schema,
         )
         .unwrap();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get("status"), Some(&Value::Int64(200)));
         assert_eq!(rows[1].get("region"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn decoded_string_values_borrow_the_input_buffer() {
+        use std::borrow::Cow;
+
+        // Lines borrow the block directly.
+        let plan = lines_plan();
+        let input = b"ERROR broken\n";
+        let rows = crate::logical::execute_logical_plan(&plan, input).unwrap();
+        assert!(matches!(
+            rows[0].get("line"),
+            Some(Value::Utf8(Cow::Borrowed(_)))
+        ));
+
+        // Unescaped JSON strings borrow the line; escaped ones must be owned.
+        let schema = Schema::new([
+            Field::new("plain", DataType::Utf8, false),
+            Field::new("escaped", DataType::Utf8, false),
+        ])
+        .unwrap();
+        let rows =
+            decode_json_lines(b"{\"plain\":\"value\",\"escaped\":\"a\\nb\"}\n", &schema).unwrap();
+        assert!(matches!(
+            rows[0].get("plain"),
+            Some(Value::Utf8(Cow::Borrowed(_)))
+        ));
+        assert_eq!(rows[0].get("plain"), Some(&Value::Utf8("value".into())));
+        assert!(matches!(
+            rows[0].get("escaped"),
+            Some(Value::Utf8(Cow::Owned(_)))
+        ));
+        assert_eq!(rows[0].get("escaped"), Some(&Value::Utf8("a\nb".into())));
     }
 
     #[test]
@@ -345,7 +375,7 @@ mod tests {
 
     #[test]
     fn utf8_comparisons_coerce_numeric_literals() {
-        let row = Row::line("302".to_string());
+        let row = Row::line("302".into());
 
         assert_eq!(
             eval_expr(&col("line").gt_eq(lit(200_i64)), &row).unwrap(),
@@ -356,11 +386,7 @@ mod tests {
             Value::Boolean(false)
         );
         assert_eq!(
-            eval_expr(
-                &col("line").gt_eq(lit(200_i64)),
-                &Row::line("9".to_string())
-            )
-            .unwrap(),
+            eval_expr(&col("line").gt_eq(lit(200_i64)), &Row::line("9".into())).unwrap(),
             Value::Boolean(false)
         );
         assert_eq!(
@@ -380,11 +406,11 @@ mod tests {
     #[test]
     fn string_string_comparisons_remain_lexical() {
         assert_eq!(
-            eval_expr(&col("line").eq(lit("302")), &Row::line("302".to_string())).unwrap(),
+            eval_expr(&col("line").eq(lit("302")), &Row::line("302".into())).unwrap(),
             Value::Boolean(true)
         );
         assert_eq!(
-            eval_expr(&col("line").gt(lit("200")), &Row::line("9".to_string())).unwrap(),
+            eval_expr(&col("line").gt(lit("200")), &Row::line("9".into())).unwrap(),
             Value::Boolean(true)
         );
     }
@@ -392,7 +418,7 @@ mod tests {
     #[test]
     fn mixed_numeric_comparisons_compare_numerically() {
         let mut row = Row::new();
-        row.insert("ratio".to_string(), Value::Float64(2.0));
+        row.insert("ratio", Value::Float64(2.0));
 
         assert_eq!(
             eval_expr(&col("ratio").eq(lit(2_i64)), &row).unwrap(),
@@ -406,12 +432,9 @@ mod tests {
 
     #[test]
     fn unparseable_utf8_comparison_fails_loudly() {
-        let error = eval_expr(
-            &col("line").gt_eq(lit(200_i64)),
-            &Row::line("abc".to_string()),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = eval_expr(&col("line").gt_eq(lit(200_i64)), &Row::line("abc".into()))
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("cannot parse \"abc\" as Int64"));
     }
@@ -628,7 +651,10 @@ mod tests {
     /// Simulates the worker-side multi-block flow over a chain of blocks:
     /// eager scan, head merge with the predecessor's tail, tail reporting, and
     /// CSV column-map propagation. Returns the concatenated evaluated rows.
-    fn run_block_chain(plan: &LogicalPlan, blocks: &[&[u8]]) -> crate::Result<Vec<Row>> {
+    fn run_block_chain<'a>(
+        plan: &'a LogicalPlan,
+        blocks: &[&'a [u8]],
+    ) -> crate::Result<Vec<Row<'a>>> {
         let mut rows = Vec::new();
         let mut pred_tail = Vec::new();
         let mut csv_column_map = None;
@@ -648,7 +674,7 @@ mod tests {
                 }
             } else {
                 rows.extend(scan.rows);
-                pred_tail = scan.tail;
+                pred_tail = scan.tail.to_vec();
                 if scan.csv_column_map.is_some() {
                     csv_column_map = scan.csv_column_map;
                 }
@@ -871,7 +897,7 @@ mod tests {
         let first = scan_block(&plan, b"{\"path\":\"/", false, false).unwrap();
         let second = scan_block(&plan, b"\xff\",\"status\":1}\n", true, true).unwrap();
 
-        let result = merge_scan_block(&plan, second, &first.tail, None, true);
+        let result = merge_scan_block(&plan, second, first.tail, None, true);
         assert!(
             matches!(result, Err(crate::ComputeError::InvalidStructuredInput(message)) if message.contains("UTF-8"))
         );
@@ -931,12 +957,12 @@ mod tests {
         assert!(error.contains("contains a newline"));
     }
 
-    fn sample_rows() -> Vec<Row> {
+    fn sample_rows() -> Vec<Row<'static>> {
         let mut rows = Vec::new();
         for (path, status) in [("/a", 200_i64), ("/b", 500), ("/c", 503)] {
             let mut row = Row::new();
-            row.insert("path".to_string(), Value::Utf8(path.to_string()));
-            row.insert("status".to_string(), Value::Int64(status));
+            row.insert("path", Value::Utf8(path.into()));
+            row.insert("status", Value::Int64(status));
             rows.push(row);
         }
         rows
@@ -950,8 +976,9 @@ mod tests {
             sum(col("status")).alias("status_sum"),
             avg(col("status")).alias("avg_status"),
         ];
+        let plan = csv_plan();
         let rows = execute_logical_plan(
-            &csv_plan(),
+            &plan,
             b"path,status,ratio,active,region\n/a,100,1.0,true,eu\n/b,200,1.0,true,us\n/c,300,1.0,true,eu\n",
         )
         .unwrap();

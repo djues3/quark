@@ -1,20 +1,25 @@
+use std::borrow::Cow;
+
 use quark_plan::{BinaryOp, DataType, Expr, Literal, UnaryOp};
 
 use crate::error::{ComputeError, Result};
 use crate::row::Row;
 use crate::types::Value;
 
-pub(crate) fn expr_output_name(expr: &Expr) -> Result<String> {
+pub(crate) fn expr_output_name(expr: &Expr) -> Result<&str> {
     match expr {
-        Expr::Column(name) => Ok(name.clone()),
-        Expr::Alias { alias, .. } => Ok(alias.clone()),
+        Expr::Column(name) => Ok(name),
+        Expr::Alias { alias, .. } => Ok(alias),
         _ => Err(ComputeError::InvalidExpression(
             "project expressions must be columns or aliases".to_string(),
         )),
     }
 }
 
-pub(crate) fn eval_expr(expr: &Expr, row: &Row) -> Result<Value> {
+/// Evaluates an expression over a row. Column references and string literals
+/// clone `Cow`s, so values that borrow the input buffer are propagated as
+/// cheap re-borrows; only computed (owned) strings are deep-copied.
+pub(crate) fn eval_expr<'a>(expr: &'a Expr, row: &Row<'a>) -> Result<Value<'a>> {
     match expr {
         Expr::Column(name) => row
             .get(name)
@@ -30,17 +35,17 @@ pub(crate) fn eval_expr(expr: &Expr, row: &Row) -> Result<Value> {
     }
 }
 
-fn literal_value(literal: &Literal) -> Value {
+fn literal_value(literal: &Literal) -> Value<'_> {
     match literal {
         Literal::Null => Value::Null,
-        Literal::Utf8(value) => Value::Utf8(value.clone()),
+        Literal::Utf8(value) => Value::Utf8(Cow::Borrowed(value)),
         Literal::Int64(value) => Value::Int64(*value),
         Literal::Float64(value) => Value::Float64(*value),
         Literal::Boolean(value) => Value::Boolean(*value),
     }
 }
 
-fn eval_unary(op: UnaryOp, value: Value) -> Result<Value> {
+fn eval_unary(op: UnaryOp, value: Value<'_>) -> Result<Value<'_>> {
     match op {
         UnaryOp::Not => match value {
             Value::Boolean(value) => Ok(Value::Boolean(!value)),
@@ -53,7 +58,7 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value> {
     }
 }
 
-fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
+fn eval_binary<'a>(op: BinaryOp, left: Value<'a>, right: Value<'a>) -> Result<Value<'a>> {
     match op {
         BinaryOp::Eq => {
             let (left, right) = coerce_pair(left, right)?;
@@ -75,7 +80,7 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
         BinaryOp::Or => bool_binary(left, right, |left, right| left || right),
         BinaryOp::Contains => match (left, right) {
             (Value::Utf8(haystack), Value::Utf8(needle)) => {
-                Ok(Value::Boolean(haystack.contains(&needle)))
+                Ok(Value::Boolean(haystack.contains(needle.as_ref())))
             }
             (left, right) => Err(ComputeError::InvalidExpression(format!(
                 "contains expects strings, got {left:?} and {right:?}"
@@ -116,7 +121,11 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
     }
 }
 
-fn bool_binary(left: Value, right: Value, op: impl FnOnce(bool, bool) -> bool) -> Result<Value> {
+fn bool_binary<'a>(
+    left: Value<'a>,
+    right: Value<'a>,
+    op: impl FnOnce(bool, bool) -> bool,
+) -> Result<Value<'a>> {
     match (left, right) {
         (Value::Boolean(left), Value::Boolean(right)) => Ok(Value::Boolean(op(left, right))),
         (left, right) => Err(ComputeError::InvalidExpression(format!(
@@ -125,12 +134,12 @@ fn bool_binary(left: Value, right: Value, op: impl FnOnce(bool, bool) -> bool) -
     }
 }
 
-fn numeric_binary(
-    left: Value,
-    right: Value,
+fn numeric_binary<'a>(
+    left: Value<'a>,
+    right: Value<'a>,
     int_op: impl FnOnce(i64, i64) -> Result<i64>,
     float_op: impl FnOnce(f64, f64) -> f64,
-) -> Result<Value> {
+) -> Result<Value<'a>> {
     match (left, right) {
         (Value::Int64(left), Value::Int64(right)) => int_op(left, right).map(Value::Int64),
         (left, right) => {
@@ -149,11 +158,11 @@ fn numeric_binary(
     }
 }
 
-fn compare(
-    left: Value,
-    right: Value,
+fn compare<'a>(
+    left: Value<'a>,
+    right: Value<'a>,
     op: impl FnOnce(std::cmp::Ordering) -> bool,
-) -> Result<Value> {
+) -> Result<Value<'a>> {
     let (left, right) = coerce_pair(left, right)?;
     let ordering = match (&left, &right) {
         (Value::Utf8(left), Value::Utf8(right)) => left.cmp(right),
@@ -184,13 +193,13 @@ fn compare(
 /// when one side is `Utf8` and the other is numeric, the string side is parsed
 /// into the numeric side's type so that `col("status") >= 200` compares
 /// numerically. String/string pairs are left untouched (lexical comparison).
-fn coerce_pair(left: Value, right: Value) -> Result<(Value, Value)> {
+fn coerce_pair<'a>(left: Value<'a>, right: Value<'a>) -> Result<(Value<'a>, Value<'a>)> {
     let left = coerce_string_number(left, &right)?;
     let right = coerce_string_number(right, &left)?;
     Ok((left, right))
 }
 
-fn coerce_string_number(value: Value, other: &Value) -> Result<Value> {
+fn coerce_string_number<'a>(value: Value<'a>, other: &Value<'_>) -> Result<Value<'a>> {
     match (value, other) {
         (Value::Utf8(text), Value::Int64(_)) => {
             text.parse::<i64>().map(Value::Int64).map_err(|error| {
@@ -208,7 +217,7 @@ fn coerce_string_number(value: Value, other: &Value) -> Result<Value> {
     }
 }
 
-pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<std::cmp::Ordering> {
+pub(crate) fn compare_values(left: &Value<'_>, right: &Value<'_>) -> Result<std::cmp::Ordering> {
     match (left, right) {
         (Value::Utf8(left), Value::Utf8(right)) => Ok(left.cmp(right)),
         (Value::Int64(left), Value::Int64(right)) => Ok(left.cmp(right)),
@@ -231,7 +240,7 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<std::cmp::Or
     }
 }
 
-pub(crate) fn number_as_f64(value: &Value) -> Option<f64> {
+pub(crate) fn number_as_f64(value: &Value<'_>) -> Option<f64> {
     match value {
         Value::Int64(value) => Some(*value as f64),
         Value::Float64(value) => Some(*value),
@@ -239,7 +248,7 @@ pub(crate) fn number_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-fn cast(value: Value, data_type: &DataType) -> Result<Value> {
+fn cast<'a>(value: Value<'a>, data_type: &DataType) -> Result<Value<'a>> {
     match (value, data_type) {
         (Value::Null, _) => Ok(Value::Null),
         (Value::Utf8(value), DataType::Utf8) => Ok(Value::Utf8(value)),
@@ -255,15 +264,15 @@ fn cast(value: Value, data_type: &DataType) -> Result<Value> {
             .parse::<bool>()
             .map(Value::Boolean)
             .map_err(|error| ComputeError::InvalidExpression(error.to_string())),
-        (Value::Int64(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string())),
+        (Value::Int64(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string().into())),
         (Value::Int64(value), DataType::Int64) => Ok(Value::Int64(value)),
         (Value::Int64(value), DataType::Float64) => Ok(Value::Float64(value as f64)),
         (Value::Int64(value), DataType::Boolean) => Ok(Value::Boolean(value != 0)),
-        (Value::Float64(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string())),
+        (Value::Float64(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string().into())),
         (Value::Float64(value), DataType::Int64) => Ok(Value::Int64(value as i64)),
         (Value::Float64(value), DataType::Float64) => Ok(Value::Float64(value)),
         (Value::Float64(value), DataType::Boolean) => Ok(Value::Boolean(value != 0.0)),
-        (Value::Boolean(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string())),
+        (Value::Boolean(value), DataType::Utf8) => Ok(Value::Utf8(value.to_string().into())),
         (Value::Boolean(value), DataType::Int64) => Ok(Value::Int64(i64::from(value))),
         (Value::Boolean(value), DataType::Float64) => Ok(Value::Float64(i64::from(value) as f64)),
         (Value::Boolean(value), DataType::Boolean) => Ok(Value::Boolean(value)),

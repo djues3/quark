@@ -461,7 +461,10 @@ async fn execute_command_inner(
             sink,
             source,
         } => {
-            let scan = scan_block_local(plan, source, fs, command).await?;
+            // The scan borrows the block bytes, so they are read here and
+            // kept alive across the head-merge wait.
+            let block = read_local_partition(fs, &command.partition_path).await?;
+            let scan = scan_block_local(plan, source, &block)?;
             if source.partition_index == 0 {
                 // First block has no predecessor; the whole block is the head
                 // chunk and serializes with the sink header directly.
@@ -472,7 +475,7 @@ async fn execute_command_inner(
                     command,
                     stage_id,
                     outputs,
-                    scan.tail,
+                    scan.tail.to_vec(),
                     scan.csv_column_map,
                 )
                 .await;
@@ -514,7 +517,10 @@ async fn execute_command_inner(
             source,
             shuffle,
         } => {
-            let scan = scan_block_local(plan, source, fs, command).await?;
+            // The scan borrows the block bytes, so they are read here and
+            // kept alive across the head-merge wait.
+            let block = read_local_partition(fs, &command.partition_path).await?;
+            let scan = scan_block_local(plan, source, &block)?;
             // Aggregate the eagerly scanned records before the head wait.
             let eager_records =
                 quark_compute::partial_aggregate(&scan.rows, group_exprs, aggr_exprs)?;
@@ -522,7 +528,7 @@ async fn execute_command_inner(
                 let records = quark_compute::merge_shuffle_records(vec![eager_records])?;
                 let records =
                     quark_compute::apply_empty_input_fallback(records, group_exprs, aggr_exprs)?;
-                (scan.tail, scan.csv_column_map, records)
+                (scan.tail.to_vec(), scan.csv_column_map, records)
             } else {
                 let merged = resolve_head(
                     plan,
@@ -559,19 +565,17 @@ async fn execute_command_inner(
     }
 }
 
-/// Reads the local block and eagerly scans it (decode + relational ops),
-/// before any head-context wait.
-async fn scan_block_local(
-    plan: &LogicalPlan,
+/// Eagerly scans the local block (decode + relational ops) before any
+/// head-context wait. The returned scan borrows both the plan and the block.
+fn scan_block_local<'a>(
+    plan: &'a LogicalPlan,
     source: &SourcePartition,
-    fs: &Operator,
-    command: &proto::ExecuteTaskCommand,
-) -> anyhow::Result<quark_compute::BlockScan> {
-    let block = read_local_partition(fs, &command.partition_path).await?;
+    block: &'a [u8],
+) -> anyhow::Result<quark_compute::BlockScan<'a>> {
     let has_predecessor = source.partition_index > 0;
     Ok(quark_compute::scan_block(
         plan,
-        &block,
+        block,
         source.is_last_block,
         has_predecessor,
     )?)
@@ -579,14 +583,14 @@ async fn scan_block_local(
 
 /// Awaits the head context pushed by the coordinator, reads the predecessor's
 /// tail artifact, and merges the held head to complete the block's rows.
-async fn resolve_head(
-    plan: &LogicalPlan,
+async fn resolve_head<'a>(
+    plan: &'a LogicalPlan,
     head_context: oneshot::Receiver<proto::HeadContext>,
     coordinator_addr: &str,
     worker_id: u64,
     source: &SourcePartition,
-    scan: quark_compute::BlockScan,
-) -> anyhow::Result<quark_compute::MergedBlock> {
+    scan: quark_compute::BlockScan<'a>,
+) -> anyhow::Result<quark_compute::MergedBlock<'a>> {
     let context = head_context
         .await
         .context("head context channel closed before merge (task cancelled or stream lost)")?;

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use quark_plan::JobPlan;
 use serde::{Deserialize, Serialize};
 
@@ -27,13 +29,30 @@ pub struct TaskOutput {
     pub shuffle_partition: Option<u32>,
 }
 
+/// A scalar value. String values borrow the input buffer (or the plan's
+/// literals) whenever the decoder could avoid copying; computed and
+/// deserialized strings are owned.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub enum Value {
+pub enum Value<'a> {
     Null,
-    Utf8(String),
+    Utf8(Cow<'a, str>),
     Int64(i64),
     Float64(f64),
     Boolean(bool),
+}
+
+impl Value<'_> {
+    /// Detaches the value from whatever buffer it borrows. Used where values
+    /// must outlive the scanned input, e.g. at the shuffle boundary.
+    pub fn into_owned(self) -> Value<'static> {
+        match self {
+            Value::Null => Value::Null,
+            Value::Utf8(value) => Value::Utf8(Cow::Owned(value.into_owned())),
+            Value::Int64(value) => Value::Int64(value),
+            Value::Float64(value) => Value::Float64(value),
+            Value::Boolean(value) => Value::Boolean(value),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]

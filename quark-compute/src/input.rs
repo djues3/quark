@@ -1,11 +1,15 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use quark_plan::{CsvOptions, DataType, Field, LogicalPlan, Schema};
+use serde::Deserialize;
 
 use crate::error::{ComputeError, Result};
 use crate::logical::apply_relational;
 use crate::row::Row;
 use crate::types::Value;
 
-pub(crate) fn scan_source(plan: &LogicalPlan, input: &[u8]) -> Result<Vec<Row>> {
+pub(crate) fn scan_source<'a>(plan: &'a LogicalPlan, input: &'a [u8]) -> Result<Vec<Row<'a>>> {
     match source_node(plan)? {
         SourceKind::Lines => Ok(decode_lines(input)),
         SourceKind::JsonLines { schema } => decode_json_lines(input, schema),
@@ -70,38 +74,43 @@ struct Split<'a> {
     head_complete: bool,
     /// Contiguous complete records after the head.
     records: &'a [u8],
+    /// The complete head and the records as one contiguous slice of the
+    /// block, so decoding both together needs no concatenation. Empty when
+    /// the head is incomplete.
+    body: &'a [u8],
     /// Raw trailing partial record (bytes after the last record terminator);
     /// empty when the block ends on a terminator or when EOF terminates it.
     tail: &'a [u8],
 }
 
-/// A block scanned without its predecessor's head context.
-pub struct BlockScan {
+/// A block scanned without its predecessor's head context. Borrows the block
+/// bytes; the caller keeps them alive until the head merge resolves.
+pub struct BlockScan<'a> {
     /// Raw first record (with terminator) held for the head merge; the whole
     /// block when it is an unterminated fragment. `None` for empty blocks.
-    head: Option<Vec<u8>>,
+    head: Option<&'a [u8]>,
     /// Whether `head` is a complete record.
     head_complete: bool,
     /// Decoded and evaluated rows (relational ops applied). Empty when
     /// decoding was deferred to the head merge.
-    pub rows: Vec<Row>,
+    pub rows: Vec<Row<'a>>,
     /// Raw complete records after the head (newline-terminated, except the
     /// final one at EOF). Held undecoded for header-CSV blocks whose column
     /// map only arrives with the head context; empty otherwise.
-    records: Vec<u8>,
+    records: &'a [u8],
     /// Raw trailing partial record bytes (empty on the last block).
-    pub tail: Vec<u8>,
+    pub tail: &'a [u8],
     /// CSV name->index column map resolved by this block (the header consumer).
     pub csv_column_map: Option<CsvColumnMap>,
 }
 
 /// The result of merging the predecessor's tail with the held head.
-pub struct MergedBlock {
+pub struct MergedBlock<'a> {
     /// Rows resolved by the head merge: the single head record for
     /// Lines/JSONL/headerless CSV, or the head plus deferred records for header
     /// CSV once the column map arrives. Eagerly scanned rows are not included;
     /// callers order `merged.rows ++ scan.rows`.
-    pub rows: Vec<Row>,
+    pub rows: Vec<Row<'a>>,
     /// Raw trailing partial record bytes to report for the successor.
     pub tail: Vec<u8>,
     /// CSV name->index column map to report (propagated or resolved from the
@@ -112,22 +121,22 @@ pub struct MergedBlock {
 /// Scans a block for a multi-block source. The first record is held raw when
 /// the block has a predecessor; decoding may be deferred when the CSV column
 /// map is only resolvable once the head context arrives.
-pub fn scan_block(
-    plan: &LogicalPlan,
-    block: &[u8],
+pub fn scan_block<'a>(
+    plan: &'a LogicalPlan,
+    block: &'a [u8],
     is_last: bool,
     has_predecessor: bool,
-) -> Result<BlockScan> {
+) -> Result<BlockScan<'a>> {
     match source_node(plan)? {
         SourceKind::Lines | SourceKind::JsonLines { .. } => {
             let split = split_lines(block, is_last);
             let (rows, _) = decode_records(plan, &split, !has_predecessor, None)?;
             Ok(BlockScan {
-                head: split.head.map(<[u8]>::to_vec),
+                head: split.head,
                 head_complete: split.head_complete,
                 rows,
-                records: Vec::new(),
-                tail: split.tail.to_vec(),
+                records: &[],
+                tail: split.tail,
                 csv_column_map: None,
             })
         }
@@ -141,27 +150,27 @@ pub fn scan_block(
                 // complete records eagerly; header-CSV defers them because the
                 // name->index column map only arrives with the head context.
                 let (rows, records) = if options.has_header {
-                    (Vec::new(), split.records.to_vec())
+                    (Vec::new(), split.records)
                 } else {
                     let (rows, _) = decode_records(plan, &split, false, None)?;
-                    (rows, Vec::new())
+                    (rows, &[][..])
                 };
                 return Ok(BlockScan {
-                    head: split.head.map(<[u8]>::to_vec),
+                    head: split.head,
                     head_complete: split.head_complete,
                     rows,
                     records,
-                    tail: split.tail.to_vec(),
+                    tail: split.tail,
                     csv_column_map: None,
                 });
             }
             let (rows, column_map) = decode_records(plan, &split, true, None)?;
             Ok(BlockScan {
-                head: split.head.map(<[u8]>::to_vec),
+                head: split.head,
                 head_complete: split.head_complete,
                 rows,
-                records: Vec::new(),
-                tail: split.tail.to_vec(),
+                records: &[],
+                tail: split.tail,
                 csv_column_map: column_map,
             })
         }
@@ -170,16 +179,16 @@ pub fn scan_block(
 
 /// Merges the predecessor's tail artifact into the held head and completes
 /// any decoding deferred by `scan_block`.
-pub fn merge_scan_block(
-    plan: &LogicalPlan,
-    scan: BlockScan,
+pub fn merge_scan_block<'a>(
+    plan: &'a LogicalPlan,
+    scan: BlockScan<'a>,
     pred_tail: &[u8],
     context_map: Option<CsvColumnMap>,
     is_last: bool,
-) -> Result<MergedBlock> {
-    let mut merged = Vec::with_capacity(pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len));
+) -> Result<MergedBlock<'a>> {
+    let mut merged = Vec::with_capacity(pred_tail.len() + scan.head.map_or(0, <[u8]>::len));
     merged.extend_from_slice(pred_tail);
-    if let Some(head) = &scan.head {
+    if let Some(head) = scan.head {
         merged.extend_from_slice(head);
     }
     let complete = scan.head_complete || is_last || merged.is_empty();
@@ -187,7 +196,7 @@ pub fn merge_scan_block(
     match source_node(plan)? {
         SourceKind::Lines => {
             let mut rows = Vec::new();
-            let mut tail = scan.tail;
+            let mut tail = scan.tail.to_vec();
             if !merged.is_empty() {
                 if complete {
                     rows = apply_relational(plan, vec![decode_lines_record(&merged)])?;
@@ -203,7 +212,7 @@ pub fn merge_scan_block(
         }
         SourceKind::JsonLines { schema } => {
             let mut rows = Vec::new();
-            let mut tail = scan.tail;
+            let mut tail = scan.tail.to_vec();
             if !merged.is_empty() {
                 if complete {
                     if let Some(row) = decode_json_line_record(&merged, schema)? {
@@ -225,25 +234,16 @@ pub fn merge_scan_block(
             // predecessor's partial line (or is still partial when it spans
             // more blocks); the block's complete records follow it and decode
             // once the column map is known.
-            let mut joined =
-                Vec::with_capacity(pred_tail.len() + scan.head.as_ref().map_or(0, Vec::len));
-            joined.extend_from_slice(pred_tail);
-            if let Some(head) = &scan.head {
-                joined.extend_from_slice(head);
-            }
-            let complete = scan.head_complete || is_last || joined.is_empty();
-
+            //
             // Resolve the column map from the joined head record (a header
             // spanning the boundary) or decode it against the propagated map.
             // Partial records are held as the successor's tail instead.
-            let (head_rows, resolved_map) = if joined.is_empty() {
+            let (head_rows, resolved_map) = if merged.is_empty() || !complete {
                 (Vec::new(), None)
-            } else if complete {
-                let (rows, map) =
-                    decode_csv_with_map(&joined, schema, options, context_map.as_ref())?;
-                (apply_relational(plan, rows)?, map)
             } else {
-                (Vec::new(), None)
+                let (rows, map) =
+                    decode_csv_with_map(&merged, schema, options, context_map.as_ref())?;
+                (apply_relational(plan, rows)?, map)
             };
 
             // The block's complete records decode with the freshly resolved
@@ -251,7 +251,7 @@ pub fn merge_scan_block(
             // Headerless CSV decoded its records eagerly and defers nothing.
             let records_rows = if options.has_header {
                 let records_map = resolved_map.as_ref().or(context_map.as_ref());
-                let (rows, _) = decode_csv_with_map(&scan.records, schema, options, records_map)?;
+                let (rows, _) = decode_csv_with_map(scan.records, schema, options, records_map)?;
                 apply_relational(plan, rows)?
             } else {
                 Vec::new()
@@ -262,10 +262,10 @@ pub fn merge_scan_block(
 
             Ok(MergedBlock {
                 rows,
-                tail: if !complete && !joined.is_empty() {
-                    joined
+                tail: if !complete && !merged.is_empty() {
+                    merged
                 } else {
-                    scan.tail
+                    scan.tail.to_vec()
                 },
                 // The map is immutable once resolved, so a merge that only
                 // consumed the propagated map must still report it for the
@@ -281,25 +281,24 @@ pub fn merge_scan_block(
     }
 }
 
-fn decode_records(
-    plan: &LogicalPlan,
-    split: &Split<'_>,
+fn decode_records<'a>(
+    plan: &'a LogicalPlan,
+    split: &Split<'a>,
     include_head: bool,
     column_map: Option<&CsvColumnMap>,
-) -> Result<(Vec<Row>, Option<CsvColumnMap>)> {
-    let mut buffer = Vec::new();
-    if include_head
-        && split.head_complete
-        && let Some(head) = &split.head
-    {
-        buffer.extend_from_slice(head);
-    }
-    buffer.extend_from_slice(split.records);
+) -> Result<(Vec<Row<'a>>, Option<CsvColumnMap>)> {
+    // The head and the records are adjacent slices of the block, so decoding
+    // them together borrows the contiguous `body` instead of concatenating.
+    let buffer = if include_head && split.head_complete && split.head.is_some() {
+        split.body
+    } else {
+        split.records
+    };
     let (rows, resolved_map) = match source_node(plan)? {
-        SourceKind::Lines => (decode_lines(&buffer), None),
-        SourceKind::JsonLines { schema } => (decode_json_lines(&buffer, schema)?, None),
+        SourceKind::Lines => (decode_lines(buffer), None),
+        SourceKind::JsonLines { schema } => (decode_json_lines(buffer, schema)?, None),
         SourceKind::Csv { schema, options } => {
-            decode_csv_with_map(&buffer, schema, options, column_map)?
+            decode_csv_with_map(buffer, schema, options, column_map)?
         }
     };
     Ok((apply_relational(plan, rows)?, resolved_map))
@@ -312,6 +311,7 @@ fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
                 head: None,
                 head_complete: false,
                 records: &[],
+                body: &[],
                 tail: &[],
             }
         } else if is_last {
@@ -319,6 +319,7 @@ fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
                 head: Some(block),
                 head_complete: true,
                 records: &[],
+                body: block,
                 tail: &[],
             }
         } else {
@@ -326,6 +327,7 @@ fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
                 head: Some(block),
                 head_complete: false,
                 records: &[],
+                body: &[],
                 tail: block,
             }
         };
@@ -344,18 +346,26 @@ fn split_lines(block: &[u8], is_last: bool) -> Split<'_> {
         head: Some(&block[..head_end]),
         head_complete: true,
         records: &block[head_end..records_end],
+        body: &block[..records_end],
         tail: &block[records_end..],
     }
 }
 
-fn decode_lines(input: &[u8]) -> Vec<Row> {
-    String::from_utf8_lossy(input)
-        .lines()
-        .map(|line| Row::line(line.into()))
-        .collect()
+fn decode_lines(input: &[u8]) -> Vec<Row<'_>> {
+    // Valid UTF-8 lines borrow the input block; the lossy fallback owns them.
+    match String::from_utf8_lossy(input) {
+        Cow::Borrowed(text) => text
+            .lines()
+            .map(|line| Row::line(Cow::Borrowed(line)))
+            .collect(),
+        Cow::Owned(text) => text
+            .lines()
+            .map(|line| Row::line(Cow::Owned(line.to_owned())))
+            .collect(),
+    }
 }
 
-fn decode_lines_record(record: &[u8]) -> Row {
+fn decode_lines_record(record: &[u8]) -> Row<'static> {
     let mut end = record.len();
     let mut stripped_newline = false;
     if end > 0 && record[end - 1] == b'\n' {
@@ -365,10 +375,16 @@ fn decode_lines_record(record: &[u8]) -> Row {
     if stripped_newline && end > 0 && record[end - 1] == b'\r' {
         end -= 1;
     }
-    Row::line(String::from_utf8_lossy(&record[..end]).into_owned())
+    Row::line(Cow::Owned(
+        String::from_utf8_lossy(&record[..end]).into_owned(),
+    ))
 }
 
-pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) -> Result<Vec<Row>> {
+pub(crate) fn decode_csv<'a>(
+    input: &[u8],
+    schema: &'a Schema,
+    options: &CsvOptions,
+) -> Result<Vec<Row<'a>>> {
     decode_csv_with_map(input, schema, options, None).map(|(rows, _)| rows)
 }
 
@@ -380,12 +396,12 @@ pub(crate) fn decode_csv(input: &[u8], schema: &Schema, options: &CsvOptions) ->
 /// Returns the rows plus the name->index column map when this buffer consumed
 /// the header; the map (including the original header width) is what later
 /// blocks need to decode without the header present.
-fn decode_csv_with_map(
+fn decode_csv_with_map<'a>(
     input: &[u8],
-    schema: &Schema,
+    schema: &'a Schema,
     options: &CsvOptions,
     column_map: Option<&CsvColumnMap>,
-) -> Result<(Vec<Row>, Option<CsvColumnMap>)> {
+) -> Result<(Vec<Row<'a>>, Option<CsvColumnMap>)> {
     validate_csv_delimiter(options.delimiter)?;
     let text = std::str::from_utf8(input).map_err(|error| {
         ComputeError::InvalidStructuredInput(format!("CSV input is not valid UTF-8: {error}"))
@@ -407,7 +423,7 @@ fn decode_csv_with_map(
 
     let (field_indexes, resolved_map, expected_width) = match column_map {
         Some(map) => {
-            let by_name: std::collections::HashMap<&str, usize> = map
+            let by_name: HashMap<&str, usize> = map
                 .columns
                 .iter()
                 .map(|(name, index)| (name.as_str(), *index as usize))
@@ -465,7 +481,7 @@ fn decode_csv_with_map(
     // always decoded in schema order regardless of the column order in the
     // file, and since the pairing is identical for every record it is built
     // here once and reused below rather than rezipped inside the loop.
-    let fields: Vec<(&Field, usize)> = schema
+    let fields: Vec<(&'a Field, usize)> = schema
         .fields()
         .iter()
         .zip(field_indexes.iter().copied())
@@ -511,10 +527,10 @@ fn decode_csv_with_map(
                     schema.fields().len()
                 )));
             }
-            let mut row = Row::new();
+            let mut row = Row::with_capacity(fields.len());
             for (field, column_index) in fields.iter().copied() {
                 row.insert(
-                    field.name.clone(),
+                    field.name.as_str(),
                     decode_csv_field(record.get(column_index), field, row_index + 1)?,
                 );
             }
@@ -538,7 +554,7 @@ fn csv_error(error: csv::Error) -> ComputeError {
     ComputeError::InvalidStructuredInput(error.to_string())
 }
 
-fn decode_csv_field(raw: Option<&str>, field: &Field, row_number: usize) -> Result<Value> {
+fn decode_csv_field(raw: Option<&str>, field: &Field, row_number: usize) -> Result<Value<'static>> {
     match raw {
         None | Some("") if field.nullable => Ok(Value::Null),
         None | Some("") => Err(ComputeError::NullabilityViolation(format!(
@@ -553,12 +569,14 @@ fn decode_csv_field(raw: Option<&str>, field: &Field, row_number: usize) -> Resu
                     field.name
                 )));
             }
-            decode_text_value(value, field, format!("CSV row {row_number}"))
+            // The `csv` reader reuses its record buffer, so CSV values are
+            // detached into owned strings.
+            decode_text_value(value, field, format!("CSV row {row_number}")).map(Value::into_owned)
         }
     }
 }
 
-pub(crate) fn decode_json_lines(input: &[u8], schema: &Schema) -> Result<Vec<Row>> {
+pub(crate) fn decode_json_lines<'a>(input: &'a [u8], schema: &'a Schema) -> Result<Vec<Row<'a>>> {
     let text = std::str::from_utf8(input).map_err(|error| {
         ComputeError::InvalidStructuredInput(format!(
             "JSON Lines input is not valid UTF-8: {error}"
@@ -572,32 +590,77 @@ pub(crate) fn decode_json_lines(input: &[u8], schema: &Schema) -> Result<Vec<Row
         .collect()
 }
 
-fn decode_json_line_record(record: &[u8], schema: &Schema) -> Result<Option<Row>> {
+fn decode_json_line_record<'a>(record: &[u8], schema: &'a Schema) -> Result<Option<Row<'a>>> {
     let line = record_text(record)?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    Ok(Some(decode_json_line(trimmed, schema, 1)?))
+    // The joined record buffer is local to the head merge, so the row is
+    // rebuilt to own its values; field names still borrow the schema. The
+    // decoder inserts exactly one field per schema field, in schema order.
+    let row = decode_json_line(trimmed, schema, 1)?;
+    let mut owned = Row::with_capacity(schema.fields().len());
+    for (field, value) in schema.fields().iter().zip(row.into_values()) {
+        owned.insert(field.name.as_str(), value.into_owned());
+    }
+    Ok(Some(owned))
 }
 
-fn decode_json_line(line: &str, schema: &Schema, line_number: usize) -> Result<Row> {
-    let value = serde_json::from_str::<serde_json::Value>(line).map_err(|error| {
-        ComputeError::InvalidStructuredInput(format!(
-            "JSON Lines line {line_number} is malformed: {error}"
-        ))
-    })?;
-    let serde_json::Value::Object(object) = value else {
-        return Err(ComputeError::InvalidStructuredInput(format!(
-            "JSON Lines line {line_number} is not an object"
-        )));
-    };
+/// A JSON object key. The newtype keeps serde borrowing the key text from
+/// the input line whenever it contains no escapes.
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+struct JsonKey<'a>(#[serde(borrow)] Cow<'a, str>);
 
-    let mut row = Row::new();
+impl std::borrow::Borrow<str> for JsonKey<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A decoded JSON scalar. Strings borrow the input line when they contain no
+/// escapes; nested arrays/objects land in `Other` and are rejected per field.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonValue<'a> {
+    Null,
+    Boolean(bool),
+    Number(serde_json::Number),
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Other(serde_json::Value),
+}
+
+#[derive(Deserialize)]
+struct JsonRecord<'a>(#[serde(borrow)] HashMap<JsonKey<'a>, JsonValue<'a>>);
+
+fn parse_json_object<'a>(
+    line: &'a str,
+    line_number: usize,
+) -> Result<HashMap<JsonKey<'a>, JsonValue<'a>>> {
+    match serde_json::from_str::<JsonRecord<'a>>(line) {
+        Ok(JsonRecord(object)) => Ok(object),
+        // Re-parse on the failure path only, to keep the error split:
+        // malformed JSON reports the parser error, valid non-object JSON
+        // reports the shape.
+        Err(_) => match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(_) => Err(ComputeError::InvalidStructuredInput(format!(
+                "JSON Lines line {line_number} is not an object"
+            ))),
+            Err(error) => Err(ComputeError::InvalidStructuredInput(format!(
+                "JSON Lines line {line_number} is malformed: {error}"
+            ))),
+        },
+    }
+}
+
+fn decode_json_line<'a>(line: &'a str, schema: &'a Schema, line_number: usize) -> Result<Row<'a>> {
+    let mut object = parse_json_object(line, line_number)?;
+
+    let mut row = Row::with_capacity(schema.fields().len());
     for field in schema.fields() {
-        let value = object.get(&field.name);
+        let value = object.remove(field.name.as_str());
         row.insert(
-            field.name.clone(),
+            field.name.as_str(),
             decode_json_field(value, field, line_number)?,
         );
     }
@@ -621,29 +684,33 @@ fn record_text(record: &[u8]) -> Result<&str> {
     })
 }
 
-fn decode_json_field(
-    value: Option<&serde_json::Value>,
+fn decode_json_field<'a>(
+    value: Option<JsonValue<'a>>,
     field: &Field,
     line_number: usize,
-) -> Result<Value> {
+) -> Result<Value<'a>> {
     match value {
-        None | Some(serde_json::Value::Null) if field.nullable => Ok(Value::Null),
-        None | Some(serde_json::Value::Null) => Err(ComputeError::NullabilityViolation(format!(
+        None | Some(JsonValue::Null) if field.nullable => Ok(Value::Null),
+        None | Some(JsonValue::Null) => Err(ComputeError::NullabilityViolation(format!(
             "JSON Lines line {line_number} field {} is required",
             field.name
         ))),
-        Some(serde_json::Value::String(value)) => {
-            decode_text_value(value, field, format!("JSON Lines line {line_number}"))
-        }
-        Some(serde_json::Value::Number(value)) => decode_json_number(value, field, line_number),
-        Some(serde_json::Value::Bool(value)) => match field.data_type {
-            DataType::Boolean => Ok(Value::Boolean(*value)),
+        Some(JsonValue::Str(value)) => match field.data_type {
+            // The decoded string is passed through as-is: borrowed from the
+            // line when it had no escapes, owned otherwise.
+            DataType::Utf8 => Ok(Value::Utf8(value)),
+            _ => decode_text_value(&value, field, format!("JSON Lines line {line_number}"))
+                .map(Value::into_owned),
+        },
+        Some(JsonValue::Number(value)) => decode_json_number(&value, field, line_number),
+        Some(JsonValue::Boolean(value)) => match field.data_type {
+            DataType::Boolean => Ok(Value::Boolean(value)),
             _ => Err(ComputeError::InvalidStructuredInput(format!(
                 "JSON Lines line {line_number} field {} cannot decode boolean as {:?}",
                 field.name, field.data_type
             ))),
         },
-        Some(other) => Err(ComputeError::InvalidStructuredInput(format!(
+        Some(JsonValue::Other(other)) => Err(ComputeError::InvalidStructuredInput(format!(
             "JSON Lines line {line_number} field {} has unsupported value {other}",
             field.name
         ))),
@@ -654,7 +721,7 @@ fn decode_json_number(
     value: &serde_json::Number,
     field: &Field,
     line_number: usize,
-) -> Result<Value> {
+) -> Result<Value<'static>> {
     match field.data_type {
         DataType::Int64 => value.as_i64().map(Value::Int64).ok_or_else(|| {
             ComputeError::InvalidStructuredInput(format!(
@@ -675,9 +742,9 @@ fn decode_json_number(
     }
 }
 
-fn decode_text_value(value: &str, field: &Field, context: String) -> Result<Value> {
+fn decode_text_value<'v>(value: &'v str, field: &Field, context: String) -> Result<Value<'v>> {
     match field.data_type {
-        DataType::Utf8 => Ok(Value::Utf8(value.to_string())),
+        DataType::Utf8 => Ok(Value::Utf8(Cow::Borrowed(value))),
         DataType::Int64 => value.parse::<i64>().map(Value::Int64).map_err(|error| {
             ComputeError::InvalidStructuredInput(format!(
                 "{context} field {} is not an Int64: {error}",

@@ -21,9 +21,11 @@ enum ValueKey {
     Boolean(bool),
 }
 
+/// A partial-aggregate record crossing the shuffle boundary. Keys and states
+/// are serialized to the network, so they always own their data.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ShuffleRecord {
-    keys: Vec<Value>,
+    keys: Vec<Value<'static>>,
     states: Vec<AggregateState>,
 }
 
@@ -31,9 +33,9 @@ pub struct ShuffleRecord {
 enum AggregateState {
     Count { count: i64 },
     CountIf { count: i64 },
-    Sum { value: Value },
-    Min { value: Value },
-    Max { value: Value },
+    Sum { value: Value<'static> },
+    Min { value: Value<'static> },
+    Max { value: Value<'static> },
     Avg { sum: f64, count: i64 },
 }
 
@@ -41,18 +43,19 @@ enum AggregateState {
 enum AggregateAccumulator {
     Count(i64),
     CountIf(i64),
-    Sum(Value),
-    Min(Value),
-    Max(Value),
+    Sum(Value<'static>),
+    Min(Value<'static>),
+    Max(Value<'static>),
     Avg { sum: f64, count: i64 },
 }
 
 pub fn partial_aggregate(
-    rows: &[Row],
+    rows: &[Row<'_>],
     group_exprs: &[Expr],
     aggr_exprs: &[AggregateExpr],
 ) -> Result<Vec<ShuffleRecord>> {
-    let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggregateAccumulator>)> = HashMap::new();
+    let mut groups: HashMap<GroupKey, (Vec<Value<'static>>, Vec<AggregateAccumulator>)> =
+        HashMap::new();
 
     for row in rows {
         let key_values = group_exprs
@@ -62,7 +65,10 @@ pub fn partial_aggregate(
         let key = group_key(&key_values);
         let (_, accumulators) = groups.entry(key).or_insert_with(|| {
             (
-                key_values.clone(),
+                key_values
+                    .iter()
+                    .map(|value| value.clone().into_owned())
+                    .collect(),
                 aggr_exprs.iter().map(new_accumulator).collect(),
             )
         });
@@ -86,11 +92,11 @@ pub fn partial_aggregate(
         .collect()
 }
 
-pub(crate) fn final_aggregate(
+pub(crate) fn final_aggregate<'a>(
     inputs: &[Vec<u8>],
-    group_exprs: &[Expr],
-    aggr_exprs: &[AggregateExpr],
-) -> Result<Vec<Row>> {
+    group_exprs: &'a [Expr],
+    aggr_exprs: &'a [AggregateExpr],
+) -> Result<Vec<Row<'a>>> {
     let states = inputs
         .iter()
         .map(|input| deserialize_shuffle_records(input))
@@ -121,7 +127,8 @@ pub(crate) fn final_aggregate(
 /// combine into the same result. Does not apply the empty-input fallback;
 /// callers do that exactly once via `apply_empty_input_fallback`.
 pub fn merge_shuffle_records(states: Vec<Vec<ShuffleRecord>>) -> Result<Vec<ShuffleRecord>> {
-    let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggregateAccumulator>)> = HashMap::new();
+    let mut groups: HashMap<GroupKey, (Vec<Value<'static>>, Vec<AggregateAccumulator>)> =
+        HashMap::new();
 
     for records in states {
         for record in records {
@@ -200,7 +207,7 @@ fn new_accumulator(aggr_expr: &AggregateExpr) -> AggregateAccumulator {
 }
 
 impl AggregateAccumulator {
-    fn update(&mut self, row: &Row, aggr_expr: &AggregateExpr) -> Result<()> {
+    fn update(&mut self, row: &Row<'_>, aggr_expr: &AggregateExpr) -> Result<()> {
         match aggr_expr.function {
             AggregateFunction::Count => match aggr_expr.args.as_slice() {
                 [] => {
@@ -244,7 +251,7 @@ impl AggregateAccumulator {
         }
     }
 
-    fn update_sum(&mut self, value: Value) -> Result<()> {
+    fn update_sum(&mut self, value: Value<'_>) -> Result<()> {
         if value == Value::Null {
             return Ok(());
         }
@@ -271,7 +278,7 @@ impl AggregateAccumulator {
         Ok(())
     }
 
-    fn update_min(&mut self, value: Value) -> Result<()> {
+    fn update_min(&mut self, value: Value<'_>) -> Result<()> {
         if value == Value::Null {
             return Ok(());
         }
@@ -279,12 +286,12 @@ impl AggregateAccumulator {
             return Ok(());
         };
         if current == &Value::Null || compare_values(&value, current)?.is_lt() {
-            *current = value;
+            *current = value.into_owned();
         }
         Ok(())
     }
 
-    fn update_max(&mut self, value: Value) -> Result<()> {
+    fn update_max(&mut self, value: Value<'_>) -> Result<()> {
         if value == Value::Null {
             return Ok(());
         }
@@ -292,12 +299,12 @@ impl AggregateAccumulator {
             return Ok(());
         };
         if current == &Value::Null || compare_values(&value, current)?.is_gt() {
-            *current = value;
+            *current = value.into_owned();
         }
         Ok(())
     }
 
-    fn update_avg(&mut self, value: Value) -> Result<()> {
+    fn update_avg(&mut self, value: Value<'_>) -> Result<()> {
         if value == Value::Null {
             return Ok(());
         }
@@ -385,7 +392,7 @@ impl AggregateAccumulator {
         }
     }
 
-    fn final_value(self) -> Result<Value> {
+    fn final_value(self) -> Result<Value<'static>> {
         Ok(match self {
             Self::Count(count) | Self::CountIf(count) => Value::Int64(count),
             Self::Sum(value) | Self::Min(value) | Self::Max(value) => value,
@@ -400,7 +407,7 @@ impl AggregateAccumulator {
     }
 }
 
-fn eval_required_arg(row: &Row, aggr_expr: &AggregateExpr) -> Result<Value> {
+fn eval_required_arg<'a>(row: &Row<'a>, aggr_expr: &'a AggregateExpr) -> Result<Value<'a>> {
     let Some(expr) = aggr_expr.args.first() else {
         return Err(ComputeError::InvalidExpression(format!(
             "{:?} expects one argument",
@@ -410,12 +417,12 @@ fn eval_required_arg(row: &Row, aggr_expr: &AggregateExpr) -> Result<Value> {
     eval_expr(expr, row)
 }
 
-fn aggregate_row(
-    keys: Vec<Value>,
+fn aggregate_row<'a>(
+    keys: Vec<Value<'static>>,
     accumulators: Vec<AggregateAccumulator>,
-    group_exprs: &[Expr],
-    aggr_exprs: &[AggregateExpr],
-) -> Result<Row> {
+    group_exprs: &'a [Expr],
+    aggr_exprs: &'a [AggregateExpr],
+) -> Result<Row<'a>> {
     let mut row = Row::new();
     for (expr, value) in group_exprs.iter().zip(keys) {
         row.insert(expr_output_name(expr)?, value);
@@ -426,9 +433,11 @@ fn aggregate_row(
     Ok(row)
 }
 
-fn aggregate_output_name(aggr_expr: &AggregateExpr) -> String {
-    aggr_expr.alias.clone().unwrap_or_else(|| {
-        let name = match aggr_expr.function {
+fn aggregate_output_name(aggr_expr: &AggregateExpr) -> &str {
+    aggr_expr
+        .alias
+        .as_deref()
+        .unwrap_or(match aggr_expr.function {
             AggregateFunction::Count => "count",
             AggregateFunction::CountIf => "count_if",
             AggregateFunction::Sum => "sum",
@@ -436,19 +445,17 @@ fn aggregate_output_name(aggr_expr: &AggregateExpr) -> String {
             AggregateFunction::Max => "max",
             AggregateFunction::Avg => "avg",
             AggregateFunction::Median => "median",
-        };
-        name.to_string()
-    })
+        })
 }
 
-fn group_key(values: &[Value]) -> GroupKey {
+fn group_key(values: &[Value<'_>]) -> GroupKey {
     GroupKey(values.iter().map(value_key).collect())
 }
 
-fn value_key(value: &Value) -> ValueKey {
+fn value_key(value: &Value<'_>) -> ValueKey {
     match value {
         Value::Null => ValueKey::Null,
-        Value::Utf8(value) => ValueKey::Utf8(value.clone()),
+        Value::Utf8(value) => ValueKey::Utf8(value.as_ref().to_owned()),
         Value::Int64(value) => ValueKey::Int64(*value),
         Value::Float64(value) => ValueKey::Float64(value.to_bits()),
         Value::Boolean(value) => ValueKey::Boolean(*value),

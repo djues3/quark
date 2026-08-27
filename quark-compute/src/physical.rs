@@ -50,7 +50,7 @@ pub fn scan_write_output(
     sink: &Sink,
     stage_id: u32,
     task_id: String,
-    rows: Vec<Row>,
+    rows: Vec<Row<'_>>,
 ) -> Result<Vec<TaskOutput>> {
     let Sink::Save { path, format } = sink;
     let bytes = serialize_rows(&rows, *format)?;
@@ -70,7 +70,7 @@ pub fn partial_aggregate_outputs(
     aggr_exprs: &[AggregateExpr],
     shuffle: &ShuffleSpec,
     task_id: String,
-    rows: Vec<Row>,
+    rows: Vec<Row<'_>>,
 ) -> Result<Vec<TaskOutput>> {
     let records = partial_aggregate(&rows, group_exprs, aggr_exprs)?;
     let records = merge_shuffle_records(vec![records])?;
@@ -117,7 +117,7 @@ pub struct SerializedRecordsChunk {
 
 /// Serializes a chunk of rows into a sink's line format, retaining a fallback
 /// CSV header in case predecessor resolution produces no head rows.
-pub fn serialize_records_chunk(sink: &Sink, rows: &[Row]) -> Result<SerializedRecordsChunk> {
+pub fn serialize_records_chunk(sink: &Sink, rows: &[Row<'_>]) -> Result<SerializedRecordsChunk> {
     let Sink::Save { format, .. } = sink;
     let bytes = serialize_rows_without_header(rows, *format)?;
     let csv_header = serialize_rows_header(rows, *format)?;
@@ -135,7 +135,7 @@ pub fn scan_write_output_chunks(
     sink: &Sink,
     stage_id: u32,
     task_id: String,
-    head_rows: Vec<Row>,
+    head_rows: Vec<Row<'_>>,
     records: SerializedRecordsChunk,
 ) -> Result<Vec<TaskOutput>> {
     let Sink::Save { path, format } = sink;
