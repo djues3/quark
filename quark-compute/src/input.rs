@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use quark_plan::{CsvOptions, DataType, Field, LogicalPlan, Schema};
 use serde::Deserialize;
@@ -116,6 +117,96 @@ pub struct MergedBlock<'a> {
     /// CSV name->index column map to report (propagated or resolved from the
     /// header by this block's merge).
     pub csv_column_map: Option<CsvColumnMap>,
+}
+
+/// A `BlockScan` skeleton that owns its block bytes, so it can cross a
+/// `'static` boundary (e.g. `tokio::task::spawn_blocking`) without copying
+/// them. The raw head/records/tail sections survive as ranges into the owned
+/// block; rows must have been consumed before conversion.
+pub struct OwnedBlockScan {
+    block: Vec<u8>,
+    head: Option<Range<usize>>,
+    head_complete: bool,
+    /// Header-CSV deferred records; empty otherwise.
+    records: Range<usize>,
+    tail: Range<usize>,
+    pub csv_column_map: Option<CsvColumnMap>,
+}
+
+/// The plain-data skeleton of a `BlockScan`: ranges into the block instead of
+/// slices. Extracting it consumes the scan and ends its borrow of the block,
+/// which can then be moved into an `OwnedBlockScan`.
+pub struct ScanParts {
+    head: Option<Range<usize>>,
+    head_complete: bool,
+    records: Range<usize>,
+    tail: Range<usize>,
+    csv_column_map: Option<CsvColumnMap>,
+}
+
+impl BlockScan<'_> {
+    /// Converts the scan skeleton into ranges relative to `block`, consuming
+    /// the scan. The rows must already be consumed: they borrow the block and
+    /// cannot cross the ownership transfer.
+    pub fn into_parts(self, block: &[u8]) -> ScanParts {
+        debug_assert!(
+            self.rows.is_empty(),
+            "rows must be consumed before extracting scan parts"
+        );
+        ScanParts {
+            head: self.head.map(|head| subslice_range(block, head)),
+            head_complete: self.head_complete,
+            records: subslice_range(block, self.records),
+            tail: subslice_range(block, self.tail),
+            csv_column_map: self.csv_column_map,
+        }
+    }
+}
+
+impl OwnedBlockScan {
+    /// Assembles the owned scan from the extracted skeleton and the block it
+    /// was scanned from. The ranges stay valid because the block is moved,
+    /// never reallocated.
+    pub fn new(parts: ScanParts, block: Vec<u8>) -> Self {
+        Self {
+            block,
+            head: parts.head,
+            head_complete: parts.head_complete,
+            records: parts.records,
+            tail: parts.tail,
+            csv_column_map: parts.csv_column_map,
+        }
+    }
+
+    /// Reborrows the owned block as a `BlockScan` (rows empty -- already
+    /// consumed by the eager scan) so `merge_scan_block` is reused unchanged.
+    pub fn as_scan(&self) -> BlockScan<'_> {
+        BlockScan {
+            head: self.head.clone().map(|range| &self.block[range]),
+            head_complete: self.head_complete,
+            rows: Vec::new(),
+            records: &self.block[self.records.clone()],
+            tail: &self.block[self.tail.clone()],
+            csv_column_map: self.csv_column_map.clone(),
+        }
+    }
+}
+
+/// The range of `sub` within `base`, computed from pointer offsets. Empty
+/// subslices map to `0..0` regardless of provenance (scans use detached empty
+/// slices for absent sections).
+fn subslice_range(base: &[u8], sub: &[u8]) -> Range<usize> {
+    if sub.is_empty() {
+        return 0..0;
+    }
+    let base_start = base.as_ptr() as usize;
+    let sub_start = sub.as_ptr() as usize;
+    debug_assert!(
+        sub_start >= base_start && sub_start + sub.len() <= base_start + base.len(),
+        "subslice does not point into the base block"
+    );
+    let start = sub_start - base_start;
+    start..start + sub.len()
 }
 
 /// Scans a block for a multi-block source. The first record is held raw when
@@ -763,5 +854,146 @@ fn decode_text_value<'v>(value: &'v str, field: &Field, context: String) -> Resu
                 field.name
             ))
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quark_plan::{CsvOptions, DataType, Field, LogicalPlan, Schema};
+
+    use super::{BlockScan, OwnedBlockScan, merge_scan_block, scan_block};
+
+    fn lines_plan() -> LogicalPlan {
+        LogicalPlan::Lines {
+            input: Box::new(LogicalPlan::TextFile {
+                path: "/input.log".to_string(),
+            }),
+        }
+    }
+
+    fn json_lines_plan() -> LogicalPlan {
+        LogicalPlan::JsonLines {
+            path: "/input.jsonl".to_string(),
+            schema: schema(),
+        }
+    }
+
+    fn csv_plan(has_header: bool) -> LogicalPlan {
+        LogicalPlan::Csv {
+            path: "/input.csv".to_string(),
+            schema: schema(),
+            options: CsvOptions {
+                has_header,
+                delimiter: b',',
+            },
+        }
+    }
+
+    fn schema() -> Schema {
+        Schema::new([
+            Field::new("path", DataType::Utf8, false),
+            Field::new("status", DataType::Int64, false),
+        ])
+        .unwrap()
+    }
+
+    /// The raw skeleton of a scan, detached from the block for comparison.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Skeleton {
+        head: Option<Vec<u8>>,
+        head_complete: bool,
+        records: Vec<u8>,
+        tail: Vec<u8>,
+        has_column_map: bool,
+    }
+
+    impl Skeleton {
+        fn of(scan: &BlockScan<'_>) -> Self {
+            Self {
+                head: scan.head.map(<[u8]>::to_vec),
+                head_complete: scan.head_complete,
+                records: scan.records.to_vec(),
+                tail: scan.tail.to_vec(),
+                has_column_map: scan.csv_column_map.is_some(),
+            }
+        }
+    }
+
+    /// Scans `block`, consumes the rows, and asserts that the skeleton
+    /// survives the round-trip through `OwnedBlockScan` unchanged.
+    fn assert_roundtrip(plan: &LogicalPlan, block: &[u8], is_last: bool) -> OwnedBlockScan {
+        let mut scan = scan_block(plan, block, is_last, true).unwrap();
+        scan.rows = Vec::new();
+        let expected = Skeleton::of(&scan);
+        let parts = scan.into_parts(block);
+        let owned = OwnedBlockScan::new(parts, block.to_vec());
+        assert_eq!(Skeleton::of(&owned.as_scan()), expected);
+        owned
+    }
+
+    #[test]
+    fn lines_scan_roundtrips_through_owned_scan() {
+        let plan = lines_plan();
+        let owned = assert_roundtrip(&plan, b"alpha\nbeta\ngamma", false);
+        let scan = owned.as_scan();
+        assert_eq!(scan.head, Some(&b"alpha\n"[..]));
+        assert!(scan.head_complete);
+        assert_eq!(scan.tail, b"gamma");
+    }
+
+    #[test]
+    fn json_lines_scan_roundtrips_through_owned_scan() {
+        let plan = json_lines_plan();
+        assert_roundtrip(
+            &plan,
+            b"{\"path\":\"/a\",\"status\":200}\n{\"path\":\"/b\",\"status\":500}\n{\"path\":\"/c\"",
+            false,
+        );
+    }
+
+    #[test]
+    fn header_csv_scan_roundtrips_deferred_records() {
+        let plan = csv_plan(true);
+        let owned = assert_roundtrip(&plan, b"/a,200\n/b,500\n/c,404\n/d,30", false);
+        let scan = owned.as_scan();
+        // Header-CSV defers its complete records to the head merge.
+        assert_eq!(scan.records, b"/b,500\n/c,404\n");
+        assert_eq!(scan.tail, b"/d,30");
+    }
+
+    #[test]
+    fn headerless_csv_scan_roundtrips_through_owned_scan() {
+        let plan = csv_plan(false);
+        let owned = assert_roundtrip(&plan, b"/a,200\n/b,500\n", true);
+        let scan = owned.as_scan();
+        // Headerless CSV decodes its records eagerly and defers nothing.
+        assert_eq!(scan.records, b"");
+        assert_eq!(scan.tail, b"");
+    }
+
+    #[test]
+    fn empty_block_roundtrips_through_owned_scan() {
+        let plan = lines_plan();
+        let owned = assert_roundtrip(&plan, b"", false);
+        assert_eq!(owned.as_scan().head, None);
+    }
+
+    #[test]
+    fn unterminated_head_roundtrips_through_owned_scan() {
+        let plan = lines_plan();
+        let owned = assert_roundtrip(&plan, b"no newline here", false);
+        let scan = owned.as_scan();
+        assert_eq!(scan.head, Some(&b"no newline here"[..]));
+        assert!(!scan.head_complete);
+        assert_eq!(scan.tail, b"no newline here");
+    }
+
+    #[test]
+    fn merge_scan_block_accepts_reborrowed_scan() {
+        let plan = lines_plan();
+        let owned = assert_roundtrip(&plan, b"lpha\nbeta\ngamma", false);
+        let merged = merge_scan_block(&plan, owned.as_scan(), b"a", None, false).unwrap();
+        assert_eq!(merged.rows.len(), 1);
+        assert_eq!(merged.tail, b"gamma");
     }
 }

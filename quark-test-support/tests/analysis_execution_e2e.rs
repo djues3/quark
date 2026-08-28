@@ -3,7 +3,8 @@ use quark_client::{BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity, 
 use quark_coordinator::service::CoordinatorService;
 use quark_core::proto;
 use quark_test_support::{
-    Cluster, init_tracing, read_worker_file_containing, wait_for_terminal_job,
+    Cluster, init_tracing, read_worker_file_containing, spawn_analysis_worker_with_compute_threads,
+    spawn_coordinator, test_coordinator_config, wait_for_terminal_job,
     wait_for_terminal_job_resilient, worker_files_containing,
 };
 use tempfile::TempDir;
@@ -426,6 +427,46 @@ async fn multiblock_lines_analysis_job_matches_single_block_run() {
             "{\"message\":\"ERROR bad\"}",
             "{\"message\":\"ERROR broken\"}",
         ]
+    );
+}
+
+/// Regression test for hop-scoped compute permits: a single worker with one
+/// permit must still complete a chained multi-block job. Permits are released
+/// during head-context waits, so successor blocks cannot starve the
+/// predecessor block they depend on.
+#[tokio::test]
+async fn multiblock_chain_completes_with_single_compute_permit() {
+    init_tracing();
+    let temp_dir = TempDir::new().unwrap();
+    let coordinator = spawn_coordinator(test_coordinator_config(temp_dir.path(), 1))
+        .await
+        .unwrap();
+    let node = spawn_analysis_worker_with_compute_threads(
+        &coordinator,
+        &temp_dir.path().join("worker-0"),
+        1,
+    )
+    .await
+    .unwrap();
+    // Let the spawned servers bind before clients connect.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let cluster = Cluster {
+        coordinator_uri: coordinator.uri,
+        coordinator_addr: coordinator.addr,
+        state: coordinator.state,
+        coordinator_server: coordinator.server,
+        nodes: vec![node],
+    };
+
+    let data = b"INFO ok\nERROR broken\nERROR bad\nINFO fine\nERROR worse\n";
+    let single = run_lines_job(&cluster, data, 4096, "permit-single.log", "permit-single").await;
+    // Block size 6 splits the file into a long chain of blocks that all land
+    // on the single worker.
+    let multi = run_lines_job(&cluster, data, 6, "permit-multi.log", "permit-multi").await;
+
+    assert_eq!(
+        multi, single,
+        "single-permit multi-block output diverged from the single-block run"
     );
 }
 

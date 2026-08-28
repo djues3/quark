@@ -16,7 +16,7 @@ pub use analysis::{
 };
 pub use cluster::{
     Cluster, CoordinatorServer, Node, WorkerServer, register_worker, spawn_analysis_worker,
-    spawn_coordinator, spawn_worker, spawn_worker_server, spawn_worker_with_heartbeat,
-    test_coordinator_config, worker_operator,
+    spawn_analysis_worker_with_compute_threads, spawn_coordinator, spawn_worker,
+    spawn_worker_server, spawn_worker_with_heartbeat, test_coordinator_config, worker_operator,
 };
 pub use util::{get_free_port, init_tracing};

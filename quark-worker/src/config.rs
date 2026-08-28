@@ -4,6 +4,7 @@ use figment::{
     providers::{Env, Format, Serialized, Toml},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZero;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +16,14 @@ pub struct WorkerConfig {
     pub log_name: String,
     pub gc_threshold_secs: Duration,
     pub gc_interval_secs: Duration,
+    pub compute_threads: usize,
+}
+
+/// The default bound on concurrent CPU-bound compute hops per worker: one per
+/// available core.
+#[must_use]
+pub fn default_compute_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZero::get)
 }
 
 impl Default for WorkerConfig {
@@ -27,6 +36,7 @@ impl Default for WorkerConfig {
             log_name: "quark_worker".into(),
             gc_threshold_secs: Duration::from_hours(24),
             gc_interval_secs: Duration::from_hours(1),
+            compute_threads: default_compute_threads(),
         }
     }
 }
@@ -62,6 +72,11 @@ pub struct CliArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_name: Option<String>,
+
+    /// Maximum number of concurrent CPU-bound analysis compute hops
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_threads: Option<usize>,
 }
 
 #[must_use]

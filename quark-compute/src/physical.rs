@@ -12,7 +12,7 @@ use crate::output::{serialize_rows, serialize_rows_header, serialize_rows_withou
 use crate::row::Row;
 use crate::types::{PhysicalTaskInput, TaskOutput, TaskOutputFormat};
 
-pub async fn execute_physical_task(
+pub fn execute_physical_task(
     task: PhysicalTaskPlan,
     input: PhysicalTaskInput,
 ) -> Result<Vec<TaskOutput>> {

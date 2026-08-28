@@ -10,7 +10,9 @@ mod types;
 
 pub use aggregate::{apply_empty_input_fallback, merge_shuffle_records, partial_aggregate};
 pub use error::{ComputeError, Result};
-pub use input::{BlockScan, CsvColumnMap, MergedBlock, merge_scan_block, scan_block};
+pub use input::{
+    BlockScan, CsvColumnMap, MergedBlock, OwnedBlockScan, ScanParts, merge_scan_block, scan_block,
+};
 pub use logical::execute_task;
 pub use physical::{
     SerializedRecordsChunk, execute_physical_task, finish_partial_aggregate,
@@ -439,8 +441,8 @@ mod tests {
         assert!(error.contains("cannot parse \"abc\" as Int64"));
     }
 
-    #[tokio::test]
-    async fn executes_grouped_partial_and_final_hash_aggregate() {
+    #[test]
+    fn executes_grouped_partial_and_final_hash_aggregate() {
         let partial = PhysicalTaskPlan {
             job_id: "job".to_string(),
             stage_id: 0,
@@ -471,7 +473,6 @@ mod tests {
                 shuffle_inputs: Vec::new(),
             },
         )
-        .await
         .unwrap();
 
         assert_eq!(shuffle_outputs.len(), 1);
@@ -506,7 +507,6 @@ mod tests {
                 shuffle_inputs: vec![shuffle_outputs[0].bytes.clone()],
             },
         )
-        .await
         .unwrap();
 
         let mut lines = String::from_utf8(outputs[0].bytes.clone())
@@ -561,8 +561,8 @@ mod tests {
         assert_eq!(rows[0].get("avg_status"), Some(&Value::Float64(200.0)));
     }
 
-    #[tokio::test]
-    async fn rejects_median_in_physical_hash_aggregate() {
+    #[test]
+    fn rejects_median_in_physical_hash_aggregate() {
         let error = execute_physical_task(
             PhysicalTaskPlan {
                 job_id: "job".to_string(),
@@ -588,7 +588,6 @@ mod tests {
                 shuffle_inputs: Vec::new(),
             },
         )
-        .await
         .unwrap_err()
         .to_string();
 

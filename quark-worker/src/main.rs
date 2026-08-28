@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
         channel.clone(),
         operator.clone(),
         config.coordinator_addr.clone(),
+        config.compute_threads,
     );
 
     daemons.add(analysis);

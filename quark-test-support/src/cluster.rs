@@ -12,6 +12,7 @@ use quark_client::{ClientIdentity, CoordinatorClient};
 use quark_coordinator::service::CoordinatorService;
 use quark_coordinator::{CoordinatorConfig, CoordinatorState};
 use quark_core::{net, proto};
+use quark_worker::config::default_compute_threads;
 use quark_worker::service::worker::WorkerService;
 use quark_worker::worker::{AnalysisDaemon, Heartbeater, WorkerDaemon};
 use tokio::sync::mpsc;
@@ -235,6 +236,17 @@ pub async fn spawn_analysis_worker(
     coordinator: &CoordinatorServer,
     storage_dir: &Path,
 ) -> anyhow::Result<Node> {
+    spawn_analysis_worker_with_compute_threads(coordinator, storage_dir, default_compute_threads())
+        .await
+}
+
+/// Spawn and register a worker whose `AnalysisDaemon` runs at most
+/// `compute_threads` blocking compute hops concurrently.
+pub async fn spawn_analysis_worker_with_compute_threads(
+    coordinator: &CoordinatorServer,
+    storage_dir: &Path,
+    compute_threads: usize,
+) -> anyhow::Result<Node> {
     let server = spawn_worker_server(storage_dir).await?;
     let (id, name) = register_worker(coordinator, &server.addr).await?;
     let channel = net::connect_grpc(coordinator.uri.clone()).await?;
@@ -243,6 +255,7 @@ pub async fn spawn_analysis_worker(
         channel,
         server.operator.clone(),
         coordinator.uri.clone(),
+        compute_threads,
     );
     tokio::spawn(async move {
         let _ = WorkerDaemon::run(daemon, CancellationToken::new()).await;
