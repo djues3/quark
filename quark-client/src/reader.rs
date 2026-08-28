@@ -31,6 +31,11 @@ impl BlockReader {
         })
     }
 
+    /// Returns a reference to the coordinator client.
+    pub fn coordinator(&self) -> &CoordinatorClient {
+        &self.coordinator
+    }
+
     /// Download a file to a writer (e.g., a local file).
     #[instrument(skip(self, writer))]
     pub async fn download_file<W>(&mut self, remote_path: &str, mut writer: W) -> Result<u64>

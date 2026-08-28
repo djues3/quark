@@ -95,9 +95,16 @@ message INode {
 
 message FileInfo {
   uint64 block_count = 1;
+  // Sum of the registered block sizes. Reads 0 until the workers holding the
+  // blocks have reported/finalized them.
+  uint64 size_bytes = 2;
+  uint64 created_at_ms = 3;
+  uint64 modified_at_ms = 4;
 }
 message DirectoryInfo {
   uint64 child_count = 1;
+  uint64 created_at_ms = 2;
+  uint64 modified_at_ms = 3;
 }
 
 message AllocateBlocksRequest {

@@ -12,7 +12,7 @@ use crate::{CoordinatorClient, WorkerClient};
 use bytes::Bytes;
 use std::collections::hash_map::Entry;
 use std::path::Path;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, info, instrument, warn};
 
 /// Default block size (64 MB, same as HDFS).
@@ -116,11 +116,38 @@ impl BlockWriter {
 
         info!(local = %local_path.display(), remote = %remote_path, "Starting file upload");
 
-        let mut file = tokio::fs::File::open(local_path).await?;
+        let file = tokio::fs::File::open(local_path).await?;
         let metadata = file.metadata().await?;
         let file_size = metadata.len() as usize;
 
         debug!(file_size, "Local file opened");
+
+        self.upload_from_reader(file, file_size, remote_path).await
+    }
+
+    /// Upload `file_size` bytes read from `reader` to the given remote path.
+    ///
+    /// Same workflow as [`Self::upload_file`], but lets the caller provide the
+    /// data source — e.g. a byte-counting reader for progress reporting.
+    ///
+    /// # Arguments
+    /// * `reader` - Source of the file contents; must yield exactly `file_size` bytes
+    /// * `file_size` - Total number of bytes to upload
+    /// * `remote_path` - Destination path in Quark
+    ///
+    /// # Returns
+    /// The file's inode ID on success.
+    #[instrument(skip(self, reader))]
+    pub async fn upload_from_reader<R>(
+        &mut self,
+        mut reader: R,
+        file_size: usize,
+        remote_path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<u8>>
+    where
+        R: AsyncRead + Unpin + Send,
+    {
+        let remote_path = remote_path.into();
 
         let created_file = self.coordinator.create_file(&remote_path).await?;
         let file_id = created_file.file_id.clone();
@@ -143,7 +170,7 @@ impl BlockWriter {
             let bytes_remaining = file_size.saturating_sub(bytes_written);
             let block_size = bytes_remaining.min(self.config.block_size);
             let mut block_data = vec![0u8; block_size];
-            file.read_exact(&mut block_data).await?;
+            reader.read_exact(&mut block_data).await?;
 
             debug!(
                 block_idx,

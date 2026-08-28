@@ -114,7 +114,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         request: Request<proto::StatRequest>,
     ) -> Result<Response<proto::StatResponse>, Status> {
         let entry = self.state.fs.stat(request.into_inner().path).await?;
-        let node = entry.into();
+        let node = self.entry_to_proto(entry);
         Ok(Response::new(proto::StatResponse { inode: Some(node) }))
     }
 
@@ -127,7 +127,10 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             .fs
             .list_directory(request.into_inner().path)
             .await?;
-        let proto_entries = entries.into_iter().map(Into::into).collect();
+        let proto_entries = entries
+            .into_iter()
+            .map(|entry| self.entry_to_proto(entry))
+            .collect();
         let res = Response::new(proto::ListDirectoryResponse {
             inode: proto_entries,
         });
@@ -225,13 +228,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         let entry = self.state.fs.stat(&path).await?;
 
         let block_ids = match entry.entry_type {
-            EntryType::File { .. } => {
-                let inode = self.state.fs.get_inode_by_id(entry.id).await?;
-                match inode.kind {
-                    crate::storage::inode::INodeKind::File { blocks } => blocks,
-                    _ => unreachable!("stat said it's a file"),
-                }
-            }
+            EntryType::File { blocks } => blocks,
             EntryType::Directory { .. } => {
                 return Err(Status::invalid_argument("Cannot get blocks of a directory"));
             }
@@ -642,30 +639,48 @@ impl CoordinatorService {
     }
 }
 
-impl From<DirectoryEntry> for proto::INode {
-    fn from(value: DirectoryEntry) -> Self {
-        let (high, low) = value.id.0.as_u64_pair();
-        Self {
-            name: value.name,
+impl CoordinatorService {
+    /// Converts a `DirectoryEntry` into its proto representation, filling the
+    /// file size in as the sum of the registered block sizes. The size reads 0
+    /// until the workers holding the blocks have reported/finalized them.
+    fn entry_to_proto(&self, entry: DirectoryEntry) -> proto::INode {
+        let (high, low) = entry.id.0.as_u64_pair();
+        let created_at_ms = system_time_ms(entry.created_at);
+        let modified_at_ms = system_time_ms(entry.modified_at);
+        let info = match entry.entry_type {
+            EntryType::File { blocks } => {
+                let size_bytes = blocks
+                    .iter()
+                    .filter_map(|block_id| {
+                        self.state.blocks.blocks.get(block_id).map(|info| info.size)
+                    })
+                    .sum();
+                Info::FileInfo(proto::FileInfo {
+                    block_count: blocks.len() as u64,
+                    size_bytes,
+                    created_at_ms,
+                    modified_at_ms,
+                })
+            }
+            EntryType::Directory { child_count } => Info::DirectoryInfo(proto::DirectoryInfo {
+                child_count: child_count as u64,
+                created_at_ms,
+                modified_at_ms,
+            }),
+        };
+        proto::INode {
+            name: entry.name,
             id_high: high,
             id_low: low,
-            is_directory: matches!(&value.entry_type, EntryType::Directory { .. }),
-            info: Some(value.entry_type.into()),
+            is_directory: matches!(info, Info::DirectoryInfo(_)),
+            info: Some(info),
         }
     }
 }
 
-impl From<EntryType> for Info {
-    fn from(value: EntryType) -> Self {
-        match value {
-            EntryType::File { block_count } => Self::FileInfo(proto::FileInfo {
-                block_count: block_count.try_into().unwrap(),
-            }),
-            EntryType::Directory { child_count } => Self::DirectoryInfo(proto::DirectoryInfo {
-                child_count: child_count.try_into().unwrap(),
-            }),
-        }
-    }
+fn system_time_ms(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl From<INodeId> for Vec<u8> {

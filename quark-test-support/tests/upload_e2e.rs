@@ -5,7 +5,11 @@ use quark_coordinator::{
     INodeId,
     storage::lease::{CoordinatorEpoch, LeaseEpoch, LeaseHolder, WriteLease},
 };
-use quark_test_support::{init_tracing, spawn_coordinator, spawn_worker, test_coordinator_config};
+use quark_core::proto::i_node::Info;
+use quark_test_support::{
+    init_tracing, spawn_coordinator, spawn_worker_with_heartbeat, test_coordinator_config,
+};
+use std::time::Duration;
 use tempfile::TempDir;
 use tonic::Code;
 use uuid::Uuid;
@@ -20,9 +24,12 @@ async fn test_upload_e2e() {
         .unwrap();
     let coord_uri = coordinator.uri.clone();
 
-    // 1. Start a worker and register it with the coordinator
+    // 1. Start a worker (with a fast heartbeat, so finalized blocks get
+    // reported) and register it with the coordinator
     let worker_storage = temp_dir.path().join("worker_storage");
-    spawn_worker(&coordinator, &worker_storage).await.unwrap();
+    spawn_worker_with_heartbeat(&coordinator, &worker_storage, Duration::from_millis(100))
+        .await
+        .unwrap();
 
     // 2. Use BlockWriter to upload a file
     let identity = ClientIdentity::new_client(123);
@@ -46,6 +53,25 @@ async fn test_upload_e2e() {
     let mut coord_client = writer.coordinator().clone();
     let stat = coord_client.stat(remote_path).await.unwrap();
     assert_eq!(stat.name, "test_file.txt");
+
+    // 3b. The file size becomes visible once the worker reports the finalized
+    // block (via heartbeat), so poll for it.
+    let expected_size = content.len() as u64;
+    let mut file_info = None;
+    for _ in 0..100 {
+        let stat = coord_client.stat(remote_path).await.unwrap();
+        if let Some(Info::FileInfo(info)) = stat.info
+            && info.size_bytes == expected_size
+        {
+            file_info = Some(info);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let info = file_info.expect("stat never reported the uploaded size");
+    assert_eq!(info.block_count, 1);
+    assert!(info.created_at_ms > 0);
+    assert!(info.modified_at_ms >= info.created_at_ms);
 
     // 4. Verify data in worker (manually checking storage)
     let entries = std::fs::read_dir(worker_storage).unwrap();

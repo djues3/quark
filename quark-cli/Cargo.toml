@@ -6,12 +6,16 @@ edition = "2024"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 colored = { workspace = true }
+indicatif = { workspace = true }
+jiff = { workspace = true }
 quark-client = { workspace = true }
 quark-core = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 
 

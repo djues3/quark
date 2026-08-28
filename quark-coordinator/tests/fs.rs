@@ -220,14 +220,14 @@ async fn test_list_directory_with_mixed_content() {
     assert_eq!(readme.name, "readme.txt");
     assert!(matches!(
         readme.entry_type,
-        EntryType::File { block_count: 0 }
+        EntryType::File { ref blocks } if blocks.is_empty()
     ));
 
     let config = entry_map.get("config.json").unwrap();
     assert_eq!(config.name, "config.json");
     assert!(matches!(
         config.entry_type,
-        EntryType::File { block_count: 0 }
+        EntryType::File { ref blocks } if blocks.is_empty()
     ));
 
     // Verify directories
@@ -334,7 +334,7 @@ async fn test_list_directory_entry_types_are_correct() {
             "file1.txt" => {
                 assert!(matches!(
                     entry.entry_type,
-                    EntryType::File { block_count: 0 }
+                    EntryType::File { ref blocks } if blocks.is_empty()
                 ));
             }
             _ => panic!("Unexpected entry: {}", entry.name),

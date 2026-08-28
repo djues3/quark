@@ -29,7 +29,6 @@ impl WorkerClient {
         let addr = addr.into();
         debug!(addr = %addr, "Connecting to worker");
         let channel = quark_core::net::connect_grpc(addr.clone()).await?;
-        println!("Connected to worker");
         Ok(Self {
             inner: WorkerServiceClient::new(channel),
             addr,

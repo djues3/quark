@@ -38,7 +38,7 @@ pub struct DirectoryEntry {
 
 #[derive(Debug, Clone)]
 pub enum EntryType {
-    File { block_count: usize },
+    File { blocks: Vec<BlockId> },
     Directory { child_count: usize },
 }
 
@@ -452,7 +452,7 @@ impl DirectoryEntry {
             modified_at: inode.modified_at,
             entry_type: match &inode.kind {
                 INodeKind::File { blocks } => EntryType::File {
-                    block_count: blocks.len(),
+                    blocks: blocks.clone(),
                 },
                 INodeKind::Directory { children } => EntryType::Directory {
                     child_count: children.len(),

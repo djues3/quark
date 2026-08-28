@@ -1,6 +1,11 @@
 use clap::Subcommand;
-use quark_client::{ClientIdentity, CoordinatorClient};
+use colored::Colorize;
+use indicatif::HumanBytes;
+use quark_client::CoordinatorClient;
 use quark_core::proto::i_node::Info;
+use uuid::Uuid;
+
+use super::ClientConfig;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Fs {
@@ -33,14 +38,17 @@ pub(crate) enum Fs {
 
     #[clap(visible_alias = "ls")]
     /// List files in a directory.
-    List { path: String },
+    List {
+        path: String,
+        #[clap(short, long, help = "Use a long listing format")]
+        long: bool,
+    },
 }
 
 impl Fs {
-    pub async fn handle(self) -> anyhow::Result<()> {
-        // TODO: allow specifying addresses and identity
-        let identity = ClientIdentity::new_client(u64::from(std::process::id()));
-        let mut client = CoordinatorClient::connect("http://[::1]:50000", identity).await?;
+    pub async fn handle(self, config: &ClientConfig) -> anyhow::Result<()> {
+        let mut client =
+            CoordinatorClient::connect(config.coordinator.clone(), config.identity).await?;
 
         match self {
             Fs::CreateFile { path } => {
@@ -61,18 +69,33 @@ impl Fs {
             }
             Fs::Stat { path } => {
                 let inode = client.stat(&path).await?;
-                match inode.info.unwrap() {
+                let Some(info) = inode.info else {
+                    anyhow::bail!("malformed stat response for {path}: missing inode info");
+                };
+                let id = Uuid::from_u64_pair(inode.id_high, inode.id_low);
+                println!("{path}");
+                println!("  id:        {id}");
+                match info {
                     Info::FileInfo(info) => {
-                        let blocks = info.block_count;
-                        println!("{path}: takes up {blocks} blocks");
+                        println!("  kind:      file");
+                        println!(
+                            "  size:      {} ({} bytes)",
+                            HumanBytes(info.size_bytes),
+                            info.size_bytes
+                        );
+                        println!("  blocks:    {}", info.block_count);
+                        println!("  created:   {}", format_ms(info.created_at_ms));
+                        println!("  modified:  {}", format_ms(info.modified_at_ms));
                     }
                     Info::DirectoryInfo(info) => {
-                        let child_count = info.child_count;
-                        println!("{path}: contains {child_count} children");
+                        println!("  kind:      directory");
+                        println!("  children:  {}", info.child_count);
+                        println!("  created:   {}", format_ms(info.created_at_ms));
+                        println!("  modified:  {}", format_ms(info.modified_at_ms));
                     }
                 }
             }
-            Fs::List { path } => {
+            Fs::List { path, long } => {
                 let mut inodes = client.list_directory(&path).await?;
                 // since `ls` doesn't sort the files, we sort them here
                 inodes.sort_by(|a, b| {
@@ -84,13 +107,50 @@ impl Fs {
                     a.name.cmp(&b.name)
                 });
                 for inode in inodes {
-                    let name = inode.name;
-                    let is_dir = inode.is_directory;
-                    println!("{}{}", name, if is_dir { "/" } else { "" });
+                    let name = if inode.is_directory {
+                        format!("{}/", inode.name).blue().bold().to_string()
+                    } else {
+                        inode.name
+                    };
+                    if long {
+                        let (kind, size, modified) = match inode.info {
+                            Some(Info::FileInfo(info)) => (
+                                '-',
+                                HumanBytes(info.size_bytes).to_string(),
+                                format_ms(info.modified_at_ms),
+                            ),
+                            Some(Info::DirectoryInfo(info)) => (
+                                'd',
+                                info.child_count.to_string(),
+                                format_ms(info.modified_at_ms),
+                            ),
+                            None => ('?', "-".to_string(), "-".to_string()),
+                        };
+                        println!("{kind} {size:>10} {modified:19} {name}");
+                    } else {
+                        println!("{name}");
+                    }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// Renders a unix-epoch millisecond timestamp in local time; `-` when unset.
+fn format_ms(ms: u64) -> String {
+    let Ok(ms) = i64::try_from(ms) else {
+        return "-".to_string();
+    };
+    if ms == 0 {
+        return "-".to_string();
+    }
+    match jiff::Timestamp::from_millisecond(ms) {
+        Ok(ts) => ts
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => "-".to_string(),
     }
 }
