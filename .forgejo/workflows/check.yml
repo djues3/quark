@@ -1,4 +1,4 @@
-name: gitlab-ci-migration
+name: test
 
 permissions:
   contents: read
