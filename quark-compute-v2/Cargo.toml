@@ -1,0 +1,16 @@
+[package]
+name = "quark-compute-v2"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arrow = { workspace = true }
+quark-plan = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+
+
+[dev-dependencies]
+tokio = { workspace = true }

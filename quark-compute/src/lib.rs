@@ -234,6 +234,7 @@ mod tests {
             &CsvOptions {
                 has_header: false,
                 delimiter: b',',
+                has_embedded_newlines: false,
             },
         )
         .unwrap();
@@ -873,6 +874,7 @@ mod tests {
             options: CsvOptions {
                 has_header: false,
                 delimiter: b',',
+                has_embedded_newlines: false,
             },
         };
         let blocks: &[&[u8]] = &[b"/a,1,x", b"\n/b,2,y\n"];

@@ -4,6 +4,7 @@ members = [
   "quark-cli",
   "quark-client",
   "quark-compute",
+  "quark-compute-v2",
   "quark-coordinator",
   "quark-core",
   "quark-plan",
@@ -14,6 +15,7 @@ members = [
 
 [workspace.dependencies]
 anyhow = "1"
+arrow = "59"
 async-stream = "0.3.6"
 bytes = "1"
 clap = { version = "4.6.6", features = ["derive", "env"] }

@@ -15,6 +15,7 @@ pub enum SourceFormat {
 pub struct CsvOptions {
     pub has_header: bool,
     pub delimiter: u8,
+    pub has_embedded_newlines: bool,
 }
 
 impl Default for CsvOptions {
@@ -22,6 +23,7 @@ impl Default for CsvOptions {
         Self {
             has_header: true,
             delimiter: b',',
+            has_embedded_newlines: false,
         }
     }
 }

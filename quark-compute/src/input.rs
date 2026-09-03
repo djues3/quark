@@ -885,6 +885,7 @@ mod tests {
             options: CsvOptions {
                 has_header,
                 delimiter: b',',
+                has_embedded_newlines: false,
             },
         }
     }
