@@ -243,6 +243,8 @@ impl Heartbeater {
         let mut stream = client
             .download_block(proto::DownloadBlockRequest {
                 block_id: Some(block_id),
+                limit: None,
+                offset: None,
             })
             .await?
             .into_inner();

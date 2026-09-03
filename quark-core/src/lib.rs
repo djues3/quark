@@ -1,3 +1,4 @@
+pub mod block_offset;
 pub mod error;
 pub mod net;
 pub mod tracing;

@@ -212,15 +212,36 @@ impl WorkerClient {
         block_id: quark_core::proto::BlockId,
     ) -> Result<tonic::Streaming<proto::DownloadBlockResponse>> {
         debug!(?block_id, "Downloading block");
+        self.download_block_range(block_id, None, None).await
+    }
+
+    /// Download a block range from the worker.
+    ///
+    /// # Arguments
+    /// * `block_id` - Unique identifier for the block
+    /// * `offset` - Offset within the block to start downloading
+    /// * `limit` - Number of bytes to download
+    ///
+    /// # Returns
+    /// A stream of block data chunks.
+    #[instrument(skip(self))]
+    pub async fn download_block_range(
+        &mut self,
+        block_id: quark_core::proto::BlockId,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<tonic::Streaming<proto::DownloadBlockResponse>> {
+        debug!(?block_id, offset, limit, "Downloading block range");
 
         let response = self
             .inner
             .download_block(proto::DownloadBlockRequest {
                 block_id: Some(block_id),
+                limit,
+                offset,
             })
             .await?
             .into_inner();
-
         Ok(response)
     }
 }

@@ -11,6 +11,8 @@ service WorkerService {
 
 message DownloadBlockRequest {
   coordinator.BlockId block_id = 1;
+  optional uint64 offset = 2;
+  optional uint64 limit = 3;
 }
 
 message DownloadBlockResponse {
@@ -39,5 +41,5 @@ message DataChunk {
 
 message UploadBlockResponse {
   coordinator.BlockId block_id = 1;
-  uint64 size = 2; 
+  uint64 size = 2;
 }

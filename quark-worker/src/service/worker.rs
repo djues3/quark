@@ -1,4 +1,5 @@
 use async_stream::try_stream;
+use opendal::ErrorKind;
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, UploadBlockRequest, UploadBlockResponse};
@@ -12,6 +13,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use tracing::{Instrument, debug, info, info_span, instrument};
 use uuid::Uuid;
+
+const DEFAULT_CHUNK_SIZE: u64 = 1024 * 1024; // 1MB
 
 #[derive(Debug, Error)]
 enum UploadError {
@@ -96,29 +99,56 @@ impl proto::worker_service_server::WorkerService for WorkerService {
         &self,
         request: tonic::Request<proto::DownloadBlockRequest>,
     ) -> Result<tonic::Response<Self::DownloadBlockStream>, tonic::Status> {
-        let block_id = request
-            .into_inner()
+        let inner = request.into_inner();
+        let block_id = inner
             .block_id
             .ok_or_else(|| tonic::Status::invalid_argument("block_id is required"))?
             .to_uuid();
 
+        let fs = self.fs.clone();
+        let path = block_id.to_string();
+        let meta = fs.stat(&path).await.map_err(|e| match e.kind() {
+            ErrorKind::NotFound => tonic::Status::not_found("block not found"),
+            _ => tonic::Status::internal(e.to_string()),
+        })?;
+
+        let total_size = meta.content_length();
+        let start_offset = inner.offset.unwrap_or(0);
+        if start_offset > total_size {
+            return Err(tonic::Status::out_of_range(format!(
+                "start offset {start_offset} exceeds block size {total_size}"
+            )));
+        }
+
+        let end_offset = match inner.limit {
+            Some(limit) => start_offset
+                .checked_add(limit)
+                .ok_or_else(|| tonic::Status::out_of_range("offset + limit overflows u64"))?,
+            None => total_size,
+        };
+
+        if end_offset > total_size {
+            return Err(tonic::Status::out_of_range(format!(
+                "end offset {end_offset} exceeds block size {total_size}"
+            )));
+        }
+
         info!(%block_id, "Block download request");
 
-        let fs = self.fs.clone();
         let stream = try_stream! {
-            let path = block_id.to_string();
-            let meta = fs.stat(&path).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
-            let total_size = meta.content_length();
             let reader = fs.reader(&path).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
-            let mut offset = 0;
-            let chunk_size = 1024 * 1024; // 1MB
 
-            while offset < total_size {
-                let to_read = std::cmp::min(chunk_size as u64, total_size - offset);
+            let mut offset = start_offset;
+            while offset < end_offset {
+                let to_read = std::cmp::min(DEFAULT_CHUNK_SIZE, end_offset - offset);
                 let buffer = reader.read(offset..offset + to_read).await.map_err(|e| tonic::Status::internal(e.to_string()))?;
+
                 if buffer.is_empty() {
-                    break;
+                    Err(tonic::Status::data_loss(format!(
+                        "block ended unexpectedly at offset {offset}, expected {end_offset} bytes"
+                    )))?;
                 }
+
                 let bytes = buffer.to_vec();
                 let checksum = Sha256::digest(&bytes).to_vec();
                 let len = bytes.len() as u64;
