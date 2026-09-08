@@ -33,6 +33,13 @@ impl BlockReader {
         })
     }
 
+    pub fn from_coordinator_client(client: CoordinatorClient) -> Self {
+        Self {
+            coordinator: client,
+            worker_clients: HashMap::new(),
+        }
+    }
+
     /// Returns a reference to the coordinator client.
     pub fn coordinator(&self) -> &CoordinatorClient {
         &self.coordinator
