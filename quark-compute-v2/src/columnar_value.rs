@@ -13,7 +13,7 @@ use crate::error::{ComputeError, Result};
 
 /// The result of evaluating an expression.
 /// {`ColumnarValue::Scalar`] represents a single value repeated any number of times.
-/// [`ColumnarValue::Array`] represents a column of data..
+/// [`ColumnarValue::Array`] represents a column of data.
 #[derive(Clone, Debug)]
 pub enum ColumnarValue {
     Array(ArrayRef),
@@ -50,9 +50,13 @@ impl ColumnarValue {
     }
 
     pub fn into_array(self, num_rows: usize) -> ArrayRef {
+        self.try_into_array(num_rows).unwrap()
+    }
+
+    pub fn try_into_array(self, num_rows: usize) -> Result<ArrayRef> {
         match self {
-            ColumnarValue::Array(array) => array,
-            ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(num_rows).unwrap(),
+            ColumnarValue::Array(array) => Ok(array),
+            ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(num_rows),
         }
     }
 

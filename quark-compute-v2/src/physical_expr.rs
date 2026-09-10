@@ -12,8 +12,11 @@ use crate::schema::Schema;
 pub mod binary;
 pub mod cast;
 pub mod column;
+mod display;
 pub mod literal;
 pub mod unary;
+
+pub(crate) use display::fmt_identifier;
 
 #[derive(Debug, PartialEq)]
 pub enum PhysicalExpr {

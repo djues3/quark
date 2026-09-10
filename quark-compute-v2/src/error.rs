@@ -12,6 +12,10 @@ pub enum ComputeError {
     UnsupportedDataType(DataType),
     #[error("Wrong data type expected: {0}")]
     WrongDataType(&'static str),
+    #[error("Plan error: {0}")]
+    PlanError(String),
+    #[error("Internal error: {0}")]
+    InternalError(String),
 }
 
 pub type Result<T> = std::result::Result<T, ComputeError>;

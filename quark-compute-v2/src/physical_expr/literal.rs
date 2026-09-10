@@ -20,7 +20,14 @@ impl Literal {
 
 impl std::fmt::Display for Literal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#?}", self.value)
+        match &self.value {
+            ScalarValue::Null => f.write_str("NULL"),
+            ScalarValue::Boolean(Some(value)) => write!(f, "{value}"),
+            ScalarValue::Int64(Some(value)) => write!(f, "{value}"),
+            ScalarValue::Float64(Some(value)) => write!(f, "{value:?}"),
+            ScalarValue::Utf8(Some(value)) => write!(f, "{value:?}"),
+            value => write!(f, "NULL::{}", value.data_type()),
+        }
     }
 }
 

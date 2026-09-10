@@ -39,7 +39,8 @@ impl Column {
 
 impl std::fmt::Display for Column {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}@{}", self.name, self.index)
+        super::fmt_identifier(&self.name, f)?;
+        write!(f, "@{}", self.index)
     }
 }
 
