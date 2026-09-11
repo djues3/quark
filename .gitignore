@@ -4,6 +4,7 @@
 .junie
 .idea
 benches
+!/quark-compute-v2/benches/
 *.wal
 .config
 /temp
