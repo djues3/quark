@@ -41,6 +41,30 @@ pub enum ScalarValue {
     Utf8(Option<String>),
 }
 
+impl From<bool> for ScalarValue {
+    fn from(value: bool) -> Self {
+        Self::Boolean(Some(value))
+    }
+}
+
+impl From<i64> for ScalarValue {
+    fn from(value: i64) -> Self {
+        Self::Int64(Some(value))
+    }
+}
+
+impl From<f64> for ScalarValue {
+    fn from(value: f64) -> Self {
+        Self::Float64(Some(value))
+    }
+}
+
+impl From<String> for ScalarValue {
+    fn from(value: String) -> Self {
+        Self::Utf8(Some(value))
+    }
+}
+
 impl ColumnarValue {
     pub fn data_type(&self) -> DataType {
         match self {

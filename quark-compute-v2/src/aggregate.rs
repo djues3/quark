@@ -1,36 +1,39 @@
+use std::range::Range;
+
 use arrow::array::ArrayRef;
 
-use crate::columnar_value::ScalarValue;
 use crate::error::Result;
 
-pub struct SumAccumulator {
-    value: Option<f64>,
-}
-impl SumAccumulator {
-    pub fn update_batch(&mut self, _values: &ArrayRef) -> Result<()> {
-        todo!()
-    }
-    pub fn evaluate(&self) -> ScalarValue {
-        ScalarValue::Float64(self.value)
-    }
-}
+pub mod avg;
+pub mod count;
+pub mod min_max;
+pub mod sum;
 
-pub struct CountAccumulator {
-    count: usize,
-}
-impl CountAccumulator {
-    pub fn update_batch(&mut self, values: &ArrayRef) -> Result<()> {
-        self.count += values.len();
+/// Implements a single aggregate (e.g. AVG) and stores state for all groups internally.
+/// An update or merge error may leave rows partially applied.
+pub trait Accumulator: Send + Sync {
+    /// Updates the accumulator's state from [`values`]
+    /// `values`: the input of the accumulator
+    /// Every group index is strictly less than `total_groups`
+    /// `total_groups` can never decrease
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_groups: usize,
+    ) -> Result<()>;
+    /// Merges intermeditate state (output of [`Self::State`]) into this accumulator's state.
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_groups: usize,
+    ) -> Result<()>;
+    /// Returns the intermeditate aggregate state for this accumulator.
+    /// It returns one array per state field with one row per requested group
+    fn state(&self, groups: Range<usize>) -> Result<Vec<ArrayRef>>;
 
-        Ok(())
-    }
-    pub fn evaluate(&self) -> ScalarValue {
-        ScalarValue::Int64(Some(self.count as i64))
-    }
-}
-
-pub enum Accumulator {
-    Count(CountAccumulator),
-    Sum(SumAccumulator),
-    // ... one variant per AggregateFunction
+    /// Returns the final aggregate value for each group. Returns the groups in the same order as
+    /// [`state`]
+    fn evaluate(&self, groups: Range<usize>) -> Result<Vec<ArrayRef>>;
 }

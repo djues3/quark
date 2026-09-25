@@ -21,6 +21,7 @@ use quark_compute_v2::physical_expr::cast::Cast;
 use quark_compute_v2::physical_expr::column::Column;
 use quark_compute_v2::physical_expr::literal::Literal;
 use quark_compute_v2::physical_expr::{BinaryOp, PhysicalExpr};
+use rand::RngExt;
 
 fn col(name: &str, index: usize) -> Arc<PhysicalExpr> {
     Arc::new(PhysicalExpr::Column(Column::new(name, index)))
@@ -36,6 +37,21 @@ fn text_input(rows: usize) -> Partition {
     let mut text = String::with_capacity(rows * 4);
     for row in 0..rows {
         writeln!(text, "{}", row % 1000).unwrap();
+    }
+    let len = text.len();
+    Partition::new(
+        Bytes::from(text),
+        0,
+        Range { start: 0, end: len },
+        len as u64,
+    )
+}
+
+fn text_input_random(rows: usize) -> Partition {
+    let mut text = String::with_capacity(rows * 4);
+    let mut rng = rand::rng();
+    for _ in 0..rows {
+        writeln!(text, "{}", rng.random_range(0..1000)).unwrap();
     }
     let len = text.len();
     Partition::new(
@@ -117,6 +133,7 @@ fn bench_pipeline(c: &mut Criterion) {
 
     for rows in [100_000, 1_000_000] {
         let input = text_input(rows);
+        let random_input = text_input_random(rows);
         group.throughput(Throughput::Elements(rows as u64));
 
         for batch_size in [256, 2048, 8192] {
@@ -124,10 +141,17 @@ fn bench_pipeline(c: &mut Criterion) {
             // Every timed iteration reopens the source and runs the entire plan.
             let plan = pipeline(&input, batch_size).unwrap();
             assert_eq!(run_pipeline(&plan).unwrap(), rows / 2);
+            let random_plan = pipeline(&random_input, batch_size).unwrap();
 
             group.bench_with_input(
                 BenchmarkId::new(format!("{rows}_rows"), format!("{batch_size}_batch")),
                 &plan,
+                |b, plan| b.iter(|| black_box(run_pipeline(black_box(plan)).unwrap())),
+            );
+
+            group.bench_with_input(
+                BenchmarkId::new(format!("{rows}_rows_random"), format!("{batch_size}_batch")),
+                &random_plan,
                 |b, plan| b.iter(|| black_box(run_pipeline(black_box(plan)).unwrap())),
             );
         }

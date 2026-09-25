@@ -24,7 +24,7 @@ impl std::fmt::Display for Literal {
             ScalarValue::Null => f.write_str("NULL"),
             ScalarValue::Boolean(Some(value)) => write!(f, "{value}"),
             ScalarValue::Int64(Some(value)) => write!(f, "{value}"),
-            ScalarValue::Float64(Some(value)) => write!(f, "{value:?}"),
+            ScalarValue::Float64(Some(value)) => write!(f, "{value}"),
             ScalarValue::Utf8(Some(value)) => write!(f, "{value:?}"),
             value => write!(f, "NULL::{}", value.data_type()),
         }

@@ -19,3 +19,13 @@ pub enum ComputeError {
 }
 
 pub type Result<T> = std::result::Result<T, ComputeError>;
+
+/// Returns an internal error with a formatted message.
+#[macro_export]
+macro_rules! internal_err {
+    ($($arg:tt)*) => {
+        ::std::result::Result::Err($crate::error::ComputeError::InternalError(
+            ::std::format!($($arg)*),
+        ))
+    };
+}
