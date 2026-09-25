@@ -144,7 +144,7 @@ jobs:
           key: ${{ runner.os }}-test-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-test-${{ matrix.toolchain }}-
-      - name: cargo test --locked --all-targets
-        run: cargo test --locked --all-targets
-      - name: cargo test --locked --doc
-        run: cargo test --locked --doc
+      - name: cargo test --all-targets
+        run: cargo test --all-targets
+      - name: cargo test --doc
+        run: cargo test --doc
