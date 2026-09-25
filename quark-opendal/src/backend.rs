@@ -65,6 +65,8 @@ impl opendal_core::raw::Service for QuarkBackend {
 
     type Copier = ();
 
+    type Composer = ();
+
     fn info(&self) -> opendal_core::raw::ServiceInfo {
         self.core.info.clone()
     }
@@ -141,7 +143,6 @@ impl opendal_core::raw::Service for QuarkBackend {
         _from: &str,
         _to: &str,
         _args: opendal_core::raw::OpCopy,
-        _opts: opendal_core::raw::OpCopier,
     ) -> opendal_core::Result<Self::Copier> {
         todo!()
     }

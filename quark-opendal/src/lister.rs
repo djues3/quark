@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use opendal_core::{
-    EntryMode, Error, Metadata,
+    Error, Metadata, MetadataBuilder,
     raw::{Timestamp, oio},
 };
 use quark_core::proto::{self};
@@ -48,26 +48,21 @@ fn inode_to_entry(parent: &str, inode: proto::INode) -> oio::Entry {
 }
 
 pub(crate) fn inode_to_metadata(inode: &proto::INode) -> Metadata {
-    let mode = if inode.is_directory {
-        EntryMode::DIR
-    } else {
-        EntryMode::FILE
-    };
-    let mut metadata = Metadata::new(mode);
+    let mut metadata_builder = MetadataBuilder::unknown();
     match &inode.info {
         Some(proto::i_node::Info::FileInfo(info)) => {
-            metadata = metadata
-                .with_content_length(info.size_bytes)
-                .with_last_modified(
-                    Timestamp::from_millisecond(info.modified_at_ms as i64).unwrap_or_default(),
-                );
-        }
-        Some(proto::i_node::Info::DirectoryInfo(info)) => {
-            metadata = metadata.with_last_modified(
+            metadata_builder.set_file(info.size_bytes).last_modified(
                 Timestamp::from_millisecond(info.modified_at_ms as i64).unwrap_or_default(),
             );
         }
-        None => {}
+        Some(proto::i_node::Info::DirectoryInfo(info)) => {
+            metadata_builder.last_modified(
+                Timestamp::from_millisecond(info.modified_at_ms as i64).unwrap_or_default(),
+            );
+        }
+        None => {
+            todo!("")
+        }
     }
-    metadata
+    metadata_builder.build()
 }

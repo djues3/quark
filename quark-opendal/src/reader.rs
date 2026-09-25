@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use opendal_core::{
-    Buffer, BytesRange, EntryMode, Error, ErrorKind, Metadata,
+    Buffer, BytesRange, Error, ErrorKind, Metadata, MetadataBuilder,
     raw::{RpRead, oio},
 };
 use quark_client::ClientError;
@@ -95,7 +95,7 @@ fn resolve_range(range: BytesRange, content_length: u64) -> opendal_core::Result
 }
 
 fn file_metadata(content_length: u64) -> Metadata {
-    Metadata::new(EntryMode::FILE).with_content_length(content_length)
+    MetadataBuilder::file(content_length).build()
 }
 
 fn read_error(error: QuarkError) -> Error {
