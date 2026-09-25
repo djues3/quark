@@ -144,9 +144,6 @@ jobs:
           key: ${{ runner.os }}-test-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-test-${{ matrix.toolchain }}-
-      - name: cargo generate-lockfile
-        if: hashFiles('Cargo.lock') == ''
-        run: cargo generate-lockfile
       - name: cargo test --locked --all-targets
         run: cargo test --locked --all-targets
       - name: cargo test --locked --doc
