@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-opendal-core = { version = "0.58" }
+opendal-core = { version = "0.59" }
 quark-client = { workspace = true }
 quark-core = { workspace = true }
 serde = { workspace = true }
