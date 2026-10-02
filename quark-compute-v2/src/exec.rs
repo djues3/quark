@@ -5,10 +5,12 @@ use arrow::array::RecordBatch;
 
 use crate::Result;
 use crate::exec::{
-    filter::FilterExec, limit::LimitExec, projection::ProjectionExec, source::SourceExec,
+    aggregate::HashAggregateExec, filter::FilterExec, limit::LimitExec, projection::ProjectionExec,
+    source::SourceExec,
 };
 use crate::schema::Schema;
 
+pub mod aggregate;
 pub mod filter;
 pub mod limit;
 pub mod projection;
@@ -44,7 +46,7 @@ pub enum ExecNode {
     Filter(FilterExec),
     Project(ProjectionExec),
     Limit(LimitExec),
-    Aggregate,
+    Aggregate(HashAggregateExec),
 }
 
 impl ExecutionPlan for ExecNode {
@@ -54,7 +56,7 @@ impl ExecutionPlan for ExecNode {
             Self::Filter(exec) => exec.children(),
             Self::Project(exec) => exec.children(),
             Self::Limit(exec) => exec.children(),
-            Self::Aggregate => &[],
+            Self::Aggregate(exec) => exec.children(),
         }
     }
 
@@ -64,7 +66,7 @@ impl ExecutionPlan for ExecNode {
             Self::Filter(exec) => exec.fmt_node(f),
             Self::Project(exec) => exec.fmt_node(f),
             Self::Limit(exec) => exec.fmt_node(f),
-            Self::Aggregate => f.write_str("AggregateExec: not implemented"),
+            Self::Aggregate(exec) => exec.fmt_node(f),
         }
     }
 
@@ -74,7 +76,7 @@ impl ExecutionPlan for ExecNode {
             ExecNode::Filter(exec) => exec.schema(),
             ExecNode::Project(exec) => exec.schema(),
             ExecNode::Limit(exec) => exec.schema(),
-            ExecNode::Aggregate => todo!(),
+            ExecNode::Aggregate(exec) => exec.schema(),
         }
     }
 
@@ -84,7 +86,7 @@ impl ExecutionPlan for ExecNode {
             ExecNode::Filter(filter_exec) => filter_exec.execute(),
             ExecNode::Project(projection_exec) => projection_exec.execute(),
             ExecNode::Limit(limit_exec) => limit_exec.execute(),
-            ExecNode::Aggregate => todo!(),
+            ExecNode::Aggregate(exec) => exec.execute(),
         }
     }
 }

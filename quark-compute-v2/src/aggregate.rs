@@ -6,7 +6,9 @@ use crate::error::Result;
 
 pub mod avg;
 pub mod count;
+pub mod group_table;
 pub mod min_max;
+pub mod physical;
 pub mod sum;
 
 /// Implements a single aggregate (e.g. AVG) and stores state for all groups internally.

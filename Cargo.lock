@@ -2255,9 +2255,11 @@ name = "quark-compute-v2"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "arrow-row",
  "arrow-select",
  "bytes",
  "criterion",
+ "indexmap",
  "quark-plan",
  "rand 0.10.3",
  "serde",
