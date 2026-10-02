@@ -3,6 +3,7 @@ pub mod columnar_value;
 pub mod error;
 pub mod exec;
 pub mod input;
+pub mod ipc;
 pub mod physical;
 pub mod physical_expr;
 pub mod schema;
