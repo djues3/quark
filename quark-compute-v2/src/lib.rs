@@ -4,9 +4,11 @@ pub mod error;
 pub mod exec;
 pub mod input;
 pub mod ipc;
+pub mod output;
 pub mod physical;
 pub mod physical_expr;
 pub mod schema;
 pub mod shuffle;
+pub mod task;
 
 pub use error::Result;

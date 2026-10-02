@@ -7,6 +7,7 @@ use crate::schema::Schema;
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 
+pub mod concat;
 pub mod text;
 
 /// Prepares byte partitions of a record-oriented format for decoding.

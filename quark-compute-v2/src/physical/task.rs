@@ -83,26 +83,8 @@ pub fn lower_task(
                 TaskOutput::Shuffle(shuffle.clone()),
             )
         }
-        (
-            PhysicalTaskKind::FinalAggregate {
-                aggregate_input_schema,
-                group_exprs,
-                aggr_exprs,
-                sink,
-                ..
-            },
-            TaskInput::PartialStates(source),
-        ) => {
-            let schema = crate::schema::to_arrow_schema(aggregate_input_schema);
-            let (groups, aggregates) = resolve_aggregates(group_exprs, aggr_exprs, &schema)?;
-            let fields = groups
-                .iter()
-                .map(|(expr, name)| Ok(Field::new(name, expr.data_type(&schema)?, true)))
-                .collect::<Result<Vec<_>>>()?;
-            let layout = Arc::new(AggregateStateLayout::new(fields, aggregates));
-            let input = Arc::new(SourceExec::new(source));
-            let exec = HashAggregateExec::try_new_final(layout, input, batch_size)?;
-            (ExecNode::Aggregate(exec), TaskOutput::Sink(sink.clone()))
+        (PhysicalTaskKind::FinalAggregate { .. }, TaskInput::PartialStates(source)) => {
+            return lower_final_task(task, |_| Ok(source), batch_size);
         }
         _ => {
             return Err(plan_error(
@@ -111,6 +93,41 @@ pub fn lower_task(
         }
     };
     Ok(ExecutionTask { root, output })
+}
+
+/// Resolves the layout once, then supplies its schema to the local input driver.
+pub(crate) fn lower_final_task(
+    task: &PhysicalTaskPlan,
+    input: impl FnOnce(Schema) -> Result<Box<dyn BatchSource>>,
+    batch_size: usize,
+) -> Result<ExecutionTask> {
+    if batch_size == 0 {
+        return Err(plan_error("Batch size must be nonzero"));
+    }
+    let PhysicalTaskKind::FinalAggregate {
+        aggregate_input_schema,
+        group_exprs,
+        aggr_exprs,
+        sink,
+        ..
+    } = &task.kind
+    else {
+        return Err(plan_error("Expected a FinalAggregate task"));
+    };
+    let schema = crate::schema::to_arrow_schema(aggregate_input_schema);
+    let (groups, aggregates) = resolve_aggregates(group_exprs, aggr_exprs, &schema)?;
+    let fields = groups
+        .iter()
+        .map(|(expr, name)| Ok(Field::new(name, expr.data_type(&schema)?, true)))
+        .collect::<Result<Vec<_>>>()?;
+    let layout = Arc::new(AggregateStateLayout::new(fields, aggregates));
+    let source = input(layout.schema())?;
+    let exec =
+        HashAggregateExec::try_new_final(layout, Arc::new(SourceExec::new(source)), batch_size)?;
+    Ok(ExecutionTask {
+        root: ExecNode::Aggregate(exec),
+        output: TaskOutput::Sink(sink.clone()),
+    })
 }
 
 type NamedExpr = (Arc<PhysicalExpr>, String);
