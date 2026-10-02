@@ -437,12 +437,15 @@ mod tests {
             .submit_job(
                 Vec::new(),
                 job_plan(LogicalPlan::Aggregate {
-                    input: Box::new(LogicalPlan::Csv {
-                        path: source_path,
-                        schema: schema(),
-                        options: CsvOptions::default(),
+                    input: Box::new(LogicalPlan::Project {
+                        input: Box::new(LogicalPlan::Csv {
+                            path: source_path,
+                            schema: schema(),
+                            options: CsvOptions::default(),
+                        }),
+                        exprs: vec![col("path").alias("renamed_path")],
                     }),
-                    group_exprs: vec![col("path")],
+                    group_exprs: vec![col("renamed_path")],
                     aggr_exprs: vec![quark_plan::count().alias("requests")],
                 }),
                 &fs,
@@ -487,10 +490,22 @@ mod tests {
         );
         let final_plan = decode_physical_task_plan(&pending_commands[1].execution_plan).unwrap();
         assert_eq!(final_plan.stage_id, 1);
-        assert!(matches!(
-            final_plan.kind,
-            PhysicalTaskKind::FinalAggregate { .. }
-        ));
+        let PhysicalTaskKind::FinalAggregate {
+            aggregate_input_schema,
+            ..
+        } = final_plan.kind
+        else {
+            panic!("expected Final task");
+        };
+        assert_eq!(
+            aggregate_input_schema,
+            quark_plan::Schema::new([quark_plan::Field::new(
+                "renamed_path",
+                quark_plan::DataType::Utf8,
+                true
+            ),])
+            .unwrap()
+        );
     }
 
     #[tokio::test]

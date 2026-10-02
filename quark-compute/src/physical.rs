@@ -38,6 +38,7 @@ pub fn execute_physical_task(
             aggr_exprs,
             inputs: _,
             sink,
+            ..
         } => {
             let rows = final_aggregate(&input.shuffle_inputs, &group_exprs, &aggr_exprs)?;
             scan_write_output(&sink, task.stage_id, task.task_id, rows)

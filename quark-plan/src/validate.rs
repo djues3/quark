@@ -4,6 +4,8 @@ use crate::{
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error("unsupported scan plan: {0}")]
+    UnsupportedScan(String),
     #[error("duplicate field `{0}`")]
     DuplicateField(String),
 
@@ -31,6 +33,31 @@ pub enum PlanError {
 }
 
 pub type Result<T> = std::result::Result<T, PlanError>;
+
+/// Infers the schema before a task's aggregate boundary, without opening sources.
+pub fn scan_schema(plan: &crate::LogicalPlan) -> Result<Schema> {
+    use crate::LogicalPlan;
+    match plan {
+        LogicalPlan::Lines { input } if matches!(input.as_ref(), LogicalPlan::TextFile { .. }) => {
+            Ok(line_schema())
+        }
+        LogicalPlan::Csv { schema, .. } | LogicalPlan::JsonLines { schema, .. } => {
+            Schema::new(schema.fields.clone())
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            let schema = scan_schema(input)?;
+            validate_predicate(&schema, predicate)?;
+            Ok(schema)
+        }
+        LogicalPlan::Project { input, exprs } => project_schema(&scan_schema(input)?, exprs),
+        LogicalPlan::WithColumn { input, name, expr } => {
+            with_column_schema(&scan_schema(input)?, name, expr)
+        }
+        _ => Err(PlanError::UnsupportedScan(
+            "expected a decoded source and scan transforms".into(),
+        )),
+    }
+}
 
 #[must_use]
 pub fn line_schema() -> Schema {

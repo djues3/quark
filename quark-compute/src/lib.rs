@@ -484,6 +484,12 @@ mod tests {
             stage_id: 1,
             task_id: "final-0".to_string(),
             kind: PhysicalTaskKind::FinalAggregate {
+                aggregate_input_schema: quark_plan::Schema::new([
+                    quark_plan::Field::new("region", quark_plan::DataType::Utf8, true),
+                    quark_plan::Field::new("active", quark_plan::DataType::Boolean, true),
+                    quark_plan::Field::new("status", quark_plan::DataType::Int64, true),
+                ])
+                .unwrap(),
                 group_exprs: vec![col("region")],
                 aggr_exprs: vec![
                     count().alias("requests"),

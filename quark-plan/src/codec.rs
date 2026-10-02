@@ -1,7 +1,7 @@
 use crate::{JobPlan, PhysicalTaskPlan};
 use serde::{Deserialize, Serialize};
 
-pub const PLAN_CODEC_VERSION: u16 = 1;
+pub const PLAN_CODEC_VERSION: u16 = 2;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct PlanEnvelope<T> {
@@ -25,14 +25,7 @@ pub fn encode_plan(plan: &JobPlan) -> Result<Vec<u8>, CodecError> {
 }
 
 pub fn decode_plan(bytes: &[u8]) -> Result<JobPlan, CodecError> {
-    let envelope: PlanEnvelope<JobPlan> =
-        serde_json::from_slice(bytes).map_err(|_| CodecError::Deserialize)?;
-
-    if envelope.version != PLAN_CODEC_VERSION {
-        return Err(CodecError::UnsupportedVersion(envelope.version));
-    }
-
-    Ok(envelope.payload)
+    decode_envelope(bytes)
 }
 
 pub fn encode_physical_task_plan(plan: &PhysicalTaskPlan) -> Result<Vec<u8>, CodecError> {
@@ -41,14 +34,18 @@ pub fn encode_physical_task_plan(plan: &PhysicalTaskPlan) -> Result<Vec<u8>, Cod
 }
 
 pub fn decode_physical_task_plan(bytes: &[u8]) -> Result<PhysicalTaskPlan, CodecError> {
-    let envelope: PlanEnvelope<PhysicalTaskPlan> =
+    decode_envelope(bytes)
+}
+
+fn decode_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CodecError> {
+    let envelope: PlanEnvelope<serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|_| CodecError::Deserialize)?;
 
     if envelope.version != PLAN_CODEC_VERSION {
         return Err(CodecError::UnsupportedVersion(envelope.version));
     }
 
-    Ok(envelope.payload)
+    serde_json::from_value(envelope.payload).map_err(|_| CodecError::Deserialize)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -69,6 +66,53 @@ mod tests {
     use crate::{
         LogicalPlan, OutputFormat, PhysicalTaskKind, Sink, SourcePartition, col, line_schema, lit,
     };
+
+    #[test]
+    fn final_schema_round_trip_and_version_checked_before_payload() {
+        let task = PhysicalTaskPlan {
+            job_id: "job".into(),
+            stage_id: 1,
+            task_id: "final".into(),
+            kind: crate::PhysicalTaskKind::FinalAggregate {
+                aggregate_input_schema: crate::Schema::new([crate::Field::new(
+                    "x",
+                    crate::DataType::Int64,
+                    true,
+                )])
+                .unwrap(),
+                group_exprs: vec![],
+                aggr_exprs: vec![crate::avg(crate::col("x")).alias("avg")],
+                inputs: vec![],
+                sink: Sink::Save {
+                    path: "unused".into(),
+                    format: OutputFormat::JsonLines,
+                },
+            },
+        };
+        let bytes = encode_physical_task_plan(&task).unwrap();
+        assert_eq!(decode_physical_task_plan(&bytes).unwrap(), task);
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["payload"]["kind"]["FinalAggregate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aggregate_input_schema");
+        assert_eq!(
+            decode_physical_task_plan(&serde_json::to_vec(&json).unwrap()),
+            Err(CodecError::Deserialize)
+        );
+        for version in [1, 99] {
+            json["version"] = version.into();
+            let bytes = serde_json::to_vec(&json).unwrap();
+            assert_eq!(
+                decode_physical_task_plan(&bytes),
+                Err(CodecError::UnsupportedVersion(version))
+            );
+            assert_eq!(
+                decode_plan(&bytes),
+                Err(CodecError::UnsupportedVersion(version))
+            );
+        }
+    }
 
     #[test]
     fn job_plan_round_trips_through_versioned_envelope() {

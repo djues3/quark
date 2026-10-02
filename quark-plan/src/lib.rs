@@ -19,6 +19,6 @@ pub use physical::{
 };
 pub use schema::{DataType, Field, Schema};
 pub use validate::{
-    PlanError, Result, aggregate_schema, infer_expr_type, line_schema, project_schema,
+    PlanError, Result, aggregate_schema, infer_expr_type, line_schema, project_schema, scan_schema,
     validate_predicate, with_column_schema,
 };

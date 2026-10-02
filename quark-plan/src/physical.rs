@@ -25,6 +25,8 @@ pub enum PhysicalTaskKind {
         shuffle: ShuffleSpec,
     },
     FinalAggregate {
+        /// Schema immediately before Partial aggregation (after scan transforms).
+        aggregate_input_schema: crate::Schema,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<AggregateExpr>,
         inputs: Vec<ShuffleInput>,

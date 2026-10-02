@@ -202,6 +202,8 @@ fn plan_aggregate_tasks(
     cluster: &Registry,
 ) -> Result<PreparedJob, AnalysisError> {
     let mut tasks = Vec::with_capacity(source_blocks.len() + DEFAULT_SHUFFLE_PARTITIONS as usize);
+    let aggregate_input_schema = quark_plan::scan_schema(input)
+        .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
     let mut partial_task_ids = Vec::with_capacity(source_blocks.len());
     let block_count = source_blocks.len();
     let shuffle = ShuffleSpec {
@@ -272,6 +274,7 @@ fn plan_aggregate_tasks(
             stage_id: 1,
             task_id: task_id.clone(),
             kind: PhysicalTaskKind::FinalAggregate {
+                aggregate_input_schema: aggregate_input_schema.clone(),
                 group_exprs: group_exprs.to_vec(),
                 aggr_exprs: aggr_exprs.to_vec(),
                 inputs: Vec::new(),
