@@ -50,7 +50,7 @@ opentelemetry_sdk = "0.33.0"
 petname = "3.2.0"
 prost = "0.14"
 quark-client = { version = "0.1.0", path = "quark-client" }
-quark-compute = { version = "0.1.0", path = "quark-compute" }
+quark-compute-v2 = { version = "0.1.0", path = "quark-compute-v2" }
 quark-coordinator = { version = "0.1.0", path = "quark-coordinator" }
 quark-core = { version = "0.1.0", path = "quark-core" }
 quark-plan = { version = "0.1.0", path = "quark-plan" }

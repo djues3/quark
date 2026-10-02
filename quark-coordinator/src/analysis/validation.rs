@@ -14,9 +14,10 @@ pub(super) fn validate_supported_plan(plan: &JobPlan) -> Result<(), AnalysisErro
 
 fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisError> {
     match plan {
-        LogicalPlan::TextFile { .. } | LogicalPlan::Csv { .. } | LogicalPlan::JsonLines { .. } => {
-            Ok(())
-        }
+        LogicalPlan::TextFile { .. } => Ok(()),
+        LogicalPlan::Csv { .. } | LogicalPlan::JsonLines { .. } => Err(AnalysisError::UnsupportedSource(
+            "Batch workers currently support text inputs only; JSONL/CSV readers are not implemented".into(),
+        )),
         LogicalPlan::Lines { input } => match input.as_ref() {
             LogicalPlan::TextFile { .. } => Ok(()),
             _ => Err(AnalysisError::InvalidPlan(
@@ -29,7 +30,20 @@ fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisErr
         LogicalPlan::Aggregate {
             input, aggr_exprs, ..
         } => {
+            let schema = quark_plan::scan_schema(input).map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
             for aggr_expr in aggr_exprs {
+                if aggr_expr.function == AggregateFunction::Count {
+                    if aggr_expr.args.len() > 1 {
+                        return Err(AnalysisError::InvalidPlan("COUNT expects zero or one argument".into()));
+                    }
+                    for arg in &aggr_expr.args {
+                        quark_plan::infer_expr_type(&schema, arg).map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+                    }
+                }
+                if matches!(aggr_expr.function, AggregateFunction::Min | AggregateFunction::Max)
+                    && aggr_expr.args.iter().any(|arg| quark_plan::infer_expr_type(&schema, arg) == Ok(quark_plan::DataType::Boolean)) {
+                    return Err(AnalysisError::InvalidPlan("Boolean MIN/MAX is not supported by batch aggregation".into()));
+                }
                 if aggr_expr.function == AggregateFunction::Median {
                     return Err(AnalysisError::InvalidPlan(
                         "Median aggregation is not supported by Plan 4 hash aggregation"

@@ -1,0 +1,155 @@
+//! Independent scan acquisition. Nominal block bytes remain local; only the
+//! preceding byte and necessary suffix ranges are downloaded from the file.
+use super::{execution::run_blocking, storage};
+use anyhow::{Context, ensure};
+use bytes::Bytes;
+use opendal::Operator;
+use quark_compute_v2::{
+    exec::source::BatchSource,
+    input::{FormatFramer, Framing, Partition, text::TextFormat},
+};
+use quark_plan::{LogicalPlan, ShuffleInput, SourcePartition};
+use std::{num::NonZero, sync::Arc};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const EXTENSION_SIZE: u64 = 64 * 1024;
+
+fn text_source(plan: &LogicalPlan) -> anyhow::Result<()> {
+    match plan {
+        LogicalPlan::TextFile { .. } => Ok(()),
+        LogicalPlan::Lines { input }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::WithColumn { input, .. } => text_source(input),
+        _ => anyhow::bail!("Batch workers currently support text inputs only"),
+    }
+}
+
+pub(super) async fn scan(
+    fs: &Operator,
+    addr: &str,
+    worker: u64,
+    logical: &LogicalPlan,
+    source: &SourcePartition,
+    permits: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<Box<dyn BatchSource>> {
+    text_source(logical)?;
+    let mut reader = storage::reader(addr, worker).await?;
+    // Upload completion can precede the heartbeat publishing finalized sizes.
+    // Zero sizes cannot define file offsets; wait boundedly, without a compute
+    // permit, instead of treating provisional registry metadata as EOF.
+    let mut coordinator = reader.coordinator().clone();
+    let mut metadata = coordinator.get_file_blocks(&source.source_path).await?;
+    for _ in 0..50 {
+        if metadata.blocks.iter().all(|block| block.size > 0) {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("Task cancelled while awaiting block sizes"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        metadata = coordinator.get_file_blocks(&source.source_path).await?;
+    }
+    ensure!(
+        metadata.blocks.iter().all(|block| block.size > 0),
+        "Finalized source block sizes were not published"
+    );
+    let index = source.partition_index as usize;
+    let block = metadata
+        .blocks
+        .get(index)
+        .context("Source partition no longer exists")?;
+    let block_id = Uuid::parse_str(&source.block_id)?;
+    ensure!(
+        block.block_id == Some(quark_core::proto::BlockId::from_uuid(block_id)),
+        "Source block changed after planning"
+    );
+    let start = metadata.blocks[..index]
+        .iter()
+        .try_fold(0u64, |offset, b| {
+            offset.checked_add(b.size).context("File offset overflow")
+        })?;
+    let file_size = metadata.blocks.iter().try_fold(0u64, |offset, b| {
+        offset.checked_add(b.size).context("File size overflow")
+    })?;
+    let end = start
+        .checked_add(block.size)
+        .context("Partition end overflow")?;
+    let prefix = u64::from(start > 0);
+    let data_start = start - prefix;
+    let mut bytes = if prefix > 0 {
+        reader
+            .read_range_to_bytes(&source.source_path, data_start..start)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let local = fs
+        .read(&block_id.to_string())
+        .await
+        .context("Failed to read local analysis block")?
+        .to_vec();
+    ensure!(
+        local.len() as u64 == block.size,
+        "Local analysis block size differs from file metadata"
+    );
+    bytes.extend(local);
+    let nominal_start = prefix as usize;
+    let nominal_end = bytes.len();
+    let mut read_end = end;
+    loop {
+        ensure!(
+            !cancel.is_cancelled(),
+            "Task cancelled during scan acquisition"
+        );
+        let partition = Partition::new(
+            Bytes::from(bytes),
+            data_start,
+            std::range::Range {
+                start: nominal_start,
+                end: nominal_end,
+            },
+            file_size,
+        );
+        let retry = partition.clone();
+        let framed = run_blocking(permits, cancel, move || {
+            Ok(TextFormat::new(NonZero::new(2048).unwrap()).frame(&partition)?)
+        })
+        .await?;
+        match framed {
+            Framing::Complete(source) => return Ok(source),
+            Framing::NeedsMoreData(_) => {
+                ensure!(read_end < file_size, "Framer requested data beyond EOF");
+                let next_end = read_end.saturating_add(EXTENSION_SIZE).min(file_size);
+                let suffix = reader
+                    .read_range_to_bytes(&source.source_path, read_end..next_end)
+                    .await?;
+                bytes = retry.data().to_vec();
+                bytes.extend(suffix);
+                read_end = next_end;
+            }
+        }
+    }
+}
+
+pub(super) async fn shuffle(
+    addr: &str,
+    worker: u64,
+    inputs: &[ShuffleInput],
+) -> anyhow::Result<Vec<Bytes>> {
+    let mut reader = storage::reader(addr, worker).await?;
+    let mut artifacts = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let bytes = reader.read_to_bytes(&input.path).await?;
+        ensure!(
+            bytes.len() as u64 == input.size_bytes,
+            "Shuffle artifact {} has incorrect size",
+            input.path
+        );
+        artifacts.push(Bytes::from(bytes));
+    }
+    Ok(artifacts)
+}

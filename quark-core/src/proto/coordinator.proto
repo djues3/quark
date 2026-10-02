@@ -299,17 +299,7 @@ message TaskResult {
   bytes result_data = 2;
   uint64 result_size_bytes = 3;
   repeated ShuffleArtifact shuffle_artifacts = 4;
-  optional TailArtifact tail_artifact = 5;
-  map<string, uint32> csv_column_map = 6;
-  // Width (column count) of the CSV header the column map was resolved from,
-  // so every later block validates records against the original header. 0
-  // when there is no header.
-  uint32 csv_header_width = 7;
-}
-
-message TailArtifact {
-  string path = 1;
-  uint64 size_bytes = 2;
+  reserved 5, 6, 7; // retired head/tail reconstruction protocol
 }
 
 message ShuffleArtifact {
@@ -317,30 +307,19 @@ message ShuffleArtifact {
   uint32 partition_index = 2;
   string path = 3;
   uint64 size_bytes = 4;
-}
-
-// Head context pushed from a chained task (k-1) to the successor (k): the
-// predecessor's tail artifact plus the CSV name->index column map resolved by
-// the block that consumed the header.
-message HeadContext {
-  string task_id = 1;
-  string tail_path = 2;
-  uint64 tail_size_bytes = 3;
-  map<string, uint32> csv_column_map = 4;
-  // Width (column count) of the CSV header the column map was resolved from;
-  // 0 when there is no header.
-  uint32 csv_header_width = 5;
+  string format = 5; // "arrow-ipc" for batch shuffle streams
+  uint64 row_count = 6;
 }
 
 message CoordinatorToWorker {
+  reserved 5;
   oneof message {
     ExecuteTaskCommand execute_task = 1;
     ReplicateBlockCommand replicate_block = 2;
     DeleteBlockCommand delete_block = 3;
     RequestFullReportCommand request_full_report = 4;
-    HeadContext head_context = 5;
     // Cancels a task that was dispatched but must not be allowed to complete,
-    // for example a chain successor whose predecessor failed.
+    // for example after another task in the job failed.
     TaskCancelledCommand task_cancelled = 6;
   }
 }

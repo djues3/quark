@@ -40,9 +40,6 @@ impl AnalysisJobManager {
             )));
         };
 
-        if source_blocks.len() > 1 {
-            ensure_job_directories(fs, job_id, &["tails"]).await?;
-        }
         if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
             ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
         }
@@ -167,11 +164,6 @@ fn plan_scan_write_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
-            tail_artifact: None,
-            csv_column_map: std::collections::HashMap::new(),
-            csv_header_width: 0,
-            head_context: None,
-            head_context_delivered: false,
             started_at: None,
             error: None,
             result_size_bytes: 0,
@@ -253,11 +245,6 @@ fn plan_aggregate_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
-            tail_artifact: None,
-            csv_column_map: std::collections::HashMap::new(),
-            csv_header_width: 0,
-            head_context: None,
-            head_context_delivered: false,
             started_at: None,
             error: None,
             result_size_bytes: 0,
@@ -265,8 +252,14 @@ fn plan_aggregate_tasks(
     }
 
     let reduce_workers = select_reduce_workers(cluster)?;
-    let mut final_task_ids = Vec::with_capacity(DEFAULT_SHUFFLE_PARTITIONS as usize);
-    for partition_index in 0..DEFAULT_SHUFFLE_PARTITIONS {
+    // Global aggregation has exactly one owning reducer, including empty input.
+    let final_partition_count = if group_exprs.is_empty() {
+        1
+    } else {
+        DEFAULT_SHUFFLE_PARTITIONS
+    };
+    let mut final_task_ids = Vec::with_capacity(final_partition_count as usize);
+    for partition_index in 0..final_partition_count {
         let reduce_worker = reduce_workers[partition_index as usize % reduce_workers.len()];
         let task_id = stage_task_id(job_id, 1, partition_index);
         let physical_plan = PhysicalTaskPlan {
@@ -303,11 +296,6 @@ fn plan_aggregate_tasks(
             queued: false,
             command,
             shuffle_artifacts: Vec::new(),
-            tail_artifact: None,
-            csv_column_map: std::collections::HashMap::new(),
-            csv_header_width: 0,
-            head_context: None,
-            head_context_delivered: false,
             started_at: None,
             error: None,
             result_size_bytes: 0,

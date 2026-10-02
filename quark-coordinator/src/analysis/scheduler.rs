@@ -10,7 +10,7 @@ use tonic::Status;
 
 use crate::WorkerId;
 
-use super::{AnalysisJobManager, StageState, TaskKind, stage_task_id};
+use super::{AnalysisJobManager, StageState};
 
 impl AnalysisJobManager {
     pub async fn register_worker_stream(
@@ -19,7 +19,7 @@ impl AnalysisJobManager {
         sender: mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>,
     ) {
         self.command_senders.insert(worker_id, sender);
-        // Flush any commands and head contexts queued while the worker was
+        // Flush any commands queued while the worker was
         // disconnected, so nothing is lost across reconnects.
         self.flush_worker_messages(worker_id).await;
     }
@@ -95,26 +95,17 @@ impl AnalysisJobManager {
                     size_bytes: artifact.size_bytes,
                 })
                 .collect();
-            task.tail_artifact = result
-                .tail_artifact
-                .map(|artifact| (artifact.path, artifact.size_bytes));
-            task.csv_column_map = result.csv_column_map;
-            task.csv_header_width = result.csv_header_width;
             task.job_id.clone()
         } else {
             return;
         };
 
         self.enqueue_ready_stages(&job_id).await;
-        self.push_successor_head_context(&job_id, &result.task_id)
-            .await;
         self.refresh_job_status(&job_id);
     }
 
     /// Marks every still-incomplete task of a failed task's job as failed and
-    /// cancels on their workers the tasks that were already dispatched, so a
-    /// chain successor waiting on a head context is released instead of
-    /// hanging forever.
+    /// cancels on their workers the tasks that were already dispatched.
     pub(super) async fn fail_dependent_tasks(&self, job_id: &str, failed_task_id: &str) {
         let dependents: Vec<(String, Option<WorkerId>, bool)> = self
             .tasks
@@ -130,7 +121,7 @@ impl AnalysisJobManager {
         if dependents.is_empty() {
             return;
         }
-        let error = format!("predecessor task {failed_task_id} failed");
+        let error = format!("task {failed_task_id} failed");
         for (task_id, worker_id, queued) in dependents {
             if let Some(mut task) = self.tasks.get_mut(&task_id) {
                 task.status = proto::AnalysisTaskStatus::Failed;
@@ -153,77 +144,6 @@ impl AnalysisJobManager {
                         task_id: task_id.to_string(),
                     },
                 )),
-            });
-        self.flush_worker_messages(worker_id).await;
-    }
-
-    /// Delivers the head context of a succeeded stage-0 task to its successor.
-    ///
-    /// The context is stored on the successor task (durable in-memory) and
-    /// queued against the successor's worker, so it survives the worker being
-    /// disconnected and is delivered (exactly once) as soon as the worker's
-    /// stream is available -- never silently dropped.
-    pub(super) async fn push_successor_head_context(&self, job_id: &str, predecessor_id: &str) {
-        // Compute the context and successor assignment into owned data,
-        // dropping every task-map guard before awaiting any send.
-        let (successor_id, context, worker_id) = {
-            let Some(predecessor) = self.tasks.get(predecessor_id) else {
-                return;
-            };
-            if predecessor.stage_id != 0
-                || !matches!(
-                    predecessor.kind,
-                    TaskKind::ScanWrite | TaskKind::PartialAggregate
-                )
-            {
-                return;
-            }
-            let successor_id = stage_task_id(
-                job_id,
-                predecessor.stage_id,
-                predecessor.partition_index + 1,
-            );
-            let (tail_path, tail_size_bytes) = match &predecessor.tail_artifact {
-                Some((path, size)) => (path.clone(), *size),
-                None => (String::new(), 0),
-            };
-            let context = proto::HeadContext {
-                task_id: successor_id.clone(),
-                tail_path,
-                tail_size_bytes,
-                csv_column_map: predecessor.csv_column_map.clone(),
-                csv_header_width: predecessor.csv_header_width,
-            };
-            let worker_id = self
-                .tasks
-                .get(&successor_id)
-                .and_then(|successor| successor.assigned_worker);
-            (successor_id, context, worker_id)
-        };
-
-        // Store the context on the successor before attempting delivery. If it
-        // was already delivered (a duplicate result report), do not re-queue.
-        let already_delivered = {
-            let Some(mut successor) = self.tasks.get_mut(&successor_id) else {
-                return;
-            };
-            let already_delivered = successor.head_context_delivered;
-            successor.head_context = Some(context.clone());
-            successor.head_context_delivered = false;
-            already_delivered
-        };
-        if already_delivered {
-            return;
-        }
-
-        let Some(worker_id) = worker_id else {
-            return;
-        };
-        self.pending_messages
-            .entry(worker_id)
-            .or_default()
-            .push_back(proto::CoordinatorToWorker {
-                message: Some(proto::coordinator_to_worker::Message::HeadContext(context)),
             });
         self.flush_worker_messages(worker_id).await;
     }
@@ -359,7 +279,6 @@ impl AnalysisJobManager {
                 self.unregister_worker_stream(worker_id, &sender);
                 break;
             }
-            self.note_message_sent(&original);
         }
 
         if !unsent.is_empty() {
@@ -367,15 +286,6 @@ impl AnalysisJobManager {
             while let Some(message) = unsent.pop_back() {
                 queue.push_front(message);
             }
-        }
-    }
-
-    /// Records delivery side effects after a message is sent successfully.
-    fn note_message_sent(&self, message: &proto::CoordinatorToWorker) {
-        if let Some(proto::coordinator_to_worker::Message::HeadContext(context)) = &message.message
-            && let Some(mut task) = self.tasks.get_mut(&context.task_id)
-        {
-            task.head_context_delivered = true;
         }
     }
 

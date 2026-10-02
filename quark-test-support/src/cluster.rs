@@ -247,27 +247,20 @@ pub async fn spawn_analysis_worker_with_compute_threads(
     storage_dir: &Path,
     compute_threads: usize,
 ) -> anyhow::Result<Node> {
-    let server = spawn_worker_server(storage_dir).await?;
-    let (id, name) = register_worker(coordinator, &server.addr).await?;
+    let node =
+        spawn_worker_with_heartbeat(coordinator, storage_dir, Duration::from_millis(50)).await?;
     let channel = net::connect_grpc(coordinator.uri.clone()).await?;
     let daemon = AnalysisDaemon::new(
-        id,
+        node.id,
         channel,
-        server.operator.clone(),
+        node.operator.clone(),
         coordinator.uri.clone(),
         compute_threads,
     );
     tokio::spawn(async move {
         let _ = WorkerDaemon::run(daemon, CancellationToken::new()).await;
     });
-    Ok(Node {
-        id,
-        name,
-        addr: server.addr,
-        storage_dir: server.storage_dir,
-        operator: server.operator,
-        update_tx: server.update_tx,
-    })
+    Ok(node)
 }
 
 impl Cluster {

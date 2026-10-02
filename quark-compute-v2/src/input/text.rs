@@ -62,8 +62,13 @@ impl FormatFramer for TextFormat {
     fn frame(&self, input: &Partition) -> Result<Framing> {
         let nominal_range = input.nominal_range;
 
-        let records_start = if input.is_first() {
-            0
+        // When available, one prefix byte disambiguates a record starting exactly
+        // at the partition boundary from a leading fragment. Legacy callers
+        // without that byte retain newline-boundary ownership.
+        let records_start = if input.is_first()
+            || (nominal_range.start > 0 && input.data[nominal_range.start - 1] == b'\n')
+        {
+            nominal_range.start
         } else {
             match input.data[nominal_range]
                 .iter()
@@ -79,14 +84,25 @@ impl FormatFramer for TextFormat {
             }
         };
 
+        if records_start >= nominal_range.end {
+            return Ok(Framing::Complete(Box::new(EmptyBatchSource::new(
+                self.schema(),
+            ))));
+        }
         let terminator = input.data[nominal_range.end..]
             .iter()
             .position(|&byte| byte == b'\n');
 
-        let records_end = match terminator {
-            Some(relative) => nominal_range.end + relative + 1,
-            None if input.is_last() => input.data.len(),
-            None => return Ok(Framing::NeedsMoreData(ExtensionDirection::Suffix)),
+        let records_end = if input.data[nominal_range.end - 1] == b'\n' {
+            nominal_range.end
+        } else {
+            match terminator {
+                Some(relative) => nominal_range.end + relative + 1,
+                None if input.start + input.data.len() as u64 == input.file_size => {
+                    input.data.len()
+                }
+                None => return Ok(Framing::NeedsMoreData(ExtensionDirection::Suffix)),
+            }
         };
 
         Ok(Framing::Complete(Box::new(TextBatchSource::new(

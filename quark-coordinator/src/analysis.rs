@@ -85,17 +85,6 @@ pub struct TaskState {
     pub queued: bool,
     pub command: proto::ExecuteTaskCommand,
     pub shuffle_artifacts: Vec<ShuffleInput>,
-    /// Tail artifact (path, size) reported by a chained task for its successor.
-    pub tail_artifact: Option<(String, u64)>,
-    /// CSV name->index column map reported by the task that consumed the header.
-    pub csv_column_map: std::collections::HashMap<String, u32>,
-    /// CSV header width reported with the column map (0 when no header).
-    pub csv_header_width: u32,
-    /// Head context (tail + column map) produced by this task's chained
-    /// predecessor and awaiting delivery to this task's worker.
-    pub head_context: Option<proto::HeadContext>,
-    /// True once the head context has been handed to the successor's worker.
-    pub head_context_delivered: bool,
     /// When the task was queued for dispatch, for the stuck-task watchdog.
     pub started_at: Option<Instant>,
     pub error: Option<String>,
@@ -351,9 +340,6 @@ mod tests {
             result_data: Vec::new(),
             result_size_bytes: 0,
             shuffle_artifacts: Vec::new(),
-            tail_artifact: None,
-            csv_column_map: std::collections::HashMap::new(),
-            csv_header_width: 0,
         }
     }
 
@@ -368,10 +354,8 @@ mod tests {
         let state = manager
             .submit_job(
                 vec![1, 2, 3],
-                job_plan(LogicalPlan::Csv {
-                    path: source_path,
-                    schema: schema(),
-                    options: CsvOptions::default(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
                 }),
                 &fs,
                 &blocks,
@@ -403,10 +387,8 @@ mod tests {
         let state = manager
             .submit_job(
                 vec![1, 2, 3],
-                job_plan(LogicalPlan::Csv {
-                    path: source_path,
-                    schema: schema(),
-                    options: CsvOptions::default(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
                 }),
                 &fs,
                 &blocks,
@@ -438,12 +420,10 @@ mod tests {
                 Vec::new(),
                 job_plan(LogicalPlan::Aggregate {
                     input: Box::new(LogicalPlan::Project {
-                        input: Box::new(LogicalPlan::Csv {
-                            path: source_path,
-                            schema: schema(),
-                            options: CsvOptions::default(),
+                        input: Box::new(LogicalPlan::Lines {
+                            input: Box::new(LogicalPlan::TextFile { path: source_path }),
                         }),
-                        exprs: vec![col("path").alias("renamed_path")],
+                        exprs: vec![col("line").alias("renamed_path")],
                     }),
                     group_exprs: vec![col("renamed_path")],
                     aggr_exprs: vec![quark_plan::count().alias("requests")],
@@ -473,13 +453,12 @@ mod tests {
                 shuffle_artifacts: vec![proto::ShuffleArtifact {
                     stage_id: 0,
                     partition_index: 0,
-                    path: "/_quark/analysis/job/shuffle/stage-0/partition-0/part-0.jsonl"
+                    path: "/_quark/analysis/job/shuffle/stage-0/partition-0/part-0.arrow"
                         .to_string(),
                     size_bytes: 16,
+                    format: "arrow-ipc".into(),
+                    row_count: 1,
                 }],
-                tail_artifact: None,
-                csv_column_map: std::collections::HashMap::new(),
-                csv_header_width: 0,
             })
             .await;
         let pending_commands = execute_commands(&manager.pending_messages(worker_id));
@@ -517,10 +496,8 @@ mod tests {
         let state = manager
             .submit_job(
                 Vec::new(),
-                job_plan(LogicalPlan::Csv {
-                    path: source_path,
-                    schema: schema(),
-                    options: CsvOptions::default(),
+                job_plan(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path: source_path }),
                 }),
                 &fs,
                 &blocks,
@@ -542,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn succeeded_chained_task_pushes_head_context_to_successor() {
+    async fn succeeded_partition_does_not_send_head_context() {
         let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
         let manager = AnalysisJobManager::new();
         let worker_id = WorkerId(0);
@@ -562,7 +539,6 @@ mod tests {
             .await;
 
         assert_eq!(state.stages[0].task_ids.len(), 2);
-        let successor_id = state.stages[0].task_ids[1].clone();
         let predecessor_id = state.stages[0].task_ids[0].clone();
 
         // Drain the two execute-task commands from the stream.
@@ -580,37 +556,22 @@ mod tests {
                 result_data: Vec::new(),
                 result_size_bytes: 9,
                 shuffle_artifacts: Vec::new(),
-                tail_artifact: Some(proto::TailArtifact {
-                    path: "/_quark/analysis/job/tails/part-0".to_string(),
-                    size_bytes: 9,
-                }),
-                csv_column_map: std::collections::HashMap::from([("path".to_string(), 3)]),
-                csv_header_width: 4,
             })
             .await;
 
-        let message = receiver.recv().await.unwrap().unwrap();
-        let Some(proto::coordinator_to_worker::Message::HeadContext(context)) = message.message
-        else {
-            panic!("expected head context push, got: {message:?}");
-        };
-        assert_eq!(context.task_id, successor_id);
-        assert_eq!(context.tail_path, "/_quark/analysis/job/tails/part-0");
-        assert_eq!(context.tail_size_bytes, 9);
-        assert_eq!(context.csv_header_width, 4);
-        assert_eq!(
-            context.csv_column_map,
-            std::collections::HashMap::from([("path".to_string(), 3)])
+        assert!(
+            receiver.try_recv().is_err(),
+            "partition completion must not send a head context"
         );
     }
 
     #[tokio::test]
-    async fn head_context_survives_disconnected_successor_worker() {
+    async fn independent_partition_commands_survive_disconnected_worker() {
         let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
         let manager = AnalysisJobManager::new();
         let worker_id = WorkerId(0);
 
-        // No stream registered: commands and the eventual head context must be
+        // No stream registered: independent commands must be
         // buffered durably, not silently dropped.
         let state = manager
             .submit_job(
@@ -625,7 +586,6 @@ mod tests {
             .await;
 
         let predecessor_id = state.stages[0].task_ids[0].clone();
-        let successor_id = state.stages[0].task_ids[1].clone();
         assert_eq!(manager.pending_messages(worker_id).len(), 2);
 
         manager
@@ -634,44 +594,25 @@ mod tests {
                 result_data: Vec::new(),
                 result_size_bytes: 9,
                 shuffle_artifacts: Vec::new(),
-                tail_artifact: Some(proto::TailArtifact {
-                    path: "/_quark/analysis/job/tails/part-0".to_string(),
-                    size_bytes: 9,
-                }),
-                csv_column_map: std::collections::HashMap::from([("path".to_string(), 3)]),
-                csv_header_width: 1,
             })
             .await;
 
-        // The head context is buffered (not dropped) with no stream connected.
+        // Completion creates no additional predecessor protocol messages.
         let pending = manager.pending_messages(worker_id);
-        assert!(
-            pending.iter().any(|message| matches!(
-                &message.message,
-                Some(proto::coordinator_to_worker::Message::HeadContext(context))
-                    if context.task_id == successor_id
-            )),
-            "head context should be queued while the worker is disconnected"
-        );
+        assert_eq!(pending.len(), 2);
 
-        // When the worker connects, commands then the head context flush.
+        // When the worker connects, both partition commands flush.
         let (sender, mut receiver) = mpsc::channel(4);
         manager.register_worker_stream(worker_id, sender).await;
         let mut saw_execute = false;
-        let mut saw_context = false;
-        for _ in 0..3 {
+        for _ in 0..2 {
             let message = receiver.recv().await.unwrap().unwrap();
             match message.message {
                 Some(proto::coordinator_to_worker::Message::ExecuteTask(_)) => saw_execute = true,
-                Some(proto::coordinator_to_worker::Message::HeadContext(context)) => {
-                    assert_eq!(context.task_id, successor_id);
-                    saw_context = true;
-                }
                 other => panic!("unexpected message: {other:?}"),
             }
         }
         assert!(saw_execute, "successor ExecuteTask must be delivered");
-        assert!(saw_context, "successor head context must be delivered");
         assert_eq!(manager.pending_messages(worker_id).len(), 0);
     }
 
@@ -820,11 +761,6 @@ mod tests {
             queued,
             command: command(task_id),
             shuffle_artifacts: Vec::new(),
-            tail_artifact: None,
-            csv_column_map: std::collections::HashMap::new(),
-            csv_header_width: 0,
-            head_context: None,
-            head_context_delivered: false,
             started_at,
             error: None,
             result_size_bytes: 0,
@@ -907,30 +843,40 @@ mod tests {
     }
 
     #[test]
-    fn validation_accepts_csv_source() {
+    fn validation_rejects_unimplemented_csv_source() {
         let plan = job_plan(LogicalPlan::Csv {
             path: "/events/requests.csv".to_string(),
             schema: schema(),
             options: CsvOptions::default(),
         });
 
-        validate_supported_plan(&plan).unwrap();
+        assert!(
+            validate_supported_plan(&plan)
+                .unwrap_err()
+                .to_string()
+                .contains("text inputs only")
+        );
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.csv");
     }
 
     #[test]
-    fn validation_accepts_json_lines_source() {
+    fn validation_rejects_unimplemented_json_lines_source() {
         let plan = job_plan(LogicalPlan::JsonLines {
             path: "/events/requests.jsonl".to_string(),
             schema: schema(),
         });
 
-        validate_supported_plan(&plan).unwrap();
+        assert!(
+            validate_supported_plan(&plan)
+                .unwrap_err()
+                .to_string()
+                .contains("text inputs only")
+        );
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.jsonl");
     }
 
     #[test]
-    fn validation_accepts_structured_source_under_relational_nodes() {
+    fn validation_rejects_structured_source_under_relational_nodes() {
         let plan = job_plan(LogicalPlan::Project {
             input: Box::new(LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::Csv {
@@ -943,19 +889,19 @@ mod tests {
             exprs: vec![col("path")],
         });
 
-        validate_supported_plan(&plan).unwrap();
+        assert!(validate_supported_plan(&plan).is_err());
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.csv");
     }
 
     #[test]
     fn validation_accepts_supported_aggregate() {
         let plan = job_plan(LogicalPlan::Aggregate {
-            input: Box::new(LogicalPlan::Csv {
-                path: "/events/requests.csv".to_string(),
-                schema: schema(),
-                options: CsvOptions::default(),
+            input: Box::new(LogicalPlan::Lines {
+                input: Box::new(LogicalPlan::TextFile {
+                    path: "/events/lines".into(),
+                }),
             }),
-            group_exprs: vec![col("path")],
+            group_exprs: vec![col("line")],
             aggr_exprs: Vec::new(),
         });
 
@@ -999,10 +945,10 @@ mod tests {
     #[test]
     fn validation_accepts_csv_output() {
         let plan = JobPlan {
-            input: LogicalPlan::Csv {
-                path: "/events/requests.csv".to_string(),
-                schema: schema(),
-                options: CsvOptions::default(),
+            input: LogicalPlan::Lines {
+                input: Box::new(LogicalPlan::TextFile {
+                    path: "/events/lines".into(),
+                }),
             },
             input_schema: schema(),
             sink: Sink::Save {
@@ -1012,5 +958,58 @@ mod tests {
         };
 
         validate_supported_plan(&plan).unwrap();
+    }
+
+    #[test]
+    fn batch_aggregate_validation_checks_count_arguments_and_boolean_min_max() {
+        let input = LogicalPlan::Lines {
+            input: Box::new(LogicalPlan::TextFile {
+                path: "/events/lines".into(),
+            }),
+        };
+        for args in [vec![col("missing")], vec![col("line"), col("line")]] {
+            let plan = job_plan(LogicalPlan::Aggregate {
+                input: Box::new(input.clone()),
+                group_exprs: vec![],
+                aggr_exprs: vec![AggregateExpr {
+                    function: AggregateFunction::Count,
+                    args,
+                    alias: Some("count".into()),
+                }],
+            });
+            assert!(validate_supported_plan(&plan).is_err());
+        }
+        for function in [AggregateFunction::Min, AggregateFunction::Max] {
+            let plan = job_plan(LogicalPlan::Aggregate {
+                input: Box::new(input.clone()),
+                group_exprs: vec![],
+                aggr_exprs: vec![AggregateExpr {
+                    function,
+                    args: vec![col("line").eq(lit("a"))],
+                    alias: Some("value".into()),
+                }],
+            });
+            assert!(
+                validate_supported_plan(&plan)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Boolean MIN/MAX")
+            );
+        }
+        for aggregate in [
+            quark_plan::count().alias("count"),
+            AggregateExpr {
+                function: AggregateFunction::Count,
+                args: vec![col("line")],
+                alias: Some("count".into()),
+            },
+        ] {
+            let plan = job_plan(LogicalPlan::Aggregate {
+                input: Box::new(input.clone()),
+                group_exprs: vec![],
+                aggr_exprs: vec![aggregate],
+            });
+            validate_supported_plan(&plan).unwrap();
+        }
     }
 }

@@ -137,8 +137,27 @@ pub fn run_final(
         },
         batch_size,
     )?;
+    encode_task_sink(task, compiled)
+}
+
+/// Runs a scan/write task with the same batch sink used by Final tasks.
+pub fn run_scan(
+    task: &PhysicalTaskPlan,
+    source: Box<dyn BatchSource>,
+    batch_size: usize,
+) -> Result<TaskArtifact> {
+    if !matches!(task.kind, PhysicalTaskKind::ScanWrite { .. }) {
+        return Err(ComputeError::PlanError("Expected a ScanWrite task".into()));
+    }
+    encode_task_sink(task, lower_task(task, TaskInput::Scan(source), batch_size)?)
+}
+
+fn encode_task_sink(
+    task: &PhysicalTaskPlan,
+    compiled: crate::physical::ExecutionTask,
+) -> Result<TaskArtifact> {
     let TaskOutput::Sink(Sink::Save { path, format }) = &compiled.output else {
-        unreachable!("Final tasks route to sinks");
+        return Err(ComputeError::PlanError("Expected a sink task".into()));
     };
     let encoded = encode_batches(compiled.root.schema(), compiled.root.execute()?, *format)?;
     let (artifact_format, extension) = match format {
