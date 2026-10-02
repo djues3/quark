@@ -7,5 +7,6 @@ pub mod ipc;
 pub mod physical;
 pub mod physical_expr;
 pub mod schema;
+pub mod shuffle;
 
 pub use error::Result;
