@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, HashMap};
+
 use quark_core::proto;
 use quark_plan::{
     JobPlan, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleSpec, SourcePartition,
     encode_physical_task_plan,
 };
+use tracing::{debug, info, instrument};
 
 use crate::cluster::{Registry, WorkerStatus};
 use crate::storage::blocks::Manager as BlockManager;
@@ -17,7 +20,9 @@ use super::{
 };
 
 impl AnalysisJobManager {
+    #[instrument(name = "analysis_planning", skip_all, fields(job_id))]
     pub(super) async fn prepare_physical_job(
+        &self,
         job_id: &str,
         plan: &JobPlan,
         fs: &FsManager,
@@ -44,7 +49,41 @@ impl AnalysisJobManager {
             ensure_shuffle_directories(fs, job_id, aggregate_partition_count(group_exprs)).await?;
         }
 
-        plan_physical_tasks(job_id, plan, source_path, source_blocks, blocks, cluster)
+        // Filesystem preparation is async; placement is synchronous. Serialize
+        // placement against other submissions and task completions, and commit
+        // reservations only if the entire physical plan succeeds.
+        let mut loads = self.worker_loads.lock().expect("worker load lock poisoned");
+        let mut planned_loads = loads.clone();
+        let prepared = plan_physical_tasks(
+            job_id,
+            plan,
+            source_path,
+            source_blocks,
+            blocks,
+            cluster,
+            &mut planned_loads,
+        )?;
+        *loads = planned_loads;
+        // Do not keep the placement lock while emitting assignment logs.
+        drop(loads);
+        let mut assignments = BTreeMap::<(u32, WorkerId), usize>::new();
+        for task in &prepared.tasks {
+            if let Some(worker_id) = task.assigned_worker {
+                *assignments.entry((task.stage_id, worker_id)).or_default() += 1;
+                debug!(task_id = %task.task_id, stage_id = task.stage_id,
+                    task_kind = ?task.kind, worker_id = worker_id.0,
+                    partition_index = task.partition_index, "Analysis task assigned");
+            }
+        }
+        for ((stage_id, worker_id), tasks) in assignments {
+            info!(
+                stage_id,
+                worker_id = worker_id.0,
+                tasks,
+                "Analysis stage worker assignments"
+            );
+        }
+        Ok(prepared)
     }
 }
 
@@ -52,23 +91,34 @@ fn select_worker(
     block_id: BlockId,
     blocks: &BlockManager,
     cluster: &Registry,
+    loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<WorkerId, AnalysisError> {
     let info = blocks
         .blocks
         .get(&block_id)
         .ok_or(AnalysisError::NoAvailableWorker(block_id))?;
 
-    info.locations
-        .iter()
-        .copied()
-        .find(|worker_id| {
+    reserve_least_loaded(
+        info.locations.iter().copied().filter(|worker_id| {
             cluster
                 .workers
                 .get(worker_id)
                 .map(|worker| worker.status == WorkerStatus::Live)
                 .unwrap_or(false)
-        })
-        .ok_or(AnalysisError::NoAvailableWorker(block_id))
+        }),
+        loads,
+    )
+    .ok_or(AnalysisError::NoAvailableWorker(block_id))
+}
+
+fn reserve_least_loaded(
+    candidates: impl Iterator<Item = WorkerId>,
+    loads: &mut HashMap<WorkerId, usize>,
+) -> Option<WorkerId> {
+    // Worker ID breaks ties independently of replica/DashMap iteration order.
+    let worker = candidates.min_by_key(|id| (loads.get(id).copied().unwrap_or(0), *id))?;
+    *loads.entry(worker).or_default() += 1;
+    Some(worker)
 }
 
 fn aggregate_partition_count(group_exprs: &[quark_plan::Expr]) -> u32 {
@@ -99,6 +149,7 @@ fn plan_physical_tasks(
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
     cluster: &Registry,
+    loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<PreparedJob, AnalysisError> {
     match &plan.input {
         LogicalPlan::Aggregate {
@@ -115,8 +166,17 @@ fn plan_physical_tasks(
             source_blocks,
             blocks,
             cluster,
+            loads,
         ),
-        _ => plan_scan_write_tasks(job_id, plan, source_path, source_blocks, blocks, cluster),
+        _ => plan_scan_write_tasks(
+            job_id,
+            plan,
+            source_path,
+            source_blocks,
+            blocks,
+            cluster,
+            loads,
+        ),
     }
 }
 
@@ -127,13 +187,14 @@ fn plan_scan_write_tasks(
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
     cluster: &Registry,
+    loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<PreparedJob, AnalysisError> {
     let mut tasks = Vec::with_capacity(source_blocks.len());
     let mut stage_task_ids = Vec::with_capacity(source_blocks.len());
     let block_count = source_blocks.len();
 
     for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
-        let worker_id = select_worker(block_id, blocks, cluster)?;
+        let worker_id = select_worker(block_id, blocks, cluster, loads)?;
         let task_id = stage_task_id(job_id, 0, partition_index as u32);
         let source = SourcePartition {
             partition_index: partition_index as u32,
@@ -200,6 +261,7 @@ fn plan_aggregate_tasks(
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
     cluster: &Registry,
+    loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<PreparedJob, AnalysisError> {
     let mut tasks = Vec::with_capacity(source_blocks.len() + DEFAULT_SHUFFLE_PARTITIONS as usize);
     let aggregate_input_schema = quark_plan::scan_schema(input)
@@ -212,7 +274,7 @@ fn plan_aggregate_tasks(
     };
 
     for (partition_index, block_id) in source_blocks.into_iter().enumerate() {
-        let worker_id = select_worker(block_id, blocks, cluster)?;
+        let worker_id = select_worker(block_id, blocks, cluster, loads)?;
         let task_id = stage_task_id(job_id, 0, partition_index as u32);
         let source = SourcePartition {
             partition_index: partition_index as u32,
@@ -264,7 +326,8 @@ fn plan_aggregate_tasks(
     let final_partition_count = shuffle.partition_count;
     let mut final_task_ids = Vec::with_capacity(final_partition_count as usize);
     for partition_index in 0..final_partition_count {
-        let reduce_worker = reduce_workers[partition_index as usize % reduce_workers.len()];
+        let reduce_worker = reserve_least_loaded(reduce_workers.iter().copied(), loads)
+            .ok_or(AnalysisError::NoAvailableStageWorker)?;
         let task_id = stage_task_id(job_id, 1, partition_index);
         let physical_plan = PhysicalTaskPlan {
             job_id: job_id.to_string(),
@@ -345,6 +408,7 @@ fn task_command(
         execution_plan,
         partition_index,
         partition_path,
+        trace_context: HashMap::new(),
     })
 }
 

@@ -334,6 +334,9 @@ message ExecuteTaskCommand {
   bytes execution_plan = 3; // quark-plan encoded physical task plan
   uint32 partition_index = 4;
   string partition_path = 5;
+  // Per-task W3C trace context. Stream headers cannot identify a job because
+  // one execution stream carries commands for many independent jobs.
+  map<string, string> trace_context = 6;
 }
 
 message RequestFullReportCommand {}

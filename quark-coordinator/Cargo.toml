@@ -33,4 +33,6 @@ turmoil = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+tracing-opentelemetry = { workspace = true }

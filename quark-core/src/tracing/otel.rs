@@ -1,9 +1,31 @@
 use http::Request;
+use std::collections::HashMap;
 
 use opentelemetry::{global, trace::TraceContextExt};
 use opentelemetry_http::HeaderExtractor;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// Serialize a span's context for an individual message on a shared stream.
+/// Only propagation strings are retained, not a handle keeping the span alive.
+pub fn inject_trace_context(span: &Span) -> HashMap<String, String> {
+    let mut carrier = HashMap::new();
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&span.context(), &mut carrier);
+    });
+    carrier
+}
+
+/// Parent a newly created, not-yet-entered span to a message's remote context.
+/// Missing/invalid context or a disabled telemetry layer never fails execution.
+pub fn accept_trace_context(span: &Span, carrier: &HashMap<String, String>) {
+    // Never inherit thread-local context from the shared connection when the
+    // message is missing a valid parent. An empty context makes it a root.
+    let parent = global::get_text_map_propagator(|propagator| {
+        propagator.extract_with_context(&opentelemetry::Context::new(), carrier)
+    });
+    let _ = span.set_parent(parent);
+}
 
 /// Trace context propagation: associate the current span with the `OTel` trace of the given request,
 /// if any and valid.

@@ -7,18 +7,21 @@ use quark_plan::{
 };
 use tokio::sync::mpsc;
 use tonic::Status;
+use tracing::{Instrument, Span, debug, info, instrument, warn};
 
 use crate::WorkerId;
 
 use super::{AnalysisJobManager, StageState};
 
 impl AnalysisJobManager {
+    #[instrument(name = "analysis_worker_stream", skip_all, fields(worker_id = worker_id.0))]
     pub async fn register_worker_stream(
         &self,
         worker_id: WorkerId,
         sender: mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>,
     ) {
         self.command_senders.insert(worker_id, sender);
+        info!("Analysis worker stream registered");
         // Flush any commands queued while the worker was
         // disconnected, so nothing is lost across reconnects.
         self.flush_worker_messages(worker_id).await;
@@ -39,11 +42,33 @@ impl AnalysisJobManager {
             .unwrap_or(false);
         if matches {
             self.command_senders.remove(&worker_id);
+            info!(
+                worker_id = worker_id.0,
+                "Analysis worker stream disconnected"
+            );
         }
     }
 
     pub async fn handle_task_status(&self, update: proto::TaskStatusUpdate) {
+        let span = self
+            .tasks
+            .get(&update.task_id)
+            .map(|task| self.job_span(&task.job_id))
+            .unwrap_or_else(Span::none);
+        self.handle_task_status_inner(update).instrument(span).await;
+    }
+
+    #[instrument(name = "analysis_task_status", skip_all, fields(
+        task_id = %update.task_id, job_id = tracing::field::Empty,
+        stage_id = tracing::field::Empty, worker_id = tracing::field::Empty,
+        task_kind = tracing::field::Empty,
+    ))]
+    async fn handle_task_status_inner(&self, update: proto::TaskStatusUpdate) {
         let Ok(status) = proto::task_status_update::Status::try_from(update.status) else {
+            warn!(
+                status = update.status,
+                "Ignoring invalid analysis task status"
+            );
             return;
         };
         let task_status = match status {
@@ -52,20 +77,33 @@ impl AnalysisJobManager {
             proto::task_status_update::Status::Failed => proto::AnalysisTaskStatus::Failed,
         };
         let (job_id, failed) = if let Some(mut task) = self.tasks.get_mut(&update.task_id) {
+            record_task_span(&task);
             // Replayed or delayed reports cannot change an accepted terminal result.
             if matches!(
                 task.status,
                 proto::AnalysisTaskStatus::Failed | proto::AnalysisTaskStatus::Succeeded
             ) {
+                debug!("Ignoring late status for terminal analysis task");
                 return;
             }
             let failed = task_status == proto::AnalysisTaskStatus::Failed;
+            let previous_status = task.status;
             task.status = task_status;
+            if failed {
+                self.release_assignment(task.assigned_worker);
+            }
             if update.error.is_some() {
                 task.error = update.error;
             }
+            if failed {
+                warn!(error = ?task.error, dispatch_elapsed_ms = ?task.started_at.map(|at| at.elapsed().as_secs_f64() * 1000.0),
+                    "Analysis task failure accepted");
+            } else if previous_status != task_status {
+                debug!("Analysis task running");
+            }
             (task.job_id.clone(), failed)
         } else {
+            debug!("Ignoring status for unknown analysis task");
             return;
         };
 
@@ -76,13 +114,30 @@ impl AnalysisJobManager {
     }
 
     pub async fn handle_task_result(&self, result: proto::TaskResult) {
+        let span = self
+            .tasks
+            .get(&result.task_id)
+            .map(|task| self.job_span(&task.job_id))
+            .unwrap_or_else(Span::none);
+        self.handle_task_result_inner(result).instrument(span).await;
+    }
+
+    #[instrument(name = "analysis_task_result", skip_all, fields(
+        task_id = %result.task_id, job_id = tracing::field::Empty,
+        stage_id = tracing::field::Empty, worker_id = tracing::field::Empty,
+        task_kind = tracing::field::Empty,
+    ))]
+    async fn handle_task_result_inner(&self, result: proto::TaskResult) {
         let Some(task) = self.tasks.get(&result.task_id).map(|task| task.clone()) else {
+            debug!("Ignoring result for unknown analysis task");
             return;
         };
+        record_task_span(&task);
         if matches!(
             task.status,
             proto::AnalysisTaskStatus::Failed | proto::AnalysisTaskStatus::Succeeded
         ) {
+            debug!("Ignoring late result for terminal analysis task");
             return;
         }
         if let Err(error) = validate_artifacts(&task, &result.shuffle_artifacts) {
@@ -104,6 +159,7 @@ impl AnalysisJobManager {
                 return;
             }
             task.status = proto::AnalysisTaskStatus::Succeeded;
+            self.release_assignment(task.assigned_worker);
             task.error = None;
             task.result_size_bytes = result.result_size_bytes;
             task.shuffle_artifacts = result
@@ -118,6 +174,9 @@ impl AnalysisJobManager {
                     row_count: artifact.row_count,
                 })
                 .collect();
+            info!(output_bytes = task.result_size_bytes, shuffle_artifacts = task.shuffle_artifacts.len(),
+                dispatch_elapsed_ms = ?task.started_at.map(|at| at.elapsed().as_secs_f64() * 1000.0),
+                "Analysis task result accepted");
             task.job_id.clone()
         } else {
             return;
@@ -129,8 +188,13 @@ impl AnalysisJobManager {
 
     /// Marks every still-incomplete task of a failed task's job as failed and
     /// cancels on their workers the tasks that were already dispatched.
+    #[instrument(
+        name = "analysis_job_cancellation",
+        skip_all,
+        fields(job_id, failed_task_id)
+    )]
     pub(super) async fn fail_dependent_tasks(&self, job_id: &str, failed_task_id: &str) {
-        let dependents: Vec<(String, Option<WorkerId>, bool)> = self
+        let dependents: Vec<String> = self
             .tasks
             .iter()
             .filter(|task| {
@@ -139,17 +203,35 @@ impl AnalysisJobManager {
                     && task.status != proto::AnalysisTaskStatus::Succeeded
                     && task.status != proto::AnalysisTaskStatus::Failed
             })
-            .map(|task| (task.task_id.clone(), task.assigned_worker, task.queued))
+            .map(|task| task.task_id.clone())
             .collect();
         if dependents.is_empty() {
             return;
         }
         let error = format!("task {failed_task_id} failed");
-        for (task_id, worker_id, queued) in dependents {
-            if let Some(mut task) = self.tasks.get_mut(&task_id) {
+        warn!(
+            incomplete_tasks = dependents.len(),
+            "Cancelling incomplete analysis tasks after failure"
+        );
+        for task_id in dependents {
+            let (worker_id, queued) = if let Some(mut task) = self.tasks.get_mut(&task_id) {
+                // Another report/cancellation may have completed this task
+                // since the snapshot. Do not overwrite it or release twice.
+                if matches!(
+                    task.status,
+                    proto::AnalysisTaskStatus::Succeeded | proto::AnalysisTaskStatus::Failed
+                ) {
+                    continue;
+                }
                 task.status = proto::AnalysisTaskStatus::Failed;
                 task.error.get_or_insert_with(|| error.clone());
-            }
+                self.release_assignment(task.assigned_worker);
+                (task.assigned_worker, task.queued)
+            } else {
+                continue;
+            };
+            debug!(%task_id, worker_id = ?worker_id.map(|id| id.0), queued,
+                "Analysis task cancelled by coordinator");
             if queued && let Some(worker_id) = worker_id {
                 self.queue_cancellation(worker_id, &task_id).await;
             }
@@ -171,6 +253,7 @@ impl AnalysisJobManager {
         self.flush_worker_messages(worker_id).await;
     }
 
+    #[instrument(name = "analysis_stage_dispatch", skip_all, fields(job_id))]
     pub(super) async fn enqueue_ready_stages(&self, job_id: &str) {
         let mut ready_stages = Vec::new();
         if let Some(mut job) = self.jobs.get_mut(job_id) {
@@ -196,11 +279,17 @@ impl AnalysisJobManager {
                 }
 
                 stage.queued = true;
-                ready_stages.push((stage.depends_on.clone(), stage.task_ids.clone()));
+                ready_stages.push((
+                    stage.stage_id,
+                    stage.depends_on.clone(),
+                    stage.task_ids.clone(),
+                ));
             }
         }
 
-        for (depends_on, task_ids) in ready_stages {
+        for (stage_id, depends_on, task_ids) in ready_stages {
+            info!(stage_id, tasks = task_ids.len(), depends_on = ?depends_on,
+                "Analysis stage ready for dispatch");
             let is_final = task_ids
                 .first()
                 .and_then(|id| self.tasks.get(id))
@@ -235,6 +324,8 @@ impl AnalysisJobManager {
         task_ids: &[String],
     ) -> Result<(), String> {
         let artifacts = self.shuffle_artifacts_for(job_id, depends_on);
+        debug!(%job_id, artifacts = artifacts.len(), reducers = task_ids.len(),
+            "Preparing analysis final stage inputs");
         let mut destinations = std::collections::BTreeSet::new();
         let mut prepared = Vec::new();
         let mut aggregate_contract = None;
@@ -361,6 +452,9 @@ impl AnalysisJobManager {
         }
         task.queued = true;
         task.started_at = Some(Instant::now());
+        debug!(job_id = %task.job_id, %task_id, stage_id = task.stage_id,
+            worker_id = ?task.assigned_worker.map(|id| id.0), task_kind = ?task.kind,
+            partition_index = task.partition_index, "Analysis task queued for dispatch");
         Some((task.assigned_worker?, task.command.clone()))
     }
 
@@ -395,6 +489,11 @@ impl AnalysisJobManager {
         while let Some(message) = messages.pop_front() {
             let original = message.clone();
             if sender.send(Ok(message)).await.is_err() {
+                warn!(
+                    worker_id = worker_id.0,
+                    buffered_messages = messages.len() + 1,
+                    "Analysis worker send failed; retaining messages for reconnect"
+                );
                 unsent.push_back(original);
                 unsent.extend(messages);
                 self.unregister_worker_stream(worker_id, &sender);
@@ -422,8 +521,11 @@ impl AnalysisJobManager {
             return;
         };
         let mut has_failed = false;
-        let mut all_succeeded = !job.task_ids.is_empty();
+        let mut all_succeeded = true;
         let mut first_error = None;
+        let previous_status = job.status;
+        let mut completed_tasks = 0;
+        let mut failed_tasks = 0;
 
         for task_id in &job.task_ids {
             let Some(task) = self.tasks.get(task_id) else {
@@ -433,6 +535,7 @@ impl AnalysisJobManager {
 
             match task.status {
                 proto::AnalysisTaskStatus::Failed => {
+                    failed_tasks += 1;
                     has_failed = true;
                     first_error.get_or_insert_with(|| {
                         task.error
@@ -440,7 +543,7 @@ impl AnalysisJobManager {
                             .unwrap_or_else(|| format!("task {task_id} failed"))
                     });
                 }
-                proto::AnalysisTaskStatus::Succeeded => {}
+                proto::AnalysisTaskStatus::Succeeded => completed_tasks += 1,
                 _ => all_succeeded = false,
             }
         }
@@ -455,7 +558,39 @@ impl AnalysisJobManager {
             job.status = proto::AnalysisJobStatus::Running;
             job.error = None;
         }
+        if job.status != previous_status {
+            let elapsed_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;
+            match job.status {
+                proto::AnalysisJobStatus::Succeeded => info!(%job_id, elapsed_ms, completed_tasks,
+                    total_tasks = job.task_ids.len(), "Analysis job succeeded"),
+                proto::AnalysisJobStatus::Failed => {
+                    warn!(%job_id, elapsed_ms, completed_tasks, failed_tasks,
+                    total_tasks = job.task_ids.len(), error = ?job.error, "Analysis job failed")
+                }
+                _ => debug!(%job_id, status = ?job.status, "Analysis job status changed"),
+            }
+        }
+        let status = job.status;
+        let error = job.error.clone();
+        // finish_job_span may read job metadata; release its DashMap guard first.
+        drop(job);
+        if matches!(
+            status,
+            proto::AnalysisJobStatus::Succeeded | proto::AnalysisJobStatus::Failed
+        ) {
+            self.finish_job_span(job_id, status, error.as_deref());
+        }
     }
+}
+
+fn record_task_span(task: &super::TaskState) {
+    let span = Span::current();
+    span.record("job_id", &task.job_id);
+    span.record("stage_id", task.stage_id);
+    if let Some(worker_id) = task.assigned_worker {
+        span.record("worker_id", worker_id.0);
+    }
+    span.record("task_kind", tracing::field::debug(task.kind));
 }
 
 fn validate_artifacts(

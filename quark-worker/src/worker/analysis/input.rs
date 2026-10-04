@@ -9,9 +9,10 @@ use quark_compute_v2::{
     input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
 };
 use quark_plan::{LogicalPlan, ShuffleInput, SourcePartition};
-use std::{num::NonZero, sync::Arc};
+use std::{num::NonZero, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, instrument};
 use uuid::Uuid;
 
 const EXTENSION_SIZE: u64 = 64 * 1024;
@@ -29,6 +30,9 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     }
 }
 
+#[instrument(name = "analysis_scan_input", skip_all, fields(
+    block_id = %source.block_id, source_path = %source.source_path,
+))]
 pub(super) async fn scan(
     fs: &Operator,
     addr: &str,
@@ -38,6 +42,7 @@ pub(super) async fn scan(
     permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Box<dyn BatchSource>> {
+    let started = Instant::now();
     let logical_source = source_plan(logical)?.clone();
     let mut reader = storage::reader(addr, worker).await?;
     // Upload completion can precede the heartbeat publishing finalized sizes.
@@ -101,6 +106,7 @@ pub(super) async fn scan(
             );
         }
     }
+    let header_bytes = header.len();
     let format: Arc<dyn FormatFramer> = run_blocking(permits, cancel, move || {
         let size = NonZero::new(2048).unwrap();
         let format: Arc<dyn FormatFramer> = match logical_source {
@@ -147,6 +153,7 @@ pub(super) async fn scan(
     let nominal_start = prefix as usize;
     let nominal_end = bytes.len();
     let mut read_end = end;
+    let mut extension_reads = 0;
     loop {
         ensure!(
             !cancel.is_cancelled(),
@@ -165,29 +172,50 @@ pub(super) async fn scan(
         let format = format.clone();
         let framed = run_blocking(permits, cancel, move || Ok(format.frame(&partition)?)).await?;
         match framed {
-            Framing::Complete(source) => return Ok(source),
+            Framing::Complete(source) => {
+                info!(
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    local_bytes = block.size,
+                    prefix_bytes = prefix,
+                    header_bytes,
+                    extension_bytes = read_end - end,
+                    extension_reads,
+                    "Analysis scan input acquired and framed"
+                );
+                return Ok(source);
+            }
             Framing::NeedsMoreData(_) => {
                 ensure!(read_end < file_size, "Framer requested data beyond EOF");
                 let next_end = read_end.saturating_add(EXTENSION_SIZE).min(file_size);
+                debug!(
+                    range_start = read_end,
+                    range_end = next_end,
+                    "Extending analysis partition to complete a record"
+                );
                 let suffix = reader
                     .read_range_to_bytes(&source.source_path, read_end..next_end)
                     .await?;
                 bytes = retry.data().to_vec();
                 bytes.extend(suffix);
                 read_end = next_end;
+                extension_reads += 1;
             }
         }
     }
 }
 
+#[instrument(name = "analysis_shuffle_input", skip_all, fields(artifacts = inputs.len()))]
 pub(super) async fn shuffle(
     addr: &str,
     worker: u64,
     inputs: &[ShuffleInput],
 ) -> anyhow::Result<Vec<Bytes>> {
+    let started = Instant::now();
+    let mut total_bytes = 0u64;
     let mut reader = storage::reader(addr, worker).await?;
     let mut artifacts = Vec::with_capacity(inputs.len());
     for input in inputs {
+        let download_started = Instant::now();
         ensure!(
             input.format == quark_plan::BATCH_SHUFFLE_FORMAT,
             "Unsupported shuffle format {} for batch execution",
@@ -199,7 +227,16 @@ pub(super) async fn shuffle(
             "Shuffle artifact {} has incorrect size",
             input.path
         );
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        debug!(path = %input.path, bytes = bytes.len(),
+            elapsed_ms = download_started.elapsed().as_secs_f64() * 1000.0,
+            "Analysis shuffle artifact downloaded");
         artifacts.push(Bytes::from(bytes));
     }
+    info!(
+        bytes = total_bytes,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "Analysis shuffle input acquired"
+    );
     Ok(artifacts)
 }

@@ -1,10 +1,14 @@
+#[cfg(test)]
+mod load_balancing_tests;
 mod planner;
 mod scheduler;
 mod summary;
+#[cfg(test)]
+mod tracing_tests;
 mod validation;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -13,6 +17,7 @@ use quark_plan::{JobPlan, ShuffleInput};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tonic::Status;
+use tracing::{Instrument, Span, info, info_span, instrument, warn};
 use uuid::Uuid;
 
 use crate::cluster::Registry;
@@ -62,6 +67,8 @@ pub struct JobState {
     pub task_ids: Vec<String>,
     pub stages: Vec<StageState>,
     pub error: Option<String>,
+    /// Submission time for coordinator-side end-to-end job timing.
+    pub submitted_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +115,15 @@ pub(super) struct PreparedJob {
 pub struct AnalysisJobManager {
     pub(super) jobs: DashMap<String, JobState>,
     pub(super) tasks: DashMap<String, TaskState>,
+    /// Own job spans only while jobs are active. Retained job/task history must
+    /// never keep a finished job's span open.
+    pub(super) active_job_spans: DashMap<String, Span>,
+    /// Reserved, nonterminal tasks across all jobs, including waiting reducers
+    /// and commands buffered for disconnected workers. This is a task count,
+    /// not a measure of execution cost or worker compute capacity.
+    /// Selection and reservation share this lock; never hold it across an await
+    /// or acquire a task/job guard while holding it.
+    pub(super) worker_loads: Mutex<HashMap<WorkerId, usize>>,
     /// Task commands and cancellations queued per worker, awaiting a connected
     /// stream. Queues survive worker reconnects, not coordinator restarts.
     pub(super) pending_messages: DashMap<WorkerId, VecDeque<proto::CoordinatorToWorker>>,
@@ -121,6 +137,8 @@ impl AnalysisJobManager {
         Self {
             jobs: DashMap::new(),
             tasks: DashMap::new(),
+            active_job_spans: DashMap::new(),
+            worker_loads: Mutex::new(HashMap::new()),
             pending_messages: DashMap::new(),
             command_senders: DashMap::new(),
         }
@@ -176,22 +194,32 @@ impl AnalysisJobManager {
         }
 
         for (task_id, job_id, error) in stale {
-            if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                if matches!(
-                    task.status,
-                    proto::AnalysisTaskStatus::Succeeded | proto::AnalysisTaskStatus::Failed
-                ) {
-                    continue;
+            let job_span = self.job_span(&job_id);
+            async {
+                if let Some(mut task) = self.tasks.get_mut(&task_id) {
+                    if matches!(
+                        task.status,
+                        proto::AnalysisTaskStatus::Succeeded | proto::AnalysisTaskStatus::Failed
+                    ) {
+                        return;
+                    }
+                    task.status = proto::AnalysisTaskStatus::Failed;
+                    task.error = Some(error.clone());
+                    self.release_assignment(task.assigned_worker);
+                    warn!(job_id = %task.job_id, task_id = %task.task_id,
+                    worker_id = ?task.assigned_worker.map(|id| id.0), stage_id = task.stage_id,
+                    error = %error, "Analysis task watchdog timeout");
                 }
-                task.status = proto::AnalysisTaskStatus::Failed;
-                task.error = Some(error.clone());
+                // Fail pending reducers and cancel other incomplete tasks too.
+                self.fail_dependent_tasks(&job_id, &task_id).await;
+                self.refresh_job_status(&job_id);
             }
-            // Fail pending reducers and cancel other incomplete tasks too.
-            self.fail_dependent_tasks(&job_id, &task_id).await;
-            self.refresh_job_status(&job_id);
+            .instrument(job_span)
+            .await;
         }
     }
 
+    #[instrument(name = "analysis_job_submission", skip_all, fields(job_id = tracing::field::Empty))]
     pub async fn submit_job(
         &self,
         encoded_plan: Vec<u8>,
@@ -201,48 +229,137 @@ impl AnalysisJobManager {
         cluster: &Registry,
     ) -> JobState {
         let job_id = Uuid::now_v7().to_string();
-        let result = Self::prepare_physical_job(&job_id, &plan, fs, blocks, cluster).await;
+        Span::current().record("job_id", &job_id);
+        // Use an OTel parent, not a tracing registry parent: retaining this span
+        // must not keep the short submission RPC span open until job completion.
+        let parent = quark_core::tracing::inject_trace_context(&Span::current());
+        let job_span = info_span!(parent: None, "analysis_job",
+            otel.name = "analysis job", job_id = %job_id,
+            status = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            otel.status_description = tracing::field::Empty,
+            elapsed_ms = tracing::field::Empty,
+        );
+        quark_core::tracing::accept_trace_context(&job_span, &parent);
+        let lifetime = job_span.clone();
+        async move {
+            let submitted_at = Instant::now();
+            info!("Analysis job submitted");
+            let result = self
+                .prepare_physical_job(&job_id, &plan, fs, blocks, cluster)
+                .await;
 
-        let state = match &result {
-            Ok(prepared_job) => JobState {
-                job_id: job_id.clone(),
-                plan: plan.clone(),
-                encoded_plan: encoded_plan.clone(),
-                status: if prepared_job.tasks.is_empty() {
-                    proto::AnalysisJobStatus::Succeeded
-                } else {
-                    proto::AnalysisJobStatus::Pending
+            let state = match &result {
+                Ok(prepared_job) => JobState {
+                    job_id: job_id.clone(),
+                    plan: plan.clone(),
+                    encoded_plan: encoded_plan.clone(),
+                    status: if prepared_job.tasks.is_empty() {
+                        proto::AnalysisJobStatus::Succeeded
+                    } else {
+                        proto::AnalysisJobStatus::Pending
+                    },
+                    task_ids: prepared_job
+                        .tasks
+                        .iter()
+                        .map(|task| task.task_id.clone())
+                        .collect(),
+                    stages: prepared_job.stages.clone(),
+                    error: None,
+                    submitted_at,
                 },
-                task_ids: prepared_job
-                    .tasks
-                    .iter()
-                    .map(|task| task.task_id.clone())
-                    .collect(),
-                stages: prepared_job.stages.clone(),
-                error: None,
-            },
-            Err(error) => JobState {
-                job_id: job_id.clone(),
-                plan,
-                encoded_plan,
-                status: proto::AnalysisJobStatus::Failed,
-                task_ids: Vec::new(),
-                stages: Vec::new(),
-                error: Some(error.to_string()),
-            },
-        };
+                Err(error) => JobState {
+                    job_id: job_id.clone(),
+                    plan,
+                    encoded_plan,
+                    status: proto::AnalysisJobStatus::Failed,
+                    task_ids: Vec::new(),
+                    stages: Vec::new(),
+                    error: Some(error.to_string()),
+                    submitted_at,
+                },
+            };
 
-        self.jobs.insert(job_id, state.clone());
-
-        if let Ok(prepared_job) = result {
-            for task in prepared_job.tasks {
-                self.tasks.insert(task.task_id.clone(), task.clone());
+            if let Err(error) = &result {
+                warn!(%error, elapsed_ms = submitted_at.elapsed().as_secs_f64() * 1000.0,
+                "Analysis job planning failed");
+            } else {
+                info!(
+                    tasks = state.task_ids.len(),
+                    stages = state.stages.len(),
+                    elapsed_ms = submitted_at.elapsed().as_secs_f64() * 1000.0,
+                    "Analysis job planned"
+                );
             }
-            self.enqueue_ready_stages(&state.job_id).await;
-            self.refresh_job_status(&state.job_id);
-        }
 
-        state
+            // Do not register the lifetime handle until planning is finished. If
+            // submission is dropped while awaiting filesystem preparation, the
+            // local span closes without leaking an entry in the active-job map.
+            self.active_job_spans.insert(job_id.clone(), lifetime);
+            self.jobs.insert(job_id, state.clone());
+
+            if let Ok(prepared_job) = result {
+                let trace_context = quark_core::tracing::inject_trace_context(&Span::current());
+                for mut task in prepared_job.tasks {
+                    task.command.trace_context = trace_context.clone();
+                    self.tasks.insert(task.task_id.clone(), task.clone());
+                }
+                self.enqueue_ready_stages(&state.job_id).await;
+                self.refresh_job_status(&state.job_id);
+            } else {
+                self.finish_job_span(&state.job_id, state.status, state.error.as_deref());
+            }
+
+            state
+        }
+        .instrument(job_span)
+        .await
+    }
+
+    fn job_span(&self, job_id: &str) -> Span {
+        self.active_job_spans
+            .get(job_id)
+            .map(|span| span.clone())
+            .unwrap_or_else(Span::none)
+    }
+
+    fn finish_job_span(&self, job_id: &str, status: proto::AnalysisJobStatus, error: Option<&str>) {
+        if let Some((_, span)) = self.active_job_spans.remove(job_id) {
+            if let Some(job) = self.jobs.get(job_id) {
+                span.record(
+                    "elapsed_ms",
+                    job.submitted_at.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            match status {
+                proto::AnalysisJobStatus::Succeeded => {
+                    span.record("status", "succeeded");
+                    span.record("otel.status_code", "OK");
+                }
+                _ => {
+                    span.record("status", "failed");
+                    span.record("otel.status_code", "ERROR");
+                    if let Some(error) = error {
+                        span.record("otel.status_description", error);
+                    }
+                }
+            }
+            // The owner is dropped here; any in-flight callback's short-lived
+            // clone closes on return. No retained JobState/TaskState owns it.
+        }
+    }
+
+    /// Called only when transitioning a task to terminal status, under its task
+    /// guard, so replayed/concurrent reports cannot release an assignment twice.
+    fn release_assignment(&self, worker_id: Option<WorkerId>) {
+        let Some(worker_id) = worker_id else { return };
+        let mut loads = self.worker_loads.lock().expect("worker load lock poisoned");
+        if let Some(count) = loads.get_mut(&worker_id) {
+            *count -= 1;
+            if *count == 0 {
+                loads.remove(&worker_id);
+            }
+        }
     }
 
     #[must_use]
@@ -292,7 +409,7 @@ mod tests {
         .unwrap()
     }
 
-    fn job_plan(input: LogicalPlan) -> JobPlan {
+    pub(super) fn job_plan(input: LogicalPlan) -> JobPlan {
         JobPlan {
             input,
             input_schema: schema(),
@@ -310,10 +427,13 @@ mod tests {
             execution_plan: Vec::new(),
             partition_index: 0,
             partition_path: "block".to_string(),
+            trace_context: HashMap::new(),
         }
     }
 
-    async fn fixture_with_file(block_count: usize) -> (FsManager, BlockManager, Registry, String) {
+    pub(super) async fn fixture_with_file(
+        block_count: usize,
+    ) -> (FsManager, BlockManager, Registry, String) {
         let fs = FsManager::new(FileSystem::default(), Option::<&str>::None).await;
         fs.create_directory("/events").await.unwrap();
         let file_id = fs.create_file("/events/requests.csv").await.unwrap();
@@ -337,7 +457,7 @@ mod tests {
         (fs, blocks, cluster, "/events/requests.csv".to_string())
     }
 
-    fn empty_task_result(task_id: String) -> proto::TaskResult {
+    pub(super) fn empty_task_result(task_id: String) -> proto::TaskResult {
         proto::TaskResult {
             task_id,
             result_data: Vec::new(),
@@ -372,7 +492,7 @@ mod tests {
         (manager, state, commands)
     }
 
-    fn partial_result(
+    pub(super) fn partial_result(
         command: &proto::ExecuteTaskCommand,
         partitions: &[u32],
     ) -> proto::TaskResult {
@@ -512,6 +632,7 @@ mod tests {
             manager.get_job(&state.job_id).unwrap().status,
             proto::AnalysisJobStatus::Succeeded
         );
+        assert!(manager.worker_loads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -553,6 +674,7 @@ mod tests {
                 execute_commands(&manager.pending_messages(WorkerId(0))).len(),
                 1
             );
+            assert!(manager.worker_loads.lock().unwrap().is_empty());
         }
     }
 
@@ -583,6 +705,7 @@ mod tests {
             execute_commands(&manager.pending_messages(WorkerId(0))).len(),
             2
         );
+        assert!(manager.worker_loads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -612,6 +735,7 @@ mod tests {
                 execute_commands(&manager.pending_messages(WorkerId(0))).len(),
                 2
             );
+            assert!(manager.worker_loads.lock().unwrap().is_empty());
         }
     }
 
@@ -666,6 +790,7 @@ mod tests {
                 execute_commands(&manager.pending_messages(WorkerId(0))).len(),
                 1
             );
+            assert!(manager.worker_loads.lock().unwrap().is_empty());
         }
     }
 

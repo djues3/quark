@@ -54,7 +54,8 @@ impl ProcessCluster {
             .stderr(log)
             .env("HOSTNAME", "localhost")
             .env("RUST_LOG", "info,opentelemetry_sdk=off")
-            .env("TOKIO_WORKER_THREADS", "2");
+            // .env("TOKIO_WORKER_THREADS", "2")
+        ;
         // Isolate the disposable cluster from local coordinator/worker configs.
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy();

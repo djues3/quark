@@ -63,7 +63,11 @@ impl WorkerDaemon for AnalysisDaemon {
         // A token also prevents duplicate dispatch while a task is running or
         // after completion. Cancelled-before-dispatch tasks remain suppressed.
         let mut tasks: HashMap<String, CancellationToken> = HashMap::new();
-        info!(worker_id = self.worker_id, "Analysis daemon connected");
+        info!(
+            worker_id = self.worker_id,
+            compute_threads = self.compute_permits.available_permits(),
+            "Analysis daemon started"
+        );
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -71,13 +75,19 @@ impl WorkerDaemon for AnalysisDaemon {
                     let Some(message) = message else { break; };
                     match message.message {
                         Some(proto::coordinator_to_worker::Message::ExecuteTask(command)) => {
-                            if tasks.contains_key(&command.task_id) { continue; }
+                            if tasks.contains_key(&command.task_id) {
+                                debug!(worker_id = self.worker_id, job_id = %command.job_id,
+                                    task_id = %command.task_id, "Ignoring duplicate or cancelled analysis task");
+                                continue;
+                            }
                             let cancel = shutdown.child_token();
                             tasks.insert(command.task_id.clone(), cancel.clone());
                             tokio::spawn(execution::execute(self.worker_id, self.fs.clone(), self.coordinator_addr.clone(), command,
                                 outbound.clone(), self.compute_permits.clone(), cancel));
                         }
                         Some(proto::coordinator_to_worker::Message::TaskCancelled(command)) => {
+                            info!(worker_id = self.worker_id, task_id = %command.task_id,
+                                "Analysis task cancellation received");
                             tasks.entry(command.task_id).or_insert_with(|| shutdown.child_token()).cancel();
                         }
                         _ => debug!("Ignoring non-analysis command on analysis stream"),
@@ -89,6 +99,7 @@ impl WorkerDaemon for AnalysisDaemon {
             cancel.cancel();
         }
         writer.abort();
+        info!(worker_id = self.worker_id, "Analysis daemon stopped");
         Ok(())
     }
 }

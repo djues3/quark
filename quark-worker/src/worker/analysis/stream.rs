@@ -10,7 +10,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, transport::Channel};
-use tracing::{info, warn};
+use tracing::{info, instrument, warn};
 
 #[derive(Clone)]
 pub(super) struct SharedOutbound {
@@ -52,6 +52,7 @@ impl SharedOutbound {
     }
 }
 
+#[instrument(name = "analysis_stream", skip_all, fields(worker_id))]
 pub(super) async fn run(
     worker_id: u64,
     channel: Channel,
@@ -72,6 +73,7 @@ pub(super) async fn run(
         };
         match connection {
             Ok(response) => {
+                info!("Analysis command stream connected");
                 let mut stream = response.into_inner();
                 loop {
                     tokio::select! {

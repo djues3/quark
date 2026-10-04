@@ -1,5 +1,39 @@
 # Examples
 
+## NYC taxi client on an existing cluster
+
+To use servers you already started (for example with the `cluster` launcher):
+
+```sh
+cargo run --release --jobs 8 -p quark-cli --bin nyc_taxi -- \
+  upload --dataset datasets/yellow_tripdata_2015-01.csv --block-size-mib 64
+
+# Use the remote CSV path printed by upload. Repeat without re-uploading:
+cargo run --release --jobs 8 -p quark-cli --bin nyc_taxi -- \
+  analyze --input '/taxi/<upload-uuid>/trips.csv' --cleanup --output summary.jsonl
+```
+
+`upload` supports `--rows 20000` and stores input under a fresh `/taxi/<uuid>`
+directory. `analyze` reads that remote input (no local CSV required), puts its
+results in a separate fresh directory, and supports `--output summary.jsonl`.
+Existing local output files are never overwritten.
+
+`analyze --cleanup` removes only that successful run's result directory and its
+`/_quark/analysis/<job-id>` shuffle artifacts, after printing/saving results.
+The input is preserved for repeat analyses. Failed jobs and interrupted polling
+retain data for diagnostics; a submitted job can continue after the client exits.
+When finished with the dataset, remove its exact upload directory explicitly:
+
+```sh
+cargo run --release -p quark-cli --bin quark-cli -- \
+  fs delete --recursive '/taxi/<upload-uuid>'
+```
+
+The commands do not start/stop servers. `--coordinator 'http://[::1]:50000'`
+(the default) and `--timeout-secs` apply to both subcommands. Replication and
+compute threads are configured on the servers. Only the optional local sampled
+CSV is removed when the upload client exits normally.
+
 ## NYC taxi: separate server processes
 
 From the workspace root (requires `protoc`):

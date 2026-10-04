@@ -185,6 +185,8 @@ async fn run(
                     .to_string(),
                 "--compute-threads".into(),
                 args.compute_threads.to_string(),
+                "--log-name".into(),
+                format!("quark-worker-{index}"),
             ],
         )?;
         tokio::time::timeout(Duration::from_secs(30), async {

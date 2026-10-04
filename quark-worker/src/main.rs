@@ -149,6 +149,8 @@ fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
     let _guard = parent_context.attach();
 
     tracing::info_span!("incoming request",
+        otel.name = %path,
+        otel.kind = "server",
         rpc.system = "grpc",
         rpc.service = %service,
         rpc.method = %method,

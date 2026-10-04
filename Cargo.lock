@@ -1893,6 +1893,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2215,6 +2216,9 @@ dependencies = [
  "jiff",
  "quark-client",
  "quark-core",
+ "quark-test-support",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",
@@ -2281,6 +2285,7 @@ dependencies = [
  "http",
  "opentelemetry",
  "opentelemetry-http",
+ "opentelemetry_sdk",
  "petname",
  "prost",
  "quark-core",
@@ -2296,6 +2301,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "turmoil",
  "uuid",
@@ -2409,6 +2415,7 @@ dependencies = [
  "opendal",
  "opentelemetry",
  "opentelemetry-http",
+ "opentelemetry_sdk",
  "quark-client",
  "quark-compute-v2",
  "quark-coordinator",
@@ -2426,6 +2433,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "uuid",
 ]
 
