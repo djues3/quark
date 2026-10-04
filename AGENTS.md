@@ -15,6 +15,8 @@ cargo nextest run --locked --all-targets
 cargo test --locked --doc
 ```
 
+Due to some weirdness between rustc and btrfs, use `cargo nextest r --build-jobs 8` (or 6) when running tests. (same for `cargo test`). 
+
 Tests run under `cargo nextest run`; nextest does not support doctests, so the doc-test pass stays on `cargo test`. `Cargo.lock` is committed and CI builds `--locked`.
 
 ## Crate map

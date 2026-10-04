@@ -15,7 +15,8 @@ pub use expr::{
 };
 pub use logical::{CsvOptions, JobPlan, LogicalPlan, OutputFormat, Sink, SourceFormat};
 pub use physical::{
-    PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput, ShuffleSpec, SourcePartition,
+    BATCH_SHUFFLE_FORMAT, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput, ShuffleSpec,
+    SourcePartition,
 };
 pub use schema::{DataType, Field, Schema};
 pub use validate::{

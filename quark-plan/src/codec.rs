@@ -1,11 +1,14 @@
 use crate::{JobPlan, PhysicalTaskPlan};
 use serde::{Deserialize, Serialize};
 
-pub const PLAN_CODEC_VERSION: u16 = 2;
+pub const PLAN_CODEC_VERSION: u16 = 3;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct PlanEnvelope<T> {
     pub version: u16,
+    /// Only batch execution is currently supported by distributed workers.
+    #[serde(default)]
+    pub engine: String,
     pub payload: T,
 }
 
@@ -14,6 +17,7 @@ impl<T> PlanEnvelope<T> {
     pub fn new(payload: T) -> Self {
         Self {
             version: PLAN_CODEC_VERSION,
+            engine: "batch".into(),
             payload,
         }
     }
@@ -44,12 +48,17 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Co
     if envelope.version != PLAN_CODEC_VERSION {
         return Err(CodecError::UnsupportedVersion(envelope.version));
     }
+    if envelope.engine != "batch" {
+        return Err(CodecError::UnsupportedEngine(envelope.engine));
+    }
 
     serde_json::from_value(envelope.payload).map_err(|_| CodecError::Deserialize)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CodecError {
+    #[error("unsupported execution engine {0}")]
+    UnsupportedEngine(String),
     #[error("unsupported plan codec version {0}")]
     UnsupportedVersion(u16),
 
@@ -66,6 +75,37 @@ mod tests {
     use crate::{
         LogicalPlan, OutputFormat, PhysicalTaskKind, Sink, SourcePartition, col, line_schema, lit,
     };
+
+    #[test]
+    fn codec_rejects_missing_or_row_execution_engine() {
+        let plan = JobPlan {
+            input: LogicalPlan::TextFile {
+                path: "/input".into(),
+            },
+            input_schema: line_schema(),
+            sink: Sink::Save {
+                path: "/output".into(),
+                format: OutputFormat::JsonLines,
+            },
+        };
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&encode_plan(&plan).unwrap()).unwrap();
+        json["engine"] = "row".into();
+        assert_eq!(
+            decode_plan(&serde_json::to_vec(&json).unwrap()),
+            Err(CodecError::UnsupportedEngine("row".into()))
+        );
+        json.as_object_mut().unwrap().remove("engine");
+        assert_eq!(
+            decode_plan(&serde_json::to_vec(&json).unwrap()),
+            Err(CodecError::UnsupportedEngine(String::new()))
+        );
+        json["version"] = 2.into();
+        assert_eq!(
+            decode_plan(&serde_json::to_vec(&json).unwrap()),
+            Err(CodecError::UnsupportedVersion(2))
+        );
+    }
 
     #[test]
     fn final_schema_round_trip_and_version_checked_before_payload() {
@@ -100,7 +140,7 @@ mod tests {
             decode_physical_task_plan(&serde_json::to_vec(&json).unwrap()),
             Err(CodecError::Deserialize)
         );
-        for version in [1, 99] {
+        for version in [1, 2, 99] {
             json["version"] = version.into();
             let bytes = serde_json::to_vec(&json).unwrap();
             assert_eq!(

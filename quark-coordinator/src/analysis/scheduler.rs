@@ -52,11 +52,11 @@ impl AnalysisJobManager {
             proto::task_status_update::Status::Failed => proto::AnalysisTaskStatus::Failed,
         };
         let (job_id, failed) = if let Some(mut task) = self.tasks.get_mut(&update.task_id) {
-            // A Started/Running report racing with (or repeating after) a
-            // cancellation-triggered failure must not resurrect the task.
-            if task.status == proto::AnalysisTaskStatus::Failed
-                && task_status != proto::AnalysisTaskStatus::Failed
-            {
+            // Replayed or delayed reports cannot change an accepted terminal result.
+            if matches!(
+                task.status,
+                proto::AnalysisTaskStatus::Failed | proto::AnalysisTaskStatus::Succeeded
+            ) {
                 return;
             }
             let failed = task_status == proto::AnalysisTaskStatus::Failed;
@@ -76,8 +76,29 @@ impl AnalysisJobManager {
     }
 
     pub async fn handle_task_result(&self, result: proto::TaskResult) {
+        let Some(task) = self.tasks.get(&result.task_id).map(|task| task.clone()) else {
+            return;
+        };
+        if matches!(
+            task.status,
+            proto::AnalysisTaskStatus::Failed | proto::AnalysisTaskStatus::Succeeded
+        ) {
+            return;
+        }
+        if let Err(error) = validate_artifacts(&task, &result.shuffle_artifacts) {
+            self.handle_task_status(proto::TaskStatusUpdate {
+                task_id: result.task_id,
+                status: proto::task_status_update::Status::Failed as i32,
+                error: Some(format!("Task {} artifact report: {error}", task.task_id)),
+            })
+            .await;
+            return;
+        }
         let job_id = if let Some(mut task) = self.tasks.get_mut(&result.task_id) {
-            if task.status == proto::AnalysisTaskStatus::Failed {
+            if matches!(
+                task.status,
+                proto::AnalysisTaskStatus::Failed | proto::AnalysisTaskStatus::Succeeded
+            ) {
                 // A stale success report must not resurrect a task that was
                 // already failed (e.g. after cancellation propagation).
                 return;
@@ -93,6 +114,8 @@ impl AnalysisJobManager {
                     partition_index: artifact.partition_index,
                     path: artifact.path,
                     size_bytes: artifact.size_bytes,
+                    format: artifact.format,
+                    row_count: artifact.row_count,
                 })
                 .collect();
             task.job_id.clone()
@@ -178,8 +201,22 @@ impl AnalysisJobManager {
         }
 
         for (depends_on, task_ids) in ready_stages {
-            if !depends_on.is_empty() {
-                self.populate_final_stage_inputs(job_id, &depends_on, &task_ids);
+            let is_final = task_ids
+                .first()
+                .and_then(|id| self.tasks.get(id))
+                .is_some_and(|task| task.kind == super::TaskKind::FinalAggregate);
+            if (is_final || !depends_on.is_empty())
+                && let Err(error) = self.populate_final_stage_inputs(job_id, &depends_on, &task_ids)
+            {
+                if let Some(task_id) = task_ids.first() {
+                    self.handle_task_status(proto::TaskStatusUpdate {
+                        task_id: task_id.clone(),
+                        status: proto::task_status_update::Status::Failed as i32,
+                        error: Some(format!("Final stage preparation for {task_id}: {error}")),
+                    })
+                    .await;
+                }
+                return;
             }
 
             for task_id in task_ids {
@@ -191,28 +228,112 @@ impl AnalysisJobManager {
         }
     }
 
-    fn populate_final_stage_inputs(&self, job_id: &str, depends_on: &[u32], task_ids: &[String]) {
+    fn populate_final_stage_inputs(
+        &self,
+        job_id: &str,
+        depends_on: &[u32],
+        task_ids: &[String],
+    ) -> Result<(), String> {
         let artifacts = self.shuffle_artifacts_for(job_id, depends_on);
+        let mut destinations = std::collections::BTreeSet::new();
+        let mut prepared = Vec::new();
+        let mut aggregate_contract = None;
         for task_id in task_ids {
-            let Some(mut task) = self.tasks.get_mut(task_id) else {
-                continue;
-            };
-            let Ok(mut physical_plan) = decode_physical_task_plan(&task.command.execution_plan)
+            let task = self.tasks.get(task_id).ok_or("Missing final task")?;
+            let mut physical_plan = decode_physical_task_plan(&task.command.execution_plan)
+                .map_err(|error| error.to_string())?;
+            validate_task_identity(&task, &physical_plan)?;
+            if task.job_id != job_id || task.kind != super::TaskKind::FinalAggregate {
+                return Err(format!("Invalid final task {task_id}"));
+            }
+            let PhysicalTaskKind::FinalAggregate {
+                inputs,
+                group_exprs,
+                aggr_exprs,
+                aggregate_input_schema,
+                ..
+            } = &mut physical_plan.kind
             else {
-                continue;
+                return Err("Expected FinalAggregate task".into());
             };
-            let PhysicalTaskKind::FinalAggregate { inputs, .. } = &mut physical_plan.kind else {
-                continue;
-            };
+            let contract = (
+                aggregate_input_schema.clone(),
+                group_exprs.clone(),
+                aggr_exprs.clone(),
+            );
+            if aggregate_contract
+                .as_ref()
+                .is_some_and(|expected| expected != &contract)
+            {
+                return Err("Final aggregate contracts differ".into());
+            }
+            aggregate_contract = Some(contract);
+            if !destinations.insert(task.partition_index)
+                || (group_exprs.is_empty() && (task_ids.len() != 1 || task.partition_index != 0))
+            {
+                return Err("Invalid final partition topology".into());
+            }
             *inputs = artifacts
                 .iter()
                 .filter(|artifact| artifact.partition_index == task.partition_index)
                 .cloned()
                 .collect();
-            if let Ok(execution_plan) = encode_physical_task_plan(&physical_plan) {
-                task.command.execution_plan = execution_plan;
+            prepared.push((
+                task_id.clone(),
+                encode_physical_task_plan(&physical_plan).map_err(|error| error.to_string())?,
+            ));
+        }
+        if destinations.is_empty() || destinations.iter().copied().ne(0..task_ids.len() as u32) {
+            return Err("Invalid final partition topology".into());
+        }
+        for producer in self
+            .tasks
+            .iter()
+            .filter(|task| task.job_id == job_id && depends_on.contains(&task.stage_id))
+        {
+            let plan = decode_physical_task_plan(&producer.command.execution_plan)
+                .map_err(|error| error.to_string())?;
+            validate_task_identity(&producer, &plan)?;
+            if producer.kind != super::TaskKind::PartialAggregate
+                || producer.status != proto::AnalysisTaskStatus::Succeeded
+            {
+                return Err(format!(
+                    "Dependency {} is not a successful partial task",
+                    producer.task_id
+                ));
+            }
+            let PhysicalTaskKind::PartialAggregate {
+                shuffle,
+                input,
+                group_exprs,
+                aggr_exprs,
+                ..
+            } = plan.kind
+            else {
+                return Err("Expected PartialAggregate dependency".into());
+            };
+            if shuffle.partition_count as usize != destinations.len() {
+                return Err("Producer/reducer partition counts differ".into());
+            }
+            let schema = quark_plan::scan_schema(&input).map_err(|error| error.to_string())?;
+            if aggregate_contract.as_ref() != Some(&(schema, group_exprs, aggr_exprs)) {
+                return Err("Producer/reducer aggregate contracts differ".into());
             }
         }
+        if artifacts
+            .iter()
+            .any(|artifact| !destinations.contains(&artifact.partition_index))
+        {
+            return Err("Shuffle artifact has no final destination".into());
+        }
+        for (task_id, execution_plan) in prepared {
+            self.tasks
+                .get_mut(&task_id)
+                .ok_or("Missing final task")?
+                .command
+                .execution_plan = execution_plan;
+        }
+        Ok(())
     }
 
     fn shuffle_artifacts_for(&self, job_id: &str, stage_ids: &[u32]) -> Vec<ShuffleInput> {
@@ -335,4 +456,89 @@ impl AnalysisJobManager {
             job.error = None;
         }
     }
+}
+
+fn validate_artifacts(
+    task: &super::TaskState,
+    artifacts: &[proto::ShuffleArtifact],
+) -> Result<(), String> {
+    if artifacts.is_empty() && task.kind == super::TaskKind::ScanWrite {
+        return Ok(());
+    }
+    let plan = decode_physical_task_plan(&task.command.execution_plan)
+        .map_err(|error| error.to_string())?;
+    validate_task_identity(task, &plan)?;
+    if artifacts.is_empty() && matches!(plan.kind, PhysicalTaskKind::FinalAggregate { .. }) {
+        return Ok(());
+    }
+    let PhysicalTaskKind::PartialAggregate {
+        shuffle,
+        group_exprs,
+        ..
+    } = plan.kind
+    else {
+        return Err("Only partial tasks may report shuffle artifacts".into());
+    };
+    let mut partitions = std::collections::BTreeSet::new();
+    for artifact in artifacts {
+        if artifact.format != quark_plan::BATCH_SHUFFLE_FORMAT {
+            return Err(format!(
+                "Unsupported shuffle format {} for batch execution",
+                artifact.format
+            ));
+        }
+        if artifact.stage_id != task.stage_id
+            || artifact.partition_index >= shuffle.partition_count
+            || (group_exprs.is_empty() && artifact.partition_index != 0)
+            || !partitions.insert(artifact.partition_index)
+        {
+            return Err("Invalid shuffle artifact partition topology".into());
+        }
+        let expected = format!(
+            "{}/partition-{}/part-{}.arrow",
+            shuffle.base_path.trim_end_matches('/'),
+            artifact.partition_index,
+            task.task_id
+        );
+        if artifact.path != expected || artifact.size_bytes == 0 || artifact.row_count == 0 {
+            return Err("Invalid shuffle artifact path, size, or row count".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_task_identity(
+    task: &super::TaskState,
+    plan: &quark_plan::PhysicalTaskPlan,
+) -> Result<(), String> {
+    let kind = match plan.kind {
+        PhysicalTaskKind::ScanWrite { .. } => super::TaskKind::ScanWrite,
+        PhysicalTaskKind::PartialAggregate { .. } => super::TaskKind::PartialAggregate,
+        PhysicalTaskKind::FinalAggregate { .. } => super::TaskKind::FinalAggregate,
+    };
+    if plan.job_id != task.job_id
+        || plan.task_id != task.task_id
+        || plan.stage_id != task.stage_id
+        || task.command.job_id != task.job_id
+        || task.command.task_id != task.task_id
+        || task.command.partition_index != task.partition_index
+        || task.command.partition_path != task.partition_path
+        || kind != task.kind
+    {
+        return Err(format!(
+            "Task {} command, state, and plan metadata differ",
+            task.task_id
+        ));
+    }
+    if let PhysicalTaskKind::ScanWrite { source, .. }
+    | PhysicalTaskKind::PartialAggregate { source, .. } = &plan.kind
+        && (source.partition_index != task.partition_index
+            || source.block_id != task.partition_path)
+    {
+        return Err(format!(
+            "Task {} source partition metadata differ",
+            task.task_id
+        ));
+    }
+    Ok(())
 }

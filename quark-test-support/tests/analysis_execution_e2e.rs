@@ -175,6 +175,14 @@ async fn multi_producer_aggregate_uses_ipc_and_matches_single_block() {
             .unwrap();
         success(&cluster, &job.job_id).await;
         let rows = output(&cluster, name).await;
+        assert_eq!(
+            rows,
+            vec![
+                "{\"line\":\"a\",\"count\":3,\"sum\":6,\"avg\":2.0}",
+                "{\"line\":\"b\",\"count\":2,\"sum\":4,\"avg\":2.0}",
+                "{\"line\":\"c\",\"count\":1,\"sum\":2,\"avg\":2.0}",
+            ]
+        );
         if expected.is_empty() {
             expected = rows;
         } else {
@@ -219,14 +227,18 @@ async fn empty_global_aggregation_has_one_reducer_and_one_result() {
     init_tracing();
     let temp = TempDir::new().unwrap();
     let cluster = Cluster::boot(temp.path(), 1).await.unwrap();
-    for (name, data) in [("empty", &b""[..]), ("filtered", &b"a\nb\na\n"[..])] {
+    for (name, data, filter, expected) in [
+        ("empty", &b""[..], "absent", "{\"count\":0}"),
+        ("filtered", &b"a\nb\na\n"[..], "absent", "{\"count\":0}"),
+        ("nonempty", &b"a\nb\na\n"[..], "a", "{\"count\":2}"),
+    ] {
         upload(&cluster, name, data, 2).await;
         let job = context(&cluster)
             .await
             .text_file(format!("/events/{name}"))
             .lines()
             .unwrap()
-            .filter(col("line").eq(lit("absent")))
+            .filter(col("line").eq(lit(filter)))
             .unwrap()
             .aggregate([], [count().alias("count")])
             .unwrap()
@@ -242,9 +254,72 @@ async fn empty_global_aggregation_has_one_reducer_and_one_result() {
                 .count(),
             1
         );
-        assert_eq!(output(&cluster, name).await, vec!["{\"count\":0}"]);
+        assert_eq!(output(&cluster, name).await, vec![expected]);
     }
 }
+#[tokio::test]
+async fn empty_grouped_aggregation_completes_without_groups() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    for (name, data) in [
+        ("empty-grouped", &b""[..]),
+        ("filtered-grouped", &b"a\nb\n"[..]),
+    ] {
+        upload(&cluster, name, data, 2).await;
+        let job = context(&cluster)
+            .await
+            .text_file(format!("/events/{name}"))
+            .lines()
+            .unwrap()
+            .filter(col("line").eq(lit("absent")))
+            .unwrap()
+            .aggregate([col("line")], [count().alias("count")])
+            .unwrap()
+            .save(format!("/out/{name}"), OutputFormat::JsonLines)
+            .await
+            .unwrap();
+        success(&cluster, &job.job_id).await;
+        assert!(output(&cluster, name).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn failed_aggregate_partial_never_runs_final_tasks() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    upload(&cluster, "aggregate-error", b"a\nb\na\n", 2).await;
+    let job = context(&cluster)
+        .await
+        .text_file("/events/aggregate-error")
+        .lines()
+        .unwrap()
+        .with_column("bad", lit(1) / lit(0))
+        .unwrap()
+        .aggregate([col("line")], [sum(col("bad")).alias("sum")])
+        .unwrap()
+        .save("/out/aggregate-error", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    let state = wait_for_terminal_job(&cluster, &job.job_id).await.unwrap();
+    assert_eq!(
+        state.status,
+        proto::AnalysisJobStatus::Failed as i32,
+        "{state:?}"
+    );
+    assert!(
+        state
+            .tasks
+            .iter()
+            .filter(|task| task.task_id.contains("-stage-1-"))
+            .all(
+                |task| task.status == proto::AnalysisTaskStatus::Failed as i32
+                    && task.result_size_bytes == 0
+            )
+    );
+}
+
 #[tokio::test]
 async fn missing_partition_fails_job_without_predecessor_waits() {
     init_tracing();

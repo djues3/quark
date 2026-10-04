@@ -28,22 +28,9 @@ fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisErr
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::WithColumn { input, .. } => validate_supported_logical_plan(input),
         LogicalPlan::Aggregate {
-            input, aggr_exprs, ..
+            input, group_exprs, aggr_exprs,
         } => {
-            let schema = quark_plan::scan_schema(input).map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
             for aggr_expr in aggr_exprs {
-                if aggr_expr.function == AggregateFunction::Count {
-                    if aggr_expr.args.len() > 1 {
-                        return Err(AnalysisError::InvalidPlan("COUNT expects zero or one argument".into()));
-                    }
-                    for arg in &aggr_expr.args {
-                        quark_plan::infer_expr_type(&schema, arg).map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
-                    }
-                }
-                if matches!(aggr_expr.function, AggregateFunction::Min | AggregateFunction::Max)
-                    && aggr_expr.args.iter().any(|arg| quark_plan::infer_expr_type(&schema, arg) == Ok(quark_plan::DataType::Boolean)) {
-                    return Err(AnalysisError::InvalidPlan("Boolean MIN/MAX is not supported by batch aggregation".into()));
-                }
                 if aggr_expr.function == AggregateFunction::Median {
                     return Err(AnalysisError::InvalidPlan(
                         "Median aggregation is not supported by Plan 4 hash aggregation"
@@ -51,6 +38,10 @@ fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisErr
                     ));
                 }
             }
+            let schema = quark_plan::scan_schema(input)
+                .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+            quark_plan::aggregate_schema(&schema, group_exprs, aggr_exprs)
+                .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
             validate_supported_logical_plan(input)
         }
     }

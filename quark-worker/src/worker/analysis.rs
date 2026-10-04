@@ -15,6 +15,9 @@ mod reporting;
 mod storage;
 mod stream;
 
+#[cfg(test)]
+mod reconnect_tests;
+
 pub struct AnalysisDaemon {
     worker_id: u64,
     channel: Channel,

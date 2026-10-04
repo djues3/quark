@@ -168,10 +168,11 @@ mod tests {
             }),
         })
         .unwrap();
-        for (path, size) in [
-            ("/artifacts/invalid.arrow", data.len() as u64),
-            ("/artifacts/invalid.arrow", 99),
-            ("/artifacts/missing.arrow", 0),
+        for (path, size, format) in [
+            ("/artifacts/invalid.arrow", data.len() as u64, "arrow-ipc"),
+            ("/artifacts/invalid.arrow", 99, "arrow-ipc"),
+            ("/artifacts/missing.arrow", 0, "arrow-ipc"),
+            ("/artifacts/missing.arrow", 0, "rkyv"),
         ] {
             let plan = PhysicalTaskPlan {
                 job_id: "job".into(),
@@ -182,6 +183,8 @@ mod tests {
                     group_exprs: vec![],
                     aggr_exprs: vec![quark_plan::count().alias("count")],
                     inputs: vec![ShuffleInput {
+                        format: format.into(),
+                        row_count: 1,
                         stage_id: 0,
                         partition_index: 0,
                         path: path.into(),

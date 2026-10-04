@@ -2406,6 +2406,7 @@ dependencies = [
  "opentelemetry-http",
  "quark-client",
  "quark-compute-v2",
+ "quark-coordinator",
  "quark-core",
  "quark-plan",
  "quark-test-support",

@@ -56,4 +56,8 @@ pub struct ShuffleInput {
     pub partition_index: u32,
     pub path: String,
     pub size_bytes: u64,
+    pub format: String,
+    pub row_count: u64,
 }
+
+pub const BATCH_SHUFFLE_FORMAT: &str = "arrow-ipc";

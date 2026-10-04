@@ -108,9 +108,8 @@ pub(super) struct PreparedJob {
 pub struct AnalysisJobManager {
     pub(super) jobs: DashMap<String, JobState>,
     pub(super) tasks: DashMap<String, TaskState>,
-    /// Commands and head contexts queued per worker, awaiting a connected
-    /// stream. Draining a worker's queue and sending in order is what makes
-    /// delivery durable across worker (re)connects.
+    /// Task commands and cancellations queued per worker, awaiting a connected
+    /// stream. Queues survive worker reconnects, not coordinator restarts.
     pub(super) pending_messages: DashMap<WorkerId, VecDeque<proto::CoordinatorToWorker>>,
     pub(super) command_senders:
         DashMap<WorkerId, mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>>,
@@ -161,8 +160,7 @@ impl AnalysisJobManager {
             let Some(worker_id) = task.assigned_worker else {
                 continue;
             };
-            // A worker with a live stream may legitimately be slow (e.g. a
-            // chained successor waiting on its predecessor); only fail tasks
+            // A worker with a live stream may legitimately be slow; only fail tasks
             // whose worker has no connected stream at all.
             if self.command_senders.contains_key(&worker_id) {
                 continue;
@@ -179,11 +177,16 @@ impl AnalysisJobManager {
 
         for (task_id, job_id, error) in stale {
             if let Some(mut task) = self.tasks.get_mut(&task_id) {
+                if matches!(
+                    task.status,
+                    proto::AnalysisTaskStatus::Succeeded | proto::AnalysisTaskStatus::Failed
+                ) {
+                    continue;
+                }
                 task.status = proto::AnalysisTaskStatus::Failed;
                 task.error = Some(error.clone());
             }
-            // Propagate to dependents too: a successor on a *live* worker may
-            // be waiting on this task's head context, which will never arrive.
+            // Fail pending reducers and cancel other incomplete tasks too.
             self.fail_dependent_tasks(&job_id, &task_id).await;
             self.refresh_job_status(&job_id);
         }
@@ -343,6 +346,445 @@ mod tests {
         }
     }
 
+    async fn aggregate_fixture(
+        block_count: usize,
+        global: bool,
+    ) -> (AnalysisJobManager, JobState, Vec<proto::ExecuteTaskCommand>) {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(block_count).await;
+        let manager = AnalysisJobManager::new();
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Aggregate {
+                    input: Box::new(LogicalPlan::Lines {
+                        input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                    }),
+                    group_exprs: if global { vec![] } else { vec![col("line")] },
+                    aggr_exprs: vec![quark_plan::count().alias("count")],
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+        assert_ne!(state.status, proto::AnalysisJobStatus::Failed);
+        let commands = execute_commands(&manager.pending_messages(WorkerId(0)));
+        (manager, state, commands)
+    }
+
+    fn partial_result(
+        command: &proto::ExecuteTaskCommand,
+        partitions: &[u32],
+    ) -> proto::TaskResult {
+        let plan = decode_physical_task_plan(&command.execution_plan).unwrap();
+        let PhysicalTaskKind::PartialAggregate { shuffle, .. } = plan.kind else {
+            panic!("expected partial")
+        };
+        proto::TaskResult {
+            task_id: command.task_id.clone(),
+            result_data: vec![],
+            result_size_bytes: 16 * partitions.len() as u64,
+            shuffle_artifacts: partitions
+                .iter()
+                .map(|partition_index| proto::ShuffleArtifact {
+                    stage_id: 0,
+                    partition_index: *partition_index,
+                    path: format!(
+                        "{}/partition-{partition_index}/part-{}.arrow",
+                        shuffle.base_path, command.task_id
+                    ),
+                    size_bytes: 16,
+                    format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+                    row_count: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reducers_wait_for_all_producers_and_receive_exact_sparse_inputs() {
+        let (manager, state, commands) = aggregate_fixture(2, false).await;
+        manager
+            .handle_task_result(partial_result(&commands[0], &[0, 2]))
+            .await;
+        assert_eq!(
+            execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+            2
+        );
+        manager
+            .handle_task_result(partial_result(&commands[1], &[0, 1]))
+            .await;
+        let final_commands = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(final_commands.len(), 6);
+        for command in &final_commands[2..] {
+            let plan = decode_physical_task_plan(&command.execution_plan).unwrap();
+            let PhysicalTaskKind::FinalAggregate { inputs, .. } = plan.kind else {
+                panic!("expected final")
+            };
+            let expected = match command.partition_index {
+                0 => 2,
+                1 | 2 => 1,
+                _ => 0,
+            };
+            assert_eq!(inputs.len(), expected);
+            let expected_paths: std::collections::BTreeSet<_> = commands
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| match command.partition_index {
+                    0 => true,
+                    1 => *index == 1,
+                    2 => *index == 0,
+                    _ => false,
+                })
+                .map(|(_, producer)| {
+                    partial_result(producer, &[command.partition_index]).shuffle_artifacts[0]
+                        .path
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                inputs
+                    .iter()
+                    .map(|input| input.path.clone())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected_paths
+            );
+            assert!(
+                inputs
+                    .iter()
+                    .all(|input| input.partition_index == command.partition_index
+                        && input.format == "arrow-ipc"
+                        && input.row_count == 1)
+            );
+        }
+        // Duplicate reports must not replace accepted artifacts or redispatch finals.
+        manager
+            .handle_task_result(empty_task_result(commands[0].task_id.clone()))
+            .await;
+        assert_eq!(
+            manager
+                .tasks
+                .get(&commands[0].task_id)
+                .unwrap()
+                .shuffle_artifacts
+                .len(),
+            2
+        );
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_aggregate_reports_cannot_reopen_tasks_or_jobs() {
+        let (manager, state, commands) = aggregate_fixture(1, true).await;
+        manager
+            .handle_task_result(partial_result(&commands[0], &[0]))
+            .await;
+        let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+        manager
+            .handle_task_result(empty_task_result(all[1].task_id.clone()))
+            .await;
+        for command in &all {
+            for status in [
+                proto::task_status_update::Status::Started,
+                proto::task_status_update::Status::Running,
+                proto::task_status_update::Status::Failed,
+            ] {
+                manager
+                    .handle_task_status(proto::TaskStatusUpdate {
+                        task_id: command.task_id.clone(),
+                        status: status as i32,
+                        error: Some("late report".into()),
+                    })
+                    .await;
+            }
+            manager
+                .handle_task_result(empty_task_result(command.task_id.clone()))
+                .await;
+            assert_eq!(
+                manager.tasks.get(&command.task_id).unwrap().status,
+                proto::AnalysisTaskStatus::Succeeded
+            );
+        }
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_metadata_and_engine_mismatches_fail_even_without_artifacts() {
+        for case in 0..6 {
+            let (manager, state, commands) = aggregate_fixture(1, false).await;
+            {
+                let mut task = manager.tasks.get_mut(&commands[0].task_id).unwrap();
+                match case {
+                    0 => task.command.job_id = "foreign".into(),
+                    1 => task.command.partition_index += 1,
+                    2 => task.command.partition_path = "foreign".into(),
+                    _ => {
+                        let json = String::from_utf8(task.command.execution_plan.clone()).unwrap();
+                        task.command.execution_plan = match case {
+                            3 => json
+                                .replace("\"engine\":\"batch\"", "\"engine\":\"row\"")
+                                .into_bytes(),
+                            4 => {
+                                let mut plan =
+                                    decode_physical_task_plan(&task.command.execution_plan)
+                                        .unwrap();
+                                plan.stage_id = 9;
+                                quark_plan::encode_physical_task_plan(&plan).unwrap()
+                            }
+                            _ => json.replace("\"version\":3", "\"version\":2").into_bytes(),
+                        };
+                    }
+                }
+            }
+            manager
+                .handle_task_result(empty_task_result(commands[0].task_id.clone()))
+                .await;
+            assert_eq!(
+                manager.get_job(&state.job_id).unwrap().status,
+                proto::AnalysisJobStatus::Failed
+            );
+            assert_eq!(
+                execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_watchdog_failure_cancels_pending_reducers() {
+        let (manager, state, commands) = aggregate_fixture(2, false).await;
+        manager
+            .tasks
+            .get_mut(&commands[0].task_id)
+            .unwrap()
+            .started_at = Some(Instant::now() - Duration::from_secs(10));
+        manager.sweep_stale_tasks(Duration::from_secs(1)).await;
+        for command in commands {
+            manager
+                .handle_task_result(partial_result(&command, &[0]))
+                .await;
+        }
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Failed
+        );
+        assert!(
+            state.stages[1].task_ids.iter().all(
+                |id| manager.tasks.get(id).unwrap().status == proto::AnalysisTaskStatus::Failed
+            )
+        );
+        assert_eq!(
+            execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_artifact_reports_fail_job_and_never_dispatch_finals() {
+        for case in 0..7 {
+            let (manager, state, commands) = aggregate_fixture(2, false).await;
+            let mut result = partial_result(&commands[0], &[0]);
+            match case {
+                0 => result.shuffle_artifacts[0].format = "rkyv".into(),
+                1 => result.shuffle_artifacts[0].stage_id = 1,
+                2 => result.shuffle_artifacts[0].partition_index = DEFAULT_SHUFFLE_PARTITIONS,
+                3 => result.shuffle_artifacts[0].path = "/foreign/artifact.arrow".into(),
+                4 => result.shuffle_artifacts[0].row_count = 0,
+                5 => result.shuffle_artifacts[0].size_bytes = 0,
+                _ => result
+                    .shuffle_artifacts
+                    .push(result.shuffle_artifacts[0].clone()),
+            }
+            manager.handle_task_result(result).await;
+            manager
+                .handle_task_result(partial_result(&commands[1], &[0]))
+                .await;
+            let job = manager.get_job(&state.job_id).unwrap();
+            assert_eq!(job.status, proto::AnalysisJobStatus::Failed);
+            assert!(job.error.is_some());
+            assert_eq!(
+                execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_final_plans_and_topology_fail_before_dispatch() {
+        for case in 0..7 {
+            let (manager, state, commands) = aggregate_fixture(1, false).await;
+            let final_id = &state.stages[1].task_ids[0];
+            {
+                let mut task = manager.tasks.get_mut(final_id).unwrap();
+                match case {
+                    0 => task.command.execution_plan = b"invalid".to_vec(),
+                    1 | 2 => {
+                        task.partition_index = if case == 1 { 1 } else { 9 };
+                        task.command.partition_index = task.partition_index;
+                    }
+                    3 => {
+                        let mut plan =
+                            decode_physical_task_plan(&task.command.execution_plan).unwrap();
+                        let PhysicalTaskKind::FinalAggregate { aggr_exprs, .. } = &mut plan.kind
+                        else {
+                            panic!("expected final")
+                        };
+                        aggr_exprs[0].alias = Some("different".into());
+                        task.command.execution_plan =
+                            quark_plan::encode_physical_task_plan(&plan).unwrap();
+                    }
+                    4 => task.command.job_id = "foreign".into(),
+                    5 => {
+                        let json = String::from_utf8(task.command.execution_plan.clone()).unwrap();
+                        task.command.execution_plan = json
+                            .replace("\"engine\":\"batch\"", "\"engine\":\"row\"")
+                            .into_bytes();
+                    }
+                    _ => {
+                        let mut plan =
+                            decode_physical_task_plan(&task.command.execution_plan).unwrap();
+                        plan.task_id = "foreign".into();
+                        task.command.execution_plan =
+                            quark_plan::encode_physical_task_plan(&plan).unwrap();
+                    }
+                }
+            }
+            manager
+                .handle_task_result(partial_result(&commands[0], &[0]))
+                .await;
+            assert_eq!(
+                manager.get_job(&state.job_id).unwrap().status,
+                proto::AnalysisJobStatus::Failed
+            );
+            assert_eq!(
+                execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shuffle_directories_match_global_and_grouped_topology() {
+        for global in [true, false] {
+            let (fs, blocks, cluster, source_path) = fixture_with_file(0).await;
+            let manager = AnalysisJobManager::new();
+            let state = manager
+                .submit_job(
+                    Vec::new(),
+                    job_plan(LogicalPlan::Aggregate {
+                        input: Box::new(LogicalPlan::Lines {
+                            input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                        }),
+                        group_exprs: if global { vec![] } else { vec![col("line")] },
+                        aggr_exprs: vec![quark_plan::count().alias("count")],
+                    }),
+                    &fs,
+                    &blocks,
+                    &cluster,
+                )
+                .await;
+            assert_ne!(state.status, proto::AnalysisJobStatus::Failed);
+            let directories = fs
+                .list_directory(&format!(
+                    "/_quark/analysis/{}/shuffle/stage-0",
+                    state.job_id
+                ))
+                .await
+                .unwrap();
+            assert_eq!(directories.len(), state.stages[1].task_ids.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn global_topology_has_one_destination_even_without_source_blocks() {
+        for block_count in [0, 2] {
+            let (manager, state, commands) = aggregate_fixture(block_count, true).await;
+            assert_eq!(state.stages[1].task_ids.len(), 1);
+            for command in commands.iter().take(block_count) {
+                let plan = decode_physical_task_plan(&command.execution_plan).unwrap();
+                let PhysicalTaskKind::PartialAggregate { shuffle, .. } = plan.kind else {
+                    panic!("expected partial")
+                };
+                assert_eq!(shuffle.partition_count, 1);
+                manager
+                    .handle_task_result(partial_result(command, &[0]))
+                    .await;
+            }
+            let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+            assert_eq!(all.len(), block_count + 1);
+            assert_eq!(all.last().unwrap().partition_index, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_partial_cancels_aggregate_job_and_stale_success_is_ignored() {
+        let (manager, state, commands) = aggregate_fixture(2, false).await;
+        manager
+            .handle_task_status(proto::TaskStatusUpdate {
+                task_id: commands[0].task_id.clone(),
+                status: proto::task_status_update::Status::Failed as i32,
+                error: Some("compute failed".into()),
+            })
+            .await;
+        for command in &commands {
+            manager
+                .handle_task_result(partial_result(command, &[0]))
+                .await;
+        }
+        let job = manager.get_job(&state.job_id).unwrap();
+        assert_eq!(job.status, proto::AnalysisJobStatus::Failed);
+        assert!(
+            state.task_ids.iter().all(
+                |id| manager.tasks.get(id).unwrap().status == proto::AnalysisTaskStatus::Failed
+            )
+        );
+        assert_eq!(
+            execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+            2
+        );
+        assert!(
+            manager
+                .pending_messages(WorkerId(0))
+                .iter()
+                .any(|message| matches!(
+                    message.message,
+                    Some(proto::coordinator_to_worker::Message::TaskCancelled(_))
+                ))
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_producer_partition_count_fails_final_preparation() {
+        let (manager, state, commands) = aggregate_fixture(1, false).await;
+        let mut plan = decode_physical_task_plan(&commands[0].execution_plan).unwrap();
+        let PhysicalTaskKind::PartialAggregate { shuffle, .. } = &mut plan.kind else {
+            panic!("expected partial")
+        };
+        shuffle.partition_count += 1;
+        manager
+            .tasks
+            .get_mut(&commands[0].task_id)
+            .unwrap()
+            .command
+            .execution_plan = quark_plan::encode_physical_task_plan(&plan).unwrap();
+        manager
+            .handle_task_result(empty_task_result(commands[0].task_id.clone()))
+            .await;
+        let job = manager.get_job(&state.job_id).unwrap();
+        assert_eq!(job.status, proto::AnalysisJobStatus::Failed);
+        assert!(job.error.unwrap().contains("partition counts differ"));
+        assert_eq!(
+            execute_commands(&manager.pending_messages(WorkerId(0))).len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn submit_job_registers_job_before_flushing_task_commands() {
         let (fs, blocks, cluster, source_path) = fixture_with_file(1).await;
@@ -453,8 +895,10 @@ mod tests {
                 shuffle_artifacts: vec![proto::ShuffleArtifact {
                     stage_id: 0,
                     partition_index: 0,
-                    path: "/_quark/analysis/job/shuffle/stage-0/partition-0/part-0.arrow"
-                        .to_string(),
+                    path: format!(
+                        "/_quark/analysis/{}/shuffle/stage-0/partition-0/part-{}.arrow",
+                        state.job_id, initial_commands[0].task_id
+                    ),
                     size_bytes: 16,
                     format: "arrow-ipc".into(),
                     row_count: 1,

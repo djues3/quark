@@ -143,6 +143,11 @@ pub(super) async fn shuffle(
     let mut reader = storage::reader(addr, worker).await?;
     let mut artifacts = Vec::with_capacity(inputs.len());
     for input in inputs {
+        ensure!(
+            input.format == quark_plan::BATCH_SHUFFLE_FORMAT,
+            "Unsupported shuffle format {} for batch execution",
+            input.format
+        );
         let bytes = reader.read_to_bytes(&input.path).await?;
         ensure!(
             bytes.len() as u64 == input.size_bytes,

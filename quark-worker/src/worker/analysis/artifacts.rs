@@ -43,12 +43,16 @@ pub(super) async fn upload(
                 .checked_add(meta.byte_size)
                 .ok_or_else(|| anyhow::anyhow!("Artifact size overflow"))?;
             if let Some(partition_index) = meta.shuffle_partition {
+                ensure!(
+                    meta.format == quark_compute_v2::task::ArtifactFormat::ArrowIpc,
+                    "Batch shuffle requires Arrow IPC"
+                );
                 result.shuffle_artifacts.push(proto::ShuffleArtifact {
                     stage_id,
                     partition_index,
                     path: meta.path,
                     size_bytes: meta.byte_size,
-                    format: "arrow-ipc".into(),
+                    format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
                     row_count: meta.row_count as u64,
                 });
             }

@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
+arrow = { workspace = true }
 bytes = { workspace = true }
 quark-client = { workspace = true }
 tempfile = { workspace = true }

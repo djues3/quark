@@ -4,6 +4,10 @@ use crate::{
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error("COUNT expects zero or one argument")]
+    InvalidCountArity,
+    #[error("Boolean MIN/MAX is not supported by batch aggregation")]
+    BooleanMinMax,
     #[error("unsupported scan plan: {0}")]
     UnsupportedScan(String),
     #[error("duplicate field `{0}`")]
@@ -72,7 +76,10 @@ pub fn infer_expr_type(schema: &Schema, expr: &Expr) -> Result<DataType> {
             .ok_or_else(|| PlanError::UnknownColumn(name.clone())),
         Expr::Literal(literal) => Ok(literal_type(literal)),
         Expr::Alias { expr, .. } => infer_expr_type(schema, expr),
-        Expr::Cast { data_type, .. } => Ok(data_type.clone()),
+        Expr::Cast { expr, data_type } => {
+            infer_expr_type(schema, expr)?;
+            Ok(data_type.clone())
+        }
         Expr::Unary { op, expr } => infer_unary_type(schema, *op, expr),
         Expr::Binary { op, left, right } => infer_binary_type(schema, *op, left, right),
     }
@@ -191,7 +198,11 @@ fn infer_binary_type(schema: &Schema, op: BinaryOp, left: &Expr, right: &Expr) -
 
 fn validate_aggregate_expr(schema: &Schema, expr: &AggregateExpr) -> Result<()> {
     match expr.function {
-        AggregateFunction::Count => Ok(()),
+        AggregateFunction::Count => match expr.args.as_slice() {
+            [] => Ok(()),
+            [arg] => infer_expr_type(schema, arg).map(|_| ()),
+            _ => Err(PlanError::InvalidCountArity),
+        },
         AggregateFunction::CountIf => match expr.args.as_slice() {
             [predicate] => validate_predicate(schema, predicate),
             _ => Err(PlanError::MissingOutputName),
@@ -200,7 +211,12 @@ fn validate_aggregate_expr(schema: &Schema, expr: &AggregateExpr) -> Result<()> 
             validate_single_numeric_aggregate_arg(schema, expr)
         }
         AggregateFunction::Min | AggregateFunction::Max => {
-            validate_single_aggregate_arg(schema, expr).map(|_| ())
+            let data_type = validate_single_aggregate_arg(schema, expr)?;
+            if data_type == DataType::Boolean {
+                Err(PlanError::BooleanMinMax)
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -300,6 +316,42 @@ mod tests {
             Field::new("ok", DataType::Boolean, false),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn aggregate_validation_rejects_invalid_count_and_boolean_min_max() {
+        let schema = test_schema();
+        for args in [
+            vec![col("missing")],
+            vec![col("missing").cast(DataType::Int64)],
+            vec![col("line"), col("line")],
+        ] {
+            let expr = AggregateExpr {
+                function: AggregateFunction::Count,
+                args,
+                alias: Some("count".into()),
+            };
+            assert!(aggregate_schema(&schema, &[], &[expr]).is_err());
+        }
+        for function in [AggregateFunction::Min, AggregateFunction::Max] {
+            let expr = AggregateExpr {
+                function,
+                args: vec![col("ok")],
+                alias: Some("value".into()),
+            };
+            assert_eq!(
+                aggregate_schema(&schema, &[], &[expr]),
+                Err(PlanError::BooleanMinMax)
+            );
+        }
+        for args in [vec![], vec![col("line")]] {
+            let expr = AggregateExpr {
+                function: AggregateFunction::Count,
+                args,
+                alias: Some("count".into()),
+            };
+            aggregate_schema(&schema, &[], &[expr]).unwrap();
+        }
     }
 
     #[test]

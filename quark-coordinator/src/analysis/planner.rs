@@ -40,8 +40,8 @@ impl AnalysisJobManager {
             )));
         };
 
-        if matches!(plan.input, LogicalPlan::Aggregate { .. }) {
-            ensure_shuffle_directories(fs, job_id, DEFAULT_SHUFFLE_PARTITIONS).await?;
+        if let LogicalPlan::Aggregate { group_exprs, .. } = &plan.input {
+            ensure_shuffle_directories(fs, job_id, aggregate_partition_count(group_exprs)).await?;
         }
 
         plan_physical_tasks(job_id, plan, source_path, source_blocks, blocks, cluster)
@@ -69,6 +69,14 @@ fn select_worker(
                 .unwrap_or(false)
         })
         .ok_or(AnalysisError::NoAvailableWorker(block_id))
+}
+
+fn aggregate_partition_count(group_exprs: &[quark_plan::Expr]) -> u32 {
+    if group_exprs.is_empty() {
+        1
+    } else {
+        DEFAULT_SHUFFLE_PARTITIONS
+    }
 }
 
 fn select_reduce_workers(cluster: &Registry) -> Result<Vec<WorkerId>, AnalysisError> {
@@ -199,7 +207,7 @@ fn plan_aggregate_tasks(
     let mut partial_task_ids = Vec::with_capacity(source_blocks.len());
     let block_count = source_blocks.len();
     let shuffle = ShuffleSpec {
-        partition_count: DEFAULT_SHUFFLE_PARTITIONS,
+        partition_count: aggregate_partition_count(group_exprs),
         base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
     };
 
@@ -253,11 +261,7 @@ fn plan_aggregate_tasks(
 
     let reduce_workers = select_reduce_workers(cluster)?;
     // Global aggregation has exactly one owning reducer, including empty input.
-    let final_partition_count = if group_exprs.is_empty() {
-        1
-    } else {
-        DEFAULT_SHUFFLE_PARTITIONS
-    };
+    let final_partition_count = shuffle.partition_count;
     let mut final_task_ids = Vec::with_capacity(final_partition_count as usize);
     for partition_index in 0..final_partition_count {
         let reduce_worker = reduce_workers[partition_index as usize % reduce_workers.len()];
