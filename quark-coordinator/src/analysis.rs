@@ -1287,40 +1287,30 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_unimplemented_csv_source() {
+    fn validation_accepts_csv_source_without_embedded_newlines() {
         let plan = job_plan(LogicalPlan::Csv {
             path: "/events/requests.csv".to_string(),
             schema: schema(),
             options: CsvOptions::default(),
         });
 
-        assert!(
-            validate_supported_plan(&plan)
-                .unwrap_err()
-                .to_string()
-                .contains("text inputs only")
-        );
+        validate_supported_plan(&plan).unwrap();
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.csv");
     }
 
     #[test]
-    fn validation_rejects_unimplemented_json_lines_source() {
+    fn validation_accepts_json_lines_source() {
         let plan = job_plan(LogicalPlan::JsonLines {
             path: "/events/requests.jsonl".to_string(),
             schema: schema(),
         });
 
-        assert!(
-            validate_supported_plan(&plan)
-                .unwrap_err()
-                .to_string()
-                .contains("text inputs only")
-        );
+        validate_supported_plan(&plan).unwrap();
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.jsonl");
     }
 
     #[test]
-    fn validation_rejects_structured_source_under_relational_nodes() {
+    fn validation_accepts_structured_source_under_relational_nodes() {
         let plan = job_plan(LogicalPlan::Project {
             input: Box::new(LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::Csv {
@@ -1333,8 +1323,37 @@ mod tests {
             exprs: vec![col("path")],
         });
 
-        assert!(validate_supported_plan(&plan).is_err());
+        validate_supported_plan(&plan).unwrap();
         assert_eq!(source_path(&plan.input).unwrap(), "/events/requests.csv");
+    }
+
+    #[test]
+    fn validation_rejects_unsupported_csv_options() {
+        for options in [
+            CsvOptions {
+                has_embedded_newlines: true,
+                ..Default::default()
+            },
+            CsvOptions {
+                delimiter: b'\n',
+                ..Default::default()
+            },
+            CsvOptions {
+                delimiter: b'\r',
+                ..Default::default()
+            },
+            CsvOptions {
+                delimiter: b'"',
+                ..Default::default()
+            },
+        ] {
+            let plan = job_plan(LogicalPlan::Csv {
+                path: "/input.csv".into(),
+                schema: schema(),
+                options,
+            });
+            assert!(validate_supported_plan(&plan).is_err());
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub enum ComputeError {
     WrongDataType(&'static str),
     #[error("Plan error: {0}")]
     PlanError(String),
+    #[error("Invalid structured input: {0}")]
+    InvalidStructuredInput(String),
     #[error("Internal error: {0}")]
     InternalError(String),
 }

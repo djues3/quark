@@ -14,9 +14,10 @@ use quark_worker::worker::{
 };
 use std::fmt::Debug;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::codegen::http;
 use tonic::transport::{Channel, Server};
 use tower::ServiceBuilder;
@@ -97,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
                 .map_request(accept_trace),
         )
         .add_service(WorkerServiceServer::new(worker))
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+        .serve_with_incoming_shutdown(grpc_incoming(listener), async move {
             let _ = server_shutdown_rx.await;
         });
     let mut server_handle = tokio::spawn(server);
@@ -122,6 +123,18 @@ async fn main() -> anyhow::Result<()> {
     server_result.context("grpc server task failed")??;
 
     Ok(())
+}
+
+fn grpc_incoming(listener: TcpListener) -> impl Stream<Item = std::io::Result<TcpStream>> {
+    // Bind before registration so port 0 advertises the actual bound port.
+    // Tonic ignores its TCP settings for custom incoming streams, so configure
+    // every accepted socket here to avoid Nagle/delayed-ACK latency on small RPCs.
+    TcpListenerStream::new(listener).map(|accepted| {
+        accepted.and_then(|socket| {
+            socket.set_nodelay(true)?;
+            Ok(socket)
+        })
+    })
 }
 
 fn make_span<B: Debug>(request: &http::Request<B>) -> tracing::Span {
@@ -176,4 +189,23 @@ async fn register_with_coordinator(
     info!("Successfully registered with coordinator.");
 
     Ok((res.id, res.node_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn grpc_incoming_enables_nodelay_on_every_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = grpc_incoming(listener);
+
+        for _ in 0..3 {
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), incoming.next());
+            let _client = client.unwrap();
+            let socket = accepted.unwrap().unwrap();
+            assert!(socket.nodelay().unwrap());
+        }
+    }
 }

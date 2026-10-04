@@ -6,7 +6,7 @@ use bytes::Bytes;
 use opendal::Operator;
 use quark_compute_v2::{
     exec::source::BatchSource,
-    input::{FormatFramer, Framing, Partition, text::TextFormat},
+    input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
 };
 use quark_plan::{LogicalPlan, ShuffleInput, SourcePartition};
 use std::{num::NonZero, sync::Arc};
@@ -16,14 +16,16 @@ use uuid::Uuid;
 
 const EXTENSION_SIZE: u64 = 64 * 1024;
 
-fn text_source(plan: &LogicalPlan) -> anyhow::Result<()> {
+fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     match plan {
-        LogicalPlan::TextFile { .. } => Ok(()),
+        LogicalPlan::TextFile { .. } | LogicalPlan::JsonLines { .. } | LogicalPlan::Csv { .. } => {
+            Ok(plan)
+        }
         LogicalPlan::Lines { input }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::WithColumn { input, .. } => text_source(input),
-        _ => anyhow::bail!("Batch workers currently support text inputs only"),
+        | LogicalPlan::WithColumn { input, .. } => source_plan(input),
+        _ => anyhow::bail!("Unsupported scan source"),
     }
 }
 
@@ -36,7 +38,7 @@ pub(super) async fn scan(
     permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Box<dyn BatchSource>> {
-    text_source(logical)?;
+    let logical_source = source_plan(logical)?.clone();
     let mut reader = storage::reader(addr, worker).await?;
     // Upload completion can precede the heartbeat publishing finalized sizes.
     // Zero sizes cannot define file offsets; wait boundedly, without a compute
@@ -75,6 +77,51 @@ pub(super) async fn scan(
     let file_size = metadata.blocks.iter().try_fold(0u64, |offset, b| {
         offset.checked_add(b.size).context("File size overflow")
     })?;
+    // Header lookup is independent of source partition ownership. It can span
+    // multiple blocks, and no worker waits for another scan's header context.
+    let mut header = Vec::new();
+    if matches!(&logical_source, LogicalPlan::Csv { options, .. } if options.has_header) {
+        loop {
+            ensure!(
+                !cancel.is_cancelled(),
+                "Task cancelled while reading CSV header"
+            );
+            if let Some(end) =
+                StructuredFormat::csv_header_end(&header, header.len() as u64 == file_size)
+            {
+                header.truncate(end);
+                break;
+            }
+            let start = header.len() as u64;
+            let end = start.saturating_add(EXTENSION_SIZE).min(file_size);
+            header.extend(
+                reader
+                    .read_range_to_bytes(&source.source_path, start..end)
+                    .await?,
+            );
+        }
+    }
+    let format: Arc<dyn FormatFramer> = run_blocking(permits, cancel, move || {
+        let size = NonZero::new(2048).unwrap();
+        let format: Arc<dyn FormatFramer> = match logical_source {
+            LogicalPlan::TextFile { .. } => Arc::new(TextFormat::new(size)),
+            LogicalPlan::JsonLines { schema, .. } => Arc::new(StructuredFormat::json_lines(
+                quark_compute_v2::schema::to_arrow_schema(&schema),
+                size,
+            )),
+            LogicalPlan::Csv {
+                schema, options, ..
+            } => Arc::new(StructuredFormat::csv(
+                quark_compute_v2::schema::to_arrow_schema(&schema),
+                &options,
+                &header,
+                size,
+            )?),
+            _ => unreachable!("source_plan returns only sources"),
+        };
+        Ok(format)
+    })
+    .await?;
     let end = start
         .checked_add(block.size)
         .context("Partition end overflow")?;
@@ -115,10 +162,8 @@ pub(super) async fn scan(
             file_size,
         );
         let retry = partition.clone();
-        let framed = run_blocking(permits, cancel, move || {
-            Ok(TextFormat::new(NonZero::new(2048).unwrap()).frame(&partition)?)
-        })
-        .await?;
+        let format = format.clone();
+        let framed = run_blocking(permits, cancel, move || Ok(format.frame(&partition)?)).await?;
         match framed {
             Framing::Complete(source) => return Ok(source),
             Framing::NeedsMoreData(_) => {

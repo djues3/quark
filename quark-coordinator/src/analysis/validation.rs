@@ -15,9 +15,20 @@ pub(super) fn validate_supported_plan(plan: &JobPlan) -> Result<(), AnalysisErro
 fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisError> {
     match plan {
         LogicalPlan::TextFile { .. } => Ok(()),
-        LogicalPlan::Csv { .. } | LogicalPlan::JsonLines { .. } => Err(AnalysisError::UnsupportedSource(
-            "Batch workers currently support text inputs only; JSONL/CSV readers are not implemented".into(),
-        )),
+        LogicalPlan::JsonLines { .. } => Ok(()),
+        LogicalPlan::Csv { options, .. } => {
+            if options.has_embedded_newlines {
+                return Err(AnalysisError::UnsupportedSource(
+                    "CSV embedded newlines are not supported".into(),
+                ));
+            }
+            if matches!(options.delimiter, b'\n' | b'\r' | b'"') {
+                return Err(AnalysisError::InvalidPlan(
+                    "CSV delimiter cannot be a newline or quote".into(),
+                ));
+            }
+            Ok(())
+        }
         LogicalPlan::Lines { input } => match input.as_ref() {
             LogicalPlan::TextFile { .. } => Ok(()),
             _ => Err(AnalysisError::InvalidPlan(
@@ -28,7 +39,9 @@ fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisErr
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::WithColumn { input, .. } => validate_supported_logical_plan(input),
         LogicalPlan::Aggregate {
-            input, group_exprs, aggr_exprs,
+            input,
+            group_exprs,
+            aggr_exprs,
         } => {
             for aggr_expr in aggr_exprs {
                 if aggr_expr.function == AggregateFunction::Median {

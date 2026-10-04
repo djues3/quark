@@ -8,7 +8,44 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 pub mod concat;
+pub mod structured;
 pub mod text;
+
+/// The complete newline-delimited records whose first byte belongs to this partition.
+/// All record formats without embedded physical newlines share this ownership rule.
+fn newline_records(input: &Partition) -> std::result::Result<Range<usize>, ExtensionDirection> {
+    let nominal = input.nominal_range;
+    let start = if input.is_first() || (nominal.start > 0 && input.data[nominal.start - 1] == b'\n')
+    {
+        nominal.start
+    } else {
+        match input.data[nominal].iter().position(|&byte| byte == b'\n') {
+            Some(relative) => nominal.start + relative + 1,
+            None => {
+                return Ok(Range {
+                    start: nominal.end,
+                    end: nominal.end,
+                });
+            }
+        }
+    };
+    if start >= nominal.end {
+        return Ok(Range { start, end: start });
+    }
+    let end = if input.data[nominal.end - 1] == b'\n' {
+        nominal.end
+    } else {
+        match input.data[nominal.end..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            Some(relative) => nominal.end + relative + 1,
+            None if input.start + input.data.len() as u64 == input.file_size => input.data.len(),
+            None => return Err(ExtensionDirection::Suffix),
+        }
+    };
+    Ok(Range { start, end })
+}
 
 /// Prepares byte partitions of a record-oriented format for decoding.
 ///

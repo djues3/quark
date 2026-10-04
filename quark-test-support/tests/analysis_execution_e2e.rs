@@ -95,6 +95,217 @@ async fn scan(cluster: &Cluster, name: &str, data: &[u8], size: usize) -> Vec<St
     output(cluster, name).await
 }
 
+fn structured_schema() -> Schema {
+    Schema::new([
+        Field::new("key", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, true),
+        Field::new("flag", DataType::Boolean, true),
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn structured_readers_support_transforms_and_distributed_aggregates() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let cases = [
+        (
+            "jsonl",
+            "{\"key\":\"α\",\"n\":2,\"flag\":true}\r\n{\"key\":\"α\",\"n\":4,\"flag\":false}\n{\"key\":\"β\",\"n\":null}\n{\"key\":\"α\",\"n\":12,\"flag\":true}",
+        ),
+        (
+            "csv",
+            "\r\nflag;ignored;n;key\r\ntrue;x;2;α\r\nfalse;y;4;α\n;z;;β\ntrue;q;12;α",
+        ),
+        ("headerless", "α,2,true\r\nα,4,false\nβ,,\nα,12,true"),
+    ];
+    for (format, data) in cases {
+        for block_size in [3, 4096] {
+            let name = format!("{format}-{block_size}");
+            upload(&cluster, &name, data.as_bytes(), block_size).await;
+            let ctx = context(&cluster).await;
+            let path = format!("/events/{name}");
+            let dataset = match format {
+                "jsonl" => ctx.json_lines(path, structured_schema()),
+                "csv" => ctx.csv_with_options(
+                    path,
+                    structured_schema(),
+                    CsvOptions {
+                        delimiter: b';',
+                        ..Default::default()
+                    },
+                ),
+                _ => ctx.csv_with_options(
+                    path,
+                    structured_schema(),
+                    CsvOptions {
+                        has_header: false,
+                        ..Default::default()
+                    },
+                ),
+            };
+            let scan_name = format!("{name}-scan");
+            cluster
+                .connect(ClientIdentity::new_client(122))
+                .await
+                .unwrap()
+                .create_directory(&format!("/out/{scan_name}"))
+                .await
+                .unwrap();
+            let job = dataset
+                .clone()
+                .filter(col("key").eq(lit("α")))
+                .unwrap()
+                .with_column("incremented", col("n") + lit(1))
+                .unwrap()
+                .select([col("key"), col("incremented")])
+                .unwrap()
+                .save(format!("/out/{scan_name}"), OutputFormat::JsonLines)
+                .await
+                .unwrap();
+            success(&cluster, &job.job_id).await;
+            assert_eq!(
+                output(&cluster, &scan_name).await,
+                vec![
+                    "{\"key\":\"α\",\"incremented\":13}",
+                    "{\"key\":\"α\",\"incremented\":3}",
+                    "{\"key\":\"α\",\"incremented\":5}",
+                ]
+            );
+            let job = dataset
+                .aggregate(
+                    [col("key")],
+                    [
+                        count().alias("count"),
+                        sum(col("n")).alias("sum"),
+                        avg(col("n")).alias("avg"),
+                        min(col("n")).alias("min"),
+                        max(col("n")).alias("max"),
+                        count_if(col("flag")).alias("true_count"),
+                    ],
+                )
+                .unwrap()
+                .save(format!("/out/{name}"), OutputFormat::JsonLines)
+                .await
+                .unwrap();
+            success(&cluster, &job.job_id).await;
+            assert_eq!(
+                output(&cluster, &name).await,
+                vec![
+                    "{\"key\":\"α\",\"count\":3,\"sum\":18,\"avg\":6.0,\"min\":2,\"max\":12,\"true_count\":2}",
+                    "{\"key\":\"β\",\"count\":1,\"sum\":null,\"avg\":null,\"min\":null,\"max\":null,\"true_count\":0}",
+                ],
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn structured_empty_sources_and_header_only_csv_aggregate_once() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 1).await.unwrap();
+    for (name, data) in [
+        ("json-empty", ""),
+        ("json-blank", "\n \r\n"),
+        ("csv-empty", ""),
+        ("csv-header", "key,n,flag"),
+    ] {
+        upload(&cluster, name, data.as_bytes(), 2).await;
+        let ctx = context(&cluster).await;
+        let path = format!("/events/{name}");
+        let dataset = if name.starts_with("csv") {
+            ctx.csv(path, structured_schema())
+        } else {
+            ctx.json_lines(path, structured_schema())
+        };
+        let job = dataset
+            .aggregate([], [count().alias("count"), sum(col("n")).alias("sum")])
+            .unwrap()
+            .save(format!("/out/{name}"), OutputFormat::JsonLines)
+            .await
+            .unwrap();
+        success(&cluster, &job.job_id).await;
+        assert_eq!(
+            output(&cluster, name).await,
+            vec!["{\"count\":0,\"sum\":null}"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn structured_headers_and_records_extend_beyond_one_range() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let long = "x".repeat(150_000);
+    for (name, data) in [
+        (
+            "long-json",
+            format!("{{\"ignored\":\"{long}\",\"key\":\"a\",\"n\":7,\"flag\":true}}"),
+        ),
+        ("long-csv", format!("{long},key,n,flag\r\nunused,a,7,true")),
+    ] {
+        upload(&cluster, name, data.as_bytes(), 32 * 1024).await;
+        let ctx = context(&cluster).await;
+        let path = format!("/events/{name}");
+        let dataset = if name.ends_with("csv") {
+            ctx.csv(path, structured_schema())
+        } else {
+            ctx.json_lines(path, structured_schema())
+        };
+        let job = dataset
+            .save(format!("/out/{name}"), OutputFormat::JsonLines)
+            .await
+            .unwrap();
+        success(&cluster, &job.job_id).await;
+        assert_eq!(
+            output(&cluster, name).await,
+            vec!["{\"key\":\"a\",\"n\":7,\"flag\":true}"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_structured_sources_fail_before_final_output() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    for (name, data) in [
+        ("json-type", "{\"key\":\"a\",\"n\":\"bad\"}\n"),
+        ("json-missing", "{\"n\":1}\n"),
+        ("json-shape", "[]\n"),
+        ("csv-type", "key,n,flag\na,bad,true\n"),
+        ("csv-width", "key,n,flag\na,1,true,extra\n"),
+        ("csv-header", "key,flag\na,true\n"),
+        ("csv-newline", "key,n,flag\n\"a\nb\",1,true\n"),
+    ] {
+        upload(&cluster, name, data.as_bytes(), 3).await;
+        let ctx = context(&cluster).await;
+        let path = format!("/events/{name}");
+        let dataset = if name.starts_with("csv") {
+            ctx.csv(path, structured_schema())
+        } else {
+            ctx.json_lines(path, structured_schema())
+        };
+        let job = dataset
+            .aggregate([], [count().alias("count")])
+            .unwrap()
+            .save(format!("/out/{name}"), OutputFormat::JsonLines)
+            .await
+            .unwrap();
+        let state = wait_for_terminal_job(&cluster, &job.job_id).await.unwrap();
+        assert_eq!(
+            state.status,
+            proto::AnalysisJobStatus::Failed as i32,
+            "{name}: {state:?}"
+        );
+        assert!(output(&cluster, name).await.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn partition_extension_matches_single_block_at_all_boundaries() {
     init_tracing();

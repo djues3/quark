@@ -7,9 +7,8 @@ use arrow::datatypes::{DataType, Field};
 use bytes::{Buf, Bytes};
 
 use crate::exec::source::BatchSource;
-use crate::exec::source::empty::EmptyBatchSource;
 use crate::exec::{BatchIter, RecordBatchIterator};
-use crate::input::ExtensionDirection;
+use crate::input::newline_records;
 use crate::{
     Result,
     input::{FormatFramer, Framing, Partition},
@@ -60,58 +59,14 @@ impl FormatFramer for TextFormat {
     }
 
     fn frame(&self, input: &Partition) -> Result<Framing> {
-        let nominal_range = input.nominal_range;
-
-        // When available, one prefix byte disambiguates a record starting exactly
-        // at the partition boundary from a leading fragment. Legacy callers
-        // without that byte retain newline-boundary ownership.
-        let records_start = if input.is_first()
-            || (nominal_range.start > 0 && input.data[nominal_range.start - 1] == b'\n')
-        {
-            nominal_range.start
-        } else {
-            match input.data[nominal_range]
-                .iter()
-                .position(|&byte| byte == b'\n')
-            {
-                Some(relative) => nominal_range.start + relative + 1,
-                // if there are no newlines we don't own any record, so return an empty source
-                None => {
-                    return Ok(Framing::Complete(Box::new(EmptyBatchSource::new(
-                        self.schema(),
-                    ))));
-                }
-            }
+        let records = match newline_records(input) {
+            Ok(records) => records,
+            Err(direction) => return Ok(Framing::NeedsMoreData(direction)),
         };
-
-        if records_start >= nominal_range.end {
-            return Ok(Framing::Complete(Box::new(EmptyBatchSource::new(
-                self.schema(),
-            ))));
-        }
-        let terminator = input.data[nominal_range.end..]
-            .iter()
-            .position(|&byte| byte == b'\n');
-
-        let records_end = if input.data[nominal_range.end - 1] == b'\n' {
-            nominal_range.end
-        } else {
-            match terminator {
-                Some(relative) => nominal_range.end + relative + 1,
-                None if input.start + input.data.len() as u64 == input.file_size => {
-                    input.data.len()
-                }
-                None => return Ok(Framing::NeedsMoreData(ExtensionDirection::Suffix)),
-            }
-        };
-
         Ok(Framing::Complete(Box::new(TextBatchSource::new(
             self.schema(),
             input.clone(),
-            Range {
-                start: records_start,
-                end: records_end,
-            },
+            records,
             self.batch_size,
         ))))
     }

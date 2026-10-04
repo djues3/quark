@@ -2259,6 +2259,7 @@ dependencies = [
  "arrow-select",
  "bytes",
  "criterion",
+ "csv",
  "indexmap",
  "quark-plan",
  "rand 0.10.3",
@@ -2339,10 +2340,14 @@ dependencies = [
  "anyhow",
  "arrow",
  "bytes",
+ "clap",
  "quark-client",
+ "quark-core",
  "quark-test-support",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tonic",
  "tracing-subscriber",
 ]
 

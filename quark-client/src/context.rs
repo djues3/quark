@@ -59,11 +59,17 @@ impl QuarkContext {
     }
 
     #[must_use]
+    /// Reads CSV using a header to map columns into the declared schema order.
+    /// Extra columns are ignored; missing columns and invalid row widths fail.
+    /// Empty fields are null and require a nullable schema field.
     pub fn csv(&self, path: impl Into<String>, schema: Schema) -> Dataset {
         self.csv_with_options(path, schema, CsvOptions::default())
     }
 
     #[must_use]
+    /// Reads CSV with a custom delimiter and optional header. Without a header,
+    /// columns are positional. Embedded newlines in CSV fields are unsupported;
+    /// `options.has_embedded_newlines` must be false.
     pub fn csv_with_options(
         &self,
         path: impl Into<String>,
@@ -82,6 +88,9 @@ impl QuarkContext {
     }
 
     #[must_use]
+    /// Reads one JSON object per nonblank line against an explicit schema.
+    /// Extra fields are ignored; missing/null fields must be nullable. Records
+    /// may span storage blocks, but not physical lines (escaped newlines work).
     pub fn json_lines(&self, path: impl Into<String>, schema: Schema) -> Dataset {
         Dataset::new(
             self.clone(),

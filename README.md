@@ -3,6 +3,12 @@
 
 Quark is a distributed data storage and analysis system.
 
+## Examples
+
+See [quark-examples](quark-examples/README.md) for the NYC taxi CSV example,
+which uploads a local dataset, runs analysis on separate server processes, and
+removes the temporary cluster storage at shutdown.
+
 ## License
 
 Licensed under either of
