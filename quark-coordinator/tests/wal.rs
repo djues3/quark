@@ -1,7 +1,35 @@
+use quark_coordinator::storage::FileError;
 use quark_coordinator::storage::FileSystem;
 use quark_coordinator::storage::manager::FsManager;
 use quark_coordinator::storage::wal::op_envelope::Op;
 use quark_coordinator::storage::wal::{CreateDirectory, CreateFile, OpEnvelope, Wal};
+
+#[tokio::test]
+async fn rejected_create_file_does_not_poison_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("create.wal");
+    let manager = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+    let file_id = manager.create_file("/existing").await.unwrap();
+    let previous_len = tokio::fs::metadata(&wal_path).await.unwrap().len();
+
+    assert!(matches!(
+        manager.create_file("/existing").await,
+        Err(FileError::AlreadyExists)
+    ));
+    assert!(manager.create_file("/missing/child").await.is_err());
+    assert_eq!(
+        tokio::fs::metadata(&wal_path).await.unwrap().len(),
+        previous_len
+    );
+    drop(manager);
+
+    let recovered = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+    assert_eq!(
+        recovered.get_inode_by_id(file_id).await.unwrap().id,
+        file_id
+    );
+    assert_eq!(recovered.list_directory("/").await.unwrap().len(), 1);
+}
 
 #[tokio::test]
 async fn wal_roundtrip_append_and_read_all() {

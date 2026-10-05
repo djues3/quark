@@ -9,6 +9,15 @@ use tracing::{debug, error, info, warn};
 pub struct Wal {
     f: File,
     op_id: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) append_failure: Option<AppendFailure>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendFailure {
+    AfterPayload,
+    BeforeSync,
 }
 
 impl Wal {
@@ -21,10 +30,33 @@ impl Wal {
             .open(path)
             .await?;
         let zero = std::sync::atomic::AtomicU64::new(0);
-        Ok(Self { f, op_id: zero })
+        Ok(Self {
+            f,
+            op_id: zero,
+            #[cfg(test)]
+            append_failure: None,
+        })
     }
 
     pub async fn append(&mut self, msg: &OpEnvelope) -> std::io::Result<()> {
+        let previous_len = self.f.metadata().await?.len();
+        if let Err(error) = self.write_record(msg).await {
+            let cleanup = async {
+                self.f.set_len(previous_len).await?;
+                self.f.sync_all().await
+            }
+            .await;
+
+            if let Err(cleanup_error) = cleanup {
+                error!(%error, %cleanup_error, "WAL append and restoration failed");
+                std::process::abort();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn write_record(&mut self, msg: &OpEnvelope) -> std::io::Result<()> {
         let mut payload = Vec::with_capacity(msg.encoded_len());
         msg.encode(&mut payload)?;
         let len = payload.len() as u64;
@@ -33,13 +65,26 @@ impl Wal {
         let checksum = hasher.finalize();
         self.f.write_all(&len.to_le_bytes()).await?;
         self.f.write_all(&payload).await?;
+        #[cfg(test)]
+        self.fail_append_at(AppendFailure::AfterPayload)?;
         self.f.write_all(&checksum.to_le_bytes()).await?;
         self.f.flush().await?;
+        #[cfg(test)]
+        self.fail_append_at(AppendFailure::BeforeSync)?;
         debug!(
             "Wrote op to WAL: {:?}, length: {len:x}, checksum: {checksum:x}",
             msg
         );
         self.f.sync_all().await
+    }
+
+    #[cfg(test)]
+    fn fail_append_at(&mut self, point: AppendFailure) -> std::io::Result<()> {
+        if self.append_failure == Some(point) {
+            self.append_failure = None;
+            return Err(std::io::Error::other("Injected WAL append failure"));
+        }
+        Ok(())
     }
 
     /// Returns the next

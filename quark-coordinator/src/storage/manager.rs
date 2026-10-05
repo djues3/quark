@@ -6,18 +6,19 @@ use super::wal::op_envelope::Op;
 use super::{FileSystem, wal};
 use crate::{BlockId, INodeId};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// `FsManager` orchestrates the application of namespace operations.
 #[derive(Debug)]
 pub struct FsManager {
-    inner: RwLock<inner::Inner>,
+    inner: Arc<RwLock<inner::Inner>>,
 }
 
 impl FsManager {
     pub async fn new(mut fs: FileSystem, wal_path: Option<impl AsRef<Path>>) -> Self {
         let Some(wal_path) = wal_path else {
-            let inner = RwLock::new(inner::Inner { fs, wal: None });
+            let inner = Arc::new(RwLock::new(inner::Inner { fs, wal: None }));
             return Self { inner };
         };
         let mut wal = Wal::open(wal_path).await.expect("Failed to open WAL");
@@ -27,7 +28,7 @@ impl FsManager {
         replay_wal(&mut wal, &mut fs)
             .await
             .unwrap_or_else(|e| panic!("Failed to replay WAL: {e}"));
-        let inner = RwLock::new(inner::Inner { fs, wal: Some(wal) });
+        let inner = Arc::new(RwLock::new(inner::Inner { fs, wal: Some(wal) }));
         Self { inner }
     }
 
@@ -38,17 +39,18 @@ impl FsManager {
         let id = uuid::Uuid::new_v7(now.try_into().expect("Now is after UNIX_EPOCH"));
         let (id_high, id_low) = id.as_u64_pair();
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::CreateFile(wal::CreateFile {
+        self.transaction(
+            Op::CreateFile(wal::CreateFile {
                 path: path_str,
                 id_high,
                 id_low,
-            }))
-            .await?;
-
-        inner.fs.create_file_with_id(path, INodeId(id))
+            }),
+            move |fs| {
+                let file_id = fs.create_file_with_id(path, INodeId(id))?;
+                Ok((file_id, inner::Undo::Remove(file_id)))
+            },
+        )
+        .await
     }
     pub async fn create_directory(&self, path: impl AsRef<Path>) -> Result<INodeId, FileError> {
         let path = normalize_path(path)?;
@@ -57,17 +59,18 @@ impl FsManager {
         let id = uuid::Uuid::new_v7(now.try_into().expect("Now is after UNIX_EPOCH"));
         let (id_high, id_low) = id.as_u64_pair();
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::CreateDirectory(wal::CreateDirectory {
-                path: path_str.clone(),
+        self.transaction(
+            Op::CreateDirectory(wal::CreateDirectory {
+                path: path_str,
                 id_high,
                 id_low,
-            }))
-            .await?;
-
-        inner.fs.create_directory_with_id(path_str, INodeId(id))
+            }),
+            move |fs| {
+                let directory_id = fs.create_directory_with_id(path, INodeId(id))?;
+                Ok((directory_id, inner::Undo::Remove(directory_id)))
+            },
+        )
+        .await
     }
 
     pub async fn rename(
@@ -78,16 +81,23 @@ impl FsManager {
         let from = normalize_path(from)?;
         let to = normalize_path(to)?;
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::Rename(wal::Rename {
+        self.transaction(
+            Op::Rename(wal::Rename {
                 from: from.to_str().unwrap().to_string(),
                 to: to.to_str().unwrap().to_string(),
-            }))
-            .await?;
-
-        inner.fs.rename(from, to)
+            }),
+            move |fs| {
+                let inode = fs.get_inode(&from)?;
+                let undo = inner::Undo::Rename {
+                    id: inode.id,
+                    parent: inode.parent,
+                    name: inode.name.clone(),
+                };
+                fs.rename(from, to)?;
+                Ok(((), undo))
+            },
+        )
+        .await
     }
     pub async fn mv(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), FileError> {
         self.rename(from, to).await
@@ -99,16 +109,19 @@ impl FsManager {
     ) -> Result<Vec<BlockId>, FileError> {
         let path = normalize_path(path)?;
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::Delete(wal::Delete {
+        self.transaction(
+            Op::Delete(wal::Delete {
                 path: path.to_str().unwrap().to_string(),
                 recursive,
-            }))
-            .await?;
-
-        inner.fs.delete(path, recursive)
+            }),
+            move |fs| {
+                let id = fs.get_inode(&path)?.id;
+                let undo = inner::Undo::capture_deleted(fs, id, true)?;
+                let blocks = fs.delete(path, recursive)?;
+                Ok((blocks, undo))
+            },
+        )
+        .await
     }
 
     pub async fn list_directory(
@@ -155,49 +168,72 @@ impl FsManager {
             block_id_pairs.push(low);
         }
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::AllocateBlocks(wal::AllocateBlocks {
+        self.transaction(
+            Op::AllocateBlocks(wal::AllocateBlocks {
                 id_high,
                 id_low,
                 block_ids: block_id_pairs,
-            }))
-            .await?;
-
-        inner.fs.allocate_blocks_to_id(file_id, blocks)
+            }),
+            move |fs| {
+                let inode = fs.namespace.get(&file_id).ok_or(FileError::NotFound)?;
+                let super::INodeKind::File { blocks: previous } = &inode.kind else {
+                    return Err(FileError::AppendBlocksToDirectory);
+                };
+                let undo = inner::Undo::TruncateBlocks {
+                    id: file_id,
+                    len: previous.len(),
+                };
+                fs.allocate_blocks_to_id(file_id, blocks)?;
+                Ok(((), undo))
+            },
+        )
+        .await
     }
 
     pub async fn complete_file(&self, file_id: INodeId) -> Result<(), FileError> {
         let (id_high, id_low) = file_id.0.as_u64_pair();
 
-        let mut inner = self.inner.write().await;
-
-        inner
-            .append_to_wal(Op::CompleteFile(wal::CompleteFile { id_high, id_low }))
-            .await?;
-
-        // For now, complete_file is a no-op on the FileSystem state itself,
-        // but we might want to check if the file exists.
-        inner
-            .fs
-            .namespace
-            .get(&file_id)
-            .ok_or(FileError::NotFound)?;
-
-        Ok(())
+        self.transaction(
+            Op::CompleteFile(wal::CompleteFile { id_high, id_low }),
+            move |fs| {
+                // Completion currently only checks existence; there is no FS mutation to undo.
+                fs.namespace.get(&file_id).ok_or(FileError::NotFound)?;
+                Ok(((), inner::Undo::None))
+            },
+        )
+        .await
     }
 
     pub async fn fail_file(&self, file_id: INodeId) -> Result<(), FileError> {
         let (id_high, id_low) = file_id.0.as_u64_pair();
-        let mut inner = self.inner.write().await;
+        self.transaction(Op::FailFile(wal::FailFile { id_high, id_low }), move |fs| {
+            let undo = inner::Undo::capture_deleted(fs, file_id, false)?;
+            fs.delete_by_id(file_id)?;
+            Ok(((), undo))
+        })
+        .await
+    }
 
-        // don't keep dead files alive if replay happens
-        inner
-            .append_to_wal(Op::FailFile(wal::FailFile { id_high, id_low }))
-            .await?;
-
-        inner.fs.delete_by_id(file_id)
+    async fn transaction<T, F>(&self, op: Op, apply: F) -> Result<T, FileError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut FileSystem) -> Result<(T, inner::Undo), FileError> + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        // Dropping the caller must not cancel persistence or rollback after mutation.
+        tokio::spawn(async move {
+            let mut inner = inner.write().await;
+            let (result, undo) = apply(&mut inner.fs)?;
+            if let Err(error) = inner.append_to_wal(op).await {
+                // Wal::append restores the durable log before returning an error.
+                if let Err(rollback_error) = undo.rollback(&mut inner.fs) {
+                    tracing::error!(%error, %rollback_error, "Filesystem persistence and rollback failed");
+                    std::process::abort();
+                }
+                return Err(error);
+            }
+            Ok(result)
+        }).await.expect("Filesystem transaction panicked")
     }
 
     pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
@@ -222,8 +258,24 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) -> Result<(), FileError>
 
 fn replay_op(fs: &mut FileSystem, op: Option<Op>) -> Result<(), FileError> {
     match op.ok_or_else(|| FileError::Corrupted("OpEnvelope should have an op".to_string()))? {
-        Op::CreateFile(create_file) => fs.create_file(create_file.path).map(|_| ()),
-        Op::CreateDirectory(create_dir) => fs.create_directory(create_dir.path).map(|_| ()),
+        Op::CreateFile(create_file) => fs
+            .create_file_with_id(
+                create_file.path,
+                INodeId(uuid::Uuid::from_u64_pair(
+                    create_file.id_high,
+                    create_file.id_low,
+                )),
+            )
+            .map(|_| ()),
+        Op::CreateDirectory(create_dir) => fs
+            .create_directory_with_id(
+                create_dir.path,
+                INodeId(uuid::Uuid::from_u64_pair(
+                    create_dir.id_high,
+                    create_dir.id_low,
+                )),
+            )
+            .map(|_| ()),
         Op::Rename(rename) => fs.rename(rename.from, rename.to),
         Op::Delete(delete) => fs.delete(delete.path, delete.recursive).map(|_| ()),
         Op::AllocateBlocks(alloc) => {
@@ -248,15 +300,121 @@ fn replay_op(fs: &mut FileSystem, op: Option<Op>) -> Result<(), FileError> {
 }
 
 mod inner {
+    use crate::INodeId;
     use crate::storage::wal::OpEnvelope;
     use crate::storage::wal::op_envelope::Op;
-    use crate::storage::{FileError, FileSystem, wal};
+    use crate::storage::{FileError, FileSystem, INode, INodeKind, wal};
     use tracing::error;
 
     #[derive(Debug)]
     pub(super) struct Inner {
         pub(super) fs: FileSystem,
         pub(super) wal: Option<wal::Wal>,
+    }
+
+    pub(super) enum Undo {
+        None,
+        Remove(INodeId),
+        Rename {
+            id: INodeId,
+            parent: INodeId,
+            name: String,
+        },
+        RestoreDeleted {
+            root: INodeId,
+            nodes: Vec<INode>,
+        },
+        TruncateBlocks {
+            id: INodeId,
+            len: usize,
+        },
+    }
+
+    impl Undo {
+        pub(super) fn capture_deleted(
+            fs: &FileSystem,
+            root: INodeId,
+            recursive: bool,
+        ) -> Result<Self, FileError> {
+            if root == fs.root_id {
+                return Err(FileError::CannotDeleteRoot);
+            }
+            let mut pending = vec![root];
+            let mut nodes = Vec::new();
+            while let Some(id) = pending.pop() {
+                let inode = fs.namespace.get(&id).ok_or(FileError::NotFound)?;
+                if recursive && let INodeKind::Directory { children } = &inode.kind {
+                    pending.extend(children.values().copied());
+                }
+                nodes.push(inode.clone());
+            }
+            Ok(Self::RestoreDeleted { root, nodes })
+        }
+
+        pub(super) fn rollback(self, fs: &mut FileSystem) -> Result<(), FileError> {
+            match self {
+                Self::None => Ok(()),
+                Self::Remove(id) => fs.delete_by_id(id),
+                Self::TruncateBlocks { id, len } => {
+                    let inode = fs.namespace.get_mut(&id).ok_or(FileError::NotFound)?;
+                    let INodeKind::File { blocks } = &mut inode.kind else {
+                        return Err(FileError::PossibleCorruption);
+                    };
+                    if blocks.len() < len {
+                        return Err(FileError::PossibleCorruption);
+                    }
+                    blocks.truncate(len);
+                    Ok(())
+                }
+                Self::Rename { id, parent, name } => {
+                    let inode = fs.namespace.get(&id).ok_or(FileError::NotFound)?;
+                    let current_parent = inode.parent;
+                    let current_name = inode.name.clone();
+                    if directory_children(fs, parent)?.contains_key(&name)
+                        || directory_children(fs, current_parent)?.get(&current_name) != Some(&id)
+                    {
+                        return Err(FileError::PossibleCorruption);
+                    }
+                    directory_children(fs, current_parent)?.remove(&current_name);
+                    directory_children(fs, parent)?.insert(name.clone(), id);
+                    let inode = fs.namespace.get_mut(&id).ok_or(FileError::NotFound)?;
+                    inode.parent = parent;
+                    inode.name = name;
+                    Ok(())
+                }
+                Self::RestoreDeleted { root, nodes } => {
+                    let inode = nodes
+                        .iter()
+                        .find(|inode| inode.id == root)
+                        .ok_or(FileError::PossibleCorruption)?;
+                    let parent = inode.parent;
+                    let name = inode.name.clone();
+                    if nodes
+                        .iter()
+                        .any(|inode| fs.namespace.contains_key(&inode.id))
+                        || directory_children(fs, parent)?.contains_key(&name)
+                    {
+                        return Err(FileError::PossibleCorruption);
+                    }
+                    for inode in nodes {
+                        fs.namespace.insert(inode.id, inode);
+                    }
+                    directory_children(fs, parent)?.insert(name, root);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn directory_children(
+        fs: &mut FileSystem,
+        id: INodeId,
+    ) -> Result<&mut std::collections::HashMap<String, INodeId>, FileError> {
+        let inode = fs.namespace.get_mut(&id).ok_or(FileError::NotFound)?;
+        match &mut inode.kind {
+            INodeKind::Directory { children } => Ok(children),
+            INodeKind::File { .. } => Err(FileError::PossibleCorruption),
+        }
     }
 
     impl Inner {
@@ -286,8 +444,422 @@ mod inner {
 
 #[cfg(test)]
 mod tests {
-    use super::replay_op;
-    use crate::storage::{FileError, FileSystem, wal};
+    use super::{FsManager, replay_op};
+    use crate::storage::{FileError, FileSystem, INodeKind, wal};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Mutation {
+        Directory,
+        Rename,
+        RenameWithinDirectory,
+        MoveIntoDirectory,
+        DeleteFile,
+        DeleteTree,
+        Allocate,
+        Complete,
+        Fail,
+    }
+
+    const MUTATIONS: [Mutation; 9] = [
+        Mutation::Directory,
+        Mutation::Rename,
+        Mutation::RenameWithinDirectory,
+        Mutation::MoveIntoDirectory,
+        Mutation::DeleteFile,
+        Mutation::DeleteTree,
+        Mutation::Allocate,
+        Mutation::Complete,
+        Mutation::Fail,
+    ];
+
+    async fn fixture(path: &std::path::Path) -> (FsManager, crate::INodeId) {
+        let manager = FsManager::new(FileSystem::default(), Some(path)).await;
+        manager.create_directory("/tree").await.unwrap();
+        manager.create_directory("/tree/nested").await.unwrap();
+        manager.create_directory("/destination").await.unwrap();
+        let id = manager.create_file("/tree/nested/file").await.unwrap();
+        manager
+            .allocate_blocks(id, vec![crate::BlockId(uuid::Uuid::now_v7())])
+            .await
+            .unwrap();
+        (manager, id)
+    }
+
+    async fn mutate(
+        manager: &FsManager,
+        id: crate::INodeId,
+        mutation: Mutation,
+    ) -> Result<(), FileError> {
+        match mutation {
+            Mutation::Directory => manager.create_directory("/created").await.map(|_| ()),
+            Mutation::Rename => manager.rename("/tree/nested/file", "/renamed").await,
+            Mutation::RenameWithinDirectory => {
+                manager
+                    .rename("/tree/nested/file", "/tree/nested/renamed")
+                    .await
+            }
+            Mutation::MoveIntoDirectory => manager.mv("/tree/nested", "/destination").await,
+            Mutation::DeleteFile => manager.delete("/tree/nested/file", false).await.map(|_| ()),
+            Mutation::DeleteTree => manager.delete("/tree", true).await.map(|_| ()),
+            Mutation::Allocate => {
+                manager
+                    .allocate_blocks(id, vec![crate::BlockId(uuid::Uuid::now_v7())])
+                    .await
+            }
+            Mutation::Complete => manager.complete_file(id).await,
+            Mutation::Fail => manager.fail_file(id).await,
+        }
+    }
+
+    fn assert_namespace_equal(
+        fs: &FileSystem,
+        expected: &std::collections::HashMap<crate::INodeId, super::super::INode>,
+    ) {
+        assert_eq!(fs.namespace.len(), expected.len());
+        for (id, before) in expected {
+            let after = fs.namespace.get(id).unwrap();
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.parent, before.parent);
+            assert_eq!(after.name, before.name);
+            assert_eq!(after.created_at, before.created_at);
+            assert_eq!(after.modified_at, before.modified_at);
+            assert_eq!(after.revision, before.revision);
+            match (&after.kind, &before.kind) {
+                (INodeKind::File { blocks: after }, INodeKind::File { blocks: before }) => {
+                    assert_eq!(after, before)
+                }
+                (
+                    INodeKind::Directory { children: after },
+                    INodeKind::Directory { children: before },
+                ) => assert_eq!(after, before),
+                _ => panic!("Rollback changed inode kind"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mutations_restore_exact_state_after_failed_appends() {
+        for mutation in MUTATIONS {
+            for failure in [
+                wal::AppendFailure::AfterPayload,
+                wal::AppendFailure::BeforeSync,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("mutations.wal");
+                let (manager, id) = fixture(&path).await;
+                manager.bump_inode_revision(id).await.unwrap();
+                let before = manager.inner.read().await.fs.namespace.clone();
+                let previous_len = tokio::fs::metadata(&path).await.unwrap().len();
+                manager
+                    .inner
+                    .write()
+                    .await
+                    .wal
+                    .as_mut()
+                    .unwrap()
+                    .append_failure = Some(failure);
+
+                assert!(
+                    matches!(
+                        mutate(&manager, id, mutation).await,
+                        Err(FileError::WalError(_))
+                    ),
+                    "{mutation:?}"
+                );
+                assert_namespace_equal(&manager.inner.read().await.fs, &before);
+                assert_eq!(
+                    tokio::fs::metadata(&path).await.unwrap().len(),
+                    previous_len
+                );
+                drop(manager);
+
+                let recovered = FsManager::new(FileSystem::default(), Some(&path)).await;
+                assert_eq!(
+                    recovered
+                        .inner
+                        .read()
+                        .await
+                        .fs
+                        .get_inode("/tree/nested/file")
+                        .unwrap()
+                        .id,
+                    id
+                );
+                assert!(recovered.exists("/destination").await);
+                assert!(!recovered.exists("/created").await);
+                assert!(!recovered.exists("/renamed").await);
+                let inode = recovered.get_inode_by_id(id).await.unwrap();
+                let INodeKind::File { blocks } = inode.kind else {
+                    panic!("Expected file")
+                };
+                let INodeKind::File { blocks: previous } = &before[&id].kind else {
+                    panic!("Expected file")
+                };
+                assert_eq!(&blocks, previous);
+
+                // A failed append must not prevent subsequent successful mutations.
+                mutate(&recovered, id, mutation).await.unwrap();
+                drop(recovered);
+                let recovered = FsManager::new(FileSystem::default(), Some(&path)).await;
+                match mutation {
+                    Mutation::Directory => assert!(recovered.exists("/created").await),
+                    Mutation::Rename => assert!(recovered.exists("/renamed").await),
+                    Mutation::RenameWithinDirectory => {
+                        assert!(recovered.exists("/tree/nested/renamed").await)
+                    }
+                    Mutation::MoveIntoDirectory => {
+                        assert!(recovered.exists("/destination/nested/file").await)
+                    }
+                    Mutation::DeleteTree => assert!(!recovered.exists("/tree").await),
+                    Mutation::DeleteFile | Mutation::Fail => {
+                        assert!(!recovered.exists("/tree/nested/file").await)
+                    }
+                    Mutation::Allocate => {
+                        let inode = recovered.get_inode_by_id(id).await.unwrap();
+                        let INodeKind::File { blocks } = inode.kind else {
+                            panic!("Expected file")
+                        };
+                        assert_eq!(blocks.len(), 2);
+                    }
+                    Mutation::Complete => assert!(recovered.exists("/tree/nested/file").await),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mutations_work_without_wal() {
+        let manager = FsManager::new(FileSystem::default(), None::<&std::path::Path>).await;
+        manager.create_directory("/tree").await.unwrap();
+        let id = manager.create_file("/tree/file").await.unwrap();
+        let block = crate::BlockId(uuid::Uuid::now_v7());
+        manager.allocate_blocks(id, vec![block]).await.unwrap();
+        manager.complete_file(id).await.unwrap();
+        manager.rename("/tree/file", "/tree/renamed").await.unwrap();
+        assert_eq!(
+            manager.delete("/tree/renamed", false).await.unwrap(),
+            vec![block]
+        );
+        let failed = manager.create_file("/tree/failed").await.unwrap();
+        manager.fail_file(failed).await.unwrap();
+        manager.delete("/tree", true).await.unwrap();
+        assert!(manager.list_directory("/").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_mutations_do_not_change_state_or_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mutations.wal");
+        let (manager, id) = fixture(&path).await;
+        let before = manager.inner.read().await.fs.namespace.clone();
+        let previous_len = tokio::fs::metadata(&path).await.unwrap().len();
+        let directory = manager
+            .inner
+            .read()
+            .await
+            .fs
+            .get_inode("/destination")
+            .unwrap()
+            .id;
+        let missing = crate::INodeId(uuid::Uuid::now_v7());
+
+        assert!(matches!(
+            manager.create_directory("/tree").await,
+            Err(FileError::AlreadyExists)
+        ));
+        assert!(manager.create_directory("/missing/child").await.is_err());
+        assert!(manager.rename("/missing", "/renamed").await.is_err());
+        assert!(manager.rename("/tree", "/tree/nested/child").await.is_err());
+        assert!(
+            manager
+                .rename("/tree/nested/file", "/missing/child")
+                .await
+                .is_err()
+        );
+        assert!(manager.delete("/missing", false).await.is_err());
+        assert!(manager.delete("/tree", false).await.is_err());
+        assert!(manager.delete("/", true).await.is_err());
+        assert!(manager.allocate_blocks(directory, vec![]).await.is_err());
+        assert!(manager.allocate_blocks(missing, vec![]).await.is_err());
+        assert!(manager.complete_file(missing).await.is_err());
+        assert!(manager.fail_file(missing).await.is_err());
+        assert_namespace_equal(&manager.inner.read().await.fs, &before);
+        assert_eq!(
+            tokio::fs::metadata(&path).await.unwrap().len(),
+            previous_len
+        );
+        drop(manager);
+
+        let recovered = FsManager::new(FileSystem::default(), Some(&path)).await;
+        assert_eq!(
+            recovered
+                .inner
+                .read()
+                .await
+                .fs
+                .get_inode("/tree/nested/file")
+                .unwrap()
+                .id,
+            id
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_mutations_still_finish_rollback() {
+        for mutation in MUTATIONS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mutations.wal");
+            let (manager, id) = fixture(&path).await;
+            let mut guard = manager.inner.write().await;
+            let before = guard.fs.namespace.clone();
+            guard.wal.as_mut().unwrap().append_failure = Some(wal::AppendFailure::BeforeSync);
+            let mut operation = Box::pin(mutate(&manager, id, mutation));
+            std::future::poll_fn(|cx| {
+                assert!(operation.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(std::sync::Arc::strong_count(&manager.inner) > 1);
+            drop(operation);
+            drop(guard);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while std::sync::Arc::strong_count(&manager.inner) != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_namespace_equal(&manager.inner.read().await.fs, &before);
+            drop(manager);
+            let recovered = FsManager::new(FileSystem::default(), Some(&path)).await;
+            assert_eq!(
+                recovered
+                    .inner
+                    .read()
+                    .await
+                    .fs
+                    .get_inode("/tree/nested/file")
+                    .unwrap()
+                    .id,
+                id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_file_transaction_survives_caller_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("create.wal");
+        let manager = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+        let guard = manager.inner.write().await;
+        let mut create = Box::pin(manager.create_file("/created"));
+
+        // Start the owned transaction, but keep it blocked on the write lock.
+        std::future::poll_fn(|cx| {
+            assert!(create.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Dropping the future drops its JoinHandle, not the owned transaction.
+        drop(create);
+        drop(guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !manager.exists("/created").await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let file_id = manager
+            .inner
+            .read()
+            .await
+            .fs
+            .get_inode("/created")
+            .unwrap()
+            .id;
+        drop(manager);
+        let recovered = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+        assert_eq!(
+            recovered.get_inode_by_id(file_id).await.unwrap().id,
+            file_id
+        );
+    }
+
+    #[tokio::test]
+    async fn create_file_rolls_back_failed_wal_appends() {
+        for failure in [
+            wal::AppendFailure::AfterPayload,
+            wal::AppendFailure::BeforeSync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal_path = dir.path().join("create.wal");
+            let manager = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+            let original_id = manager.create_file("/original").await.unwrap();
+            let previous_len = tokio::fs::metadata(&wal_path).await.unwrap().len();
+
+            manager
+                .inner
+                .write()
+                .await
+                .wal
+                .as_mut()
+                .unwrap()
+                .append_failure = Some(failure);
+            assert!(matches!(
+                manager.create_file("/failed").await,
+                Err(FileError::WalError(_))
+            ));
+            assert!(!manager.exists("/failed").await);
+            assert_eq!(
+                manager.get_inode_by_id(original_id).await.unwrap().id,
+                original_id
+            );
+            assert_eq!(
+                tokio::fs::metadata(&wal_path).await.unwrap().len(),
+                previous_len
+            );
+
+            // Further appends must remain readable after the failed record is removed.
+            let retry_id = manager.create_file("/failed").await.unwrap();
+            drop(manager);
+            let recovered = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+            assert_eq!(
+                recovered.get_inode_by_id(original_id).await.unwrap().id,
+                original_id
+            );
+            assert_eq!(
+                recovered.get_inode_by_id(retry_id).await.unwrap().id,
+                retry_id
+            );
+            assert_eq!(recovered.list_directory("/").await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn rolled_back_create_file_is_absent_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("create.wal");
+        let manager = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+        manager
+            .inner
+            .write()
+            .await
+            .wal
+            .as_mut()
+            .unwrap()
+            .append_failure = Some(wal::AppendFailure::BeforeSync);
+        assert!(matches!(
+            manager.create_file("/failed").await,
+            Err(FileError::WalError(_))
+        ));
+        drop(manager);
+
+        let recovered = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+        assert!(!recovered.exists("/failed").await);
+        assert!(recovered.list_directory("/").await.unwrap().is_empty());
+    }
 
     #[test]
     fn replay_op_requires_payload() {
