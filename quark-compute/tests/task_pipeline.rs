@@ -3,7 +3,7 @@ use arrow::{
     datatypes::{DataType, Field, Schema as ArrowSchema},
 };
 use bytes::Bytes;
-use quark_compute_v2::{
+use quark_compute::{
     Result,
     aggregate::physical::PhysicalAggregateExpr,
     error::ComputeError,

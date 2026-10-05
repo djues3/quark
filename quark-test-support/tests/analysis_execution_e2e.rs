@@ -419,12 +419,12 @@ async fn multi_producer_aggregate_uses_ipc_and_matches_single_block() {
                     .read_to_bytes(&format!("{dir}/{}", artifact.name))
                     .await
                     .unwrap();
-                let source = quark_compute_v2::ipc::IpcBatchSource::try_new(bytes.into()).unwrap();
-                use quark_compute_v2::exec::source::BatchSource;
+                let source = quark_compute::ipc::IpcBatchSource::try_new(bytes.into()).unwrap();
+                use quark_compute::exec::source::BatchSource;
                 let batches = source
                     .open()
                     .unwrap()
-                    .collect::<quark_compute_v2::Result<Vec<_>>>()
+                    .collect::<quark_compute::Result<Vec<_>>>()
                     .unwrap();
                 assert!(batches.iter().any(|b| b.num_rows() > 0));
                 count += 1;

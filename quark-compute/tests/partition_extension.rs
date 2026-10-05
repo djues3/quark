@@ -1,6 +1,6 @@
 use arrow::array::StringArray;
 use bytes::Bytes;
-use quark_compute_v2::{
+use quark_compute::{
     Result,
     input::{FormatFramer, Framing, Partition, text::TextFormat},
 };

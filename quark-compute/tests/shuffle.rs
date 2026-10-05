@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::array::{Array, Float64Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow::compute::{concat_batches, take};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use quark_compute_v2::{
+use quark_compute::{
     Result,
     aggregate::physical::{AggregateStateLayout, PhysicalAggregateExpr},
     exec::{

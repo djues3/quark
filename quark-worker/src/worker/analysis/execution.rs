@@ -2,7 +2,7 @@
 use super::{artifacts, input, reporting, stream::SharedOutbound};
 use anyhow::{Context, ensure};
 use opendal::Operator;
-use quark_compute_v2::task::{run_final, run_partial, run_scan};
+use quark_compute::task::{run_final, run_partial, run_scan};
 use quark_core::proto;
 use quark_plan::{PhysicalTaskKind, decode_physical_task_plan};
 use std::sync::Arc;

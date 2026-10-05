@@ -13,7 +13,7 @@ opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 bytes = { workspace = true }
 quark-client = { workspace = true }
-quark-compute-v2 = { workspace = true }
+quark-compute = { workspace = true }
 quark-core = { workspace = true }
 quark-plan = { workspace = true }
 serde = { workspace = true }

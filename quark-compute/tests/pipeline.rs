@@ -6,20 +6,20 @@ use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use bytes::Bytes;
-use quark_compute_v2::Result;
-use quark_compute_v2::columnar_value::ScalarValue;
-use quark_compute_v2::exec::filter::FilterExec;
-use quark_compute_v2::exec::limit::LimitExec;
-use quark_compute_v2::exec::projection::ProjectionExec;
-use quark_compute_v2::exec::source::SourceExec;
-use quark_compute_v2::exec::{ExecNode, ExecutionPlan};
-use quark_compute_v2::input::text::TextFormat;
-use quark_compute_v2::input::{FormatFramer, Framing, Partition};
-use quark_compute_v2::physical_expr::binary::Binary;
-use quark_compute_v2::physical_expr::cast::Cast;
-use quark_compute_v2::physical_expr::column::Column;
-use quark_compute_v2::physical_expr::literal::Literal;
-use quark_compute_v2::physical_expr::{BinaryOp, PhysicalExpr};
+use quark_compute::Result;
+use quark_compute::columnar_value::ScalarValue;
+use quark_compute::exec::filter::FilterExec;
+use quark_compute::exec::limit::LimitExec;
+use quark_compute::exec::projection::ProjectionExec;
+use quark_compute::exec::source::SourceExec;
+use quark_compute::exec::{ExecNode, ExecutionPlan};
+use quark_compute::input::text::TextFormat;
+use quark_compute::input::{FormatFramer, Framing, Partition};
+use quark_compute::physical_expr::binary::Binary;
+use quark_compute::physical_expr::cast::Cast;
+use quark_compute::physical_expr::column::Column;
+use quark_compute::physical_expr::literal::Literal;
+use quark_compute::physical_expr::{BinaryOp, PhysicalExpr};
 
 fn col(name: &str, index: usize) -> Arc<PhysicalExpr> {
     Arc::new(PhysicalExpr::Column(Column::new(name, index)))

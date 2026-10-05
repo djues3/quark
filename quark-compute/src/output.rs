@@ -1,137 +1,103 @@
-use std::borrow::Cow;
+//! Batch-native sinks. Arrow owns scalar formatting and quoting; this is not a
+//! row-engine fallback or a promise of byte-identical v1 float formatting.
+//! CSV headers are emitted once, only when there are output rows. Text is
+//! tab-delimited CSV without a header. CSV/text reject embedded record newlines.
 
+use crate::{Result, error::ComputeError, schema::Schema};
+use arrow::{
+    array::{RecordBatch, StringArray},
+    datatypes::DataType,
+};
+use bytes::Bytes;
 use quark_plan::OutputFormat;
 
-use crate::error::{ComputeError, Result};
-use crate::row::Row;
-use crate::types::Value;
-
-pub(crate) fn serialize_rows(rows: &[Row<'_>], format: OutputFormat) -> Result<Vec<u8>> {
-    serialize_rows_with_header(rows, format, true)
+pub struct EncodedOutput {
+    pub bytes: Bytes,
+    pub row_count: usize,
 }
 
-/// Like `serialize_rows` but omits the CSV header. Used for the eagerly
-/// serialized records chunk of a block; header ownership is resolved later.
-pub(crate) fn serialize_rows_without_header(
-    rows: &[Row<'_>],
+/// Returns output only after the whole stream has succeeded. Null JSON fields
+/// are explicit, and zero-column batches retain their number of output records.
+pub fn encode_batches(
+    schema: Schema,
+    batches: impl IntoIterator<Item = Result<RecordBatch>>,
     format: OutputFormat,
-) -> Result<Vec<u8>> {
-    serialize_rows_with_header(rows, format, false)
-}
-
-/// Serializes only the CSV header for `rows`. Other sink formats have no
-/// header and return an empty buffer.
-pub(crate) fn serialize_rows_header(rows: &[Row<'_>], format: OutputFormat) -> Result<Vec<u8>> {
-    match format {
-        OutputFormat::Csv => serialize_csv_header(rows),
-        OutputFormat::JsonLines | OutputFormat::Text => Ok(Vec::new()),
-    }
-}
-
-fn serialize_rows_with_header(
-    rows: &[Row<'_>],
-    format: OutputFormat,
-    with_header: bool,
-) -> Result<Vec<u8>> {
-    match format {
-        OutputFormat::JsonLines => serialize_json_lines(rows),
-        OutputFormat::Csv => serialize_csv(rows, with_header),
-        OutputFormat::Text => serialize_text(rows),
-    }
-}
-
-fn serialize_json_lines(rows: &[Row<'_>]) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    for row in rows {
-        output.push(b'{');
-        for (index, (name, value)) in row.iter().enumerate() {
-            if index > 0 {
-                output.push(b',');
-            }
-            serde_json::to_writer(&mut output, name)?;
-            output.push(b':');
-            write_json_value(&mut output, value)?;
+) -> Result<EncodedOutput> {
+    for field in schema.fields() {
+        if !matches!(
+            field.data_type(),
+            DataType::Int64 | DataType::Float64 | DataType::Utf8 | DataType::Boolean
+        ) {
+            return Err(ComputeError::UnsupportedDataType(field.data_type().clone()));
         }
-        output.push(b'}');
-        output.push(b'\n');
     }
-    Ok(output)
-}
-
-fn write_json_value(output: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
-    match value {
-        Value::Null => serde_json::to_writer(output, &None::<()>)?,
-        Value::Utf8(value) => serde_json::to_writer(output, value)?,
-        Value::Int64(value) => serde_json::to_writer(output, value)?,
-        Value::Float64(value) => serde_json::to_writer(output, value)?,
-        Value::Boolean(value) => serde_json::to_writer(output, value)?,
-    }
-    Ok(())
-}
-
-// Column names come from the first row (all rows share one schema); every
-// following row contributes one record of values. NULL decodes to the empty
-// string in `value_text` and is emitted as an empty field.
-fn serialize_csv(rows: &[Row<'_>], with_header: bool) -> Result<Vec<u8>> {
-    let Some(first) = rows.first() else {
-        return Ok(Vec::new());
-    };
-
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    if with_header {
-        writer.write_record(first.iter().map(|(name, _)| name))?;
-    }
-    for row in rows {
-        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
-        writer.write_record(values.iter().map(|value| value.as_ref()))?;
-    }
-    writer_bytes(writer)
-}
-
-fn serialize_csv_header(rows: &[Row<'_>]) -> Result<Vec<u8>> {
-    let Some(first) = rows.first() else {
-        return Ok(Vec::new());
-    };
-
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    writer.write_record(first.iter().map(|(name, _)| name))?;
-    writer_bytes(writer)
-}
-
-// TSV is just CSV with a tab delimiter, so the `csv` crate covers both
-// formats.
-fn serialize_text(rows: &[Row<'_>]) -> Result<Vec<u8>> {
-    let mut writer = csv::WriterBuilder::new()
-        .delimiter(b'\t')
-        .from_writer(Vec::new());
-    for row in rows {
-        let values = row.values().map(value_text).collect::<Result<Vec<_>>>()?;
-        writer.write_record(values.iter().map(|value| value.as_ref()))?;
-    }
-    writer_bytes(writer)
-}
-
-// `into_inner` flushes the writer and hands back the buffer and this function transforms the error
-// into `csv::Error`
-fn writer_bytes(writer: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
-    writer
-        .into_inner()
-        .map_err(|error| ComputeError::Csv(csv::Error::from(error.into_error())))
-}
-
-fn value_text<'v>(value: &'v Value<'_>) -> Result<Cow<'v, str>> {
-    match value {
-        Value::Null => Ok(Cow::Borrowed("")),
-        Value::Utf8(value) => {
-            if value.contains(['\n', '\r']) {
-                return Err(ComputeError::InvalidStructuredInput(format!(
-                    "cannot write a value containing a newline to a line-based sink: {value:?}"
-                )));
+    let mut bytes = Vec::new();
+    let mut row_count = 0usize;
+    match format {
+        OutputFormat::JsonLines => {
+            let mut writer = arrow::json::WriterBuilder::new()
+                .with_explicit_nulls(true)
+                .build::<_, arrow::json::writer::LineDelimited>(&mut bytes);
+            for batch in batches {
+                let batch = check_batch(&schema, batch?, &mut row_count)?;
+                writer.write(&batch)?;
             }
-            Ok(Cow::Borrowed(value.as_ref()))
+            writer.finish()?;
         }
-        Value::Int64(value) => Ok(Cow::Owned(value.to_string())),
-        Value::Float64(value) => Ok(Cow::Owned(value.to_string())),
-        Value::Boolean(value) => Ok(Cow::Owned(value.to_string())),
+        OutputFormat::Csv | OutputFormat::Text => {
+            if schema
+                .fields()
+                .iter()
+                .any(|field| field.name().contains(['\n', '\r']))
+            {
+                return Err(ComputeError::PlanError(
+                    "Line-based sink column names cannot contain newlines".into(),
+                ));
+            }
+            let mut writer = arrow::csv::WriterBuilder::new()
+                .with_header(format == OutputFormat::Csv && !schema.fields().is_empty())
+                .with_delimiter(if format == OutputFormat::Csv {
+                    b','
+                } else {
+                    b'\t'
+                })
+                .with_null(String::new())
+                .build(&mut bytes);
+            for batch in batches {
+                let batch = check_batch(&schema, batch?, &mut row_count)?;
+                for column in batch.columns() {
+                    if let Some(strings) = column.as_any().downcast_ref::<StringArray>()
+                        && strings
+                            .iter()
+                            .flatten()
+                            .any(|value| value.contains(['\n', '\r']))
+                    {
+                        return Err(ComputeError::PlanError(
+                            "Cannot write embedded newlines to a line-based sink".into(),
+                        ));
+                    }
+                }
+                if batch.num_rows() != 0 {
+                    writer.write(&batch)?;
+                }
+            }
+            // Arrow's CSV writer flushes at the end of each write.
+        }
     }
+    Ok(EncodedOutput {
+        bytes: bytes.into(),
+        row_count,
+    })
+}
+
+fn check_batch(schema: &Schema, batch: RecordBatch, row_count: &mut usize) -> Result<RecordBatch> {
+    if schema.fields() != batch.schema().fields() {
+        return Err(ComputeError::PlanError(
+            "Sink batch schema changed during execution".into(),
+        ));
+    }
+    *row_count = row_count
+        .checked_add(batch.num_rows())
+        .ok_or_else(|| ComputeError::PlanError("Sink row count overflow".into()))?;
+    Ok(batch)
 }

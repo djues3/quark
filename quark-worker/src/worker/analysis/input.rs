@@ -4,7 +4,7 @@ use super::{execution::run_blocking, storage};
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use opendal::Operator;
-use quark_compute_v2::{
+use quark_compute::{
     exec::source::BatchSource,
     input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
 };
@@ -112,13 +112,13 @@ pub(super) async fn scan(
         let format: Arc<dyn FormatFramer> = match logical_source {
             LogicalPlan::TextFile { .. } => Arc::new(TextFormat::new(size)),
             LogicalPlan::JsonLines { schema, .. } => Arc::new(StructuredFormat::json_lines(
-                quark_compute_v2::schema::to_arrow_schema(&schema),
+                quark_compute::schema::to_arrow_schema(&schema),
                 size,
             )),
             LogicalPlan::Csv {
                 schema, options, ..
             } => Arc::new(StructuredFormat::csv(
-                quark_compute_v2::schema::to_arrow_schema(&schema),
+                quark_compute::schema::to_arrow_schema(&schema),
                 &options,
                 &header,
                 size,

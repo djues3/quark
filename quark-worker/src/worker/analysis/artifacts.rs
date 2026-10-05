@@ -2,7 +2,7 @@
 use super::storage;
 use anyhow::ensure;
 use quark_client::{ClientIdentity, CoordinatorClient};
-use quark_compute_v2::task::TaskArtifact;
+use quark_compute::task::TaskArtifact;
 use quark_core::proto;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +51,7 @@ pub(super) async fn upload(
                 .ok_or_else(|| anyhow::anyhow!("Artifact size overflow"))?;
             if let Some(partition_index) = meta.shuffle_partition {
                 ensure!(
-                    meta.format == quark_compute_v2::task::ArtifactFormat::ArrowIpc,
+                    meta.format == quark_compute::task::ArtifactFormat::ArrowIpc,
                     "Batch shuffle requires Arrow IPC"
                 );
                 result.shuffle_artifacts.push(proto::ShuffleArtifact {

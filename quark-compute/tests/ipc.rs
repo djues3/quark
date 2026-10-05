@@ -6,17 +6,17 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use arrow::ipc::reader::StreamReader;
 use bytes::Bytes;
-use quark_compute_v2::Result;
-use quark_compute_v2::aggregate::physical::PhysicalAggregateExpr;
-use quark_compute_v2::error::ComputeError;
-use quark_compute_v2::exec::{
+use quark_compute::Result;
+use quark_compute::aggregate::physical::PhysicalAggregateExpr;
+use quark_compute::error::ComputeError;
+use quark_compute::exec::{
     BatchIter, ExecutionPlan, RecordBatchIterator,
     aggregate::{AggregateMode, HashAggregateExec},
     source::{BatchSource, SourceExec},
 };
-use quark_compute_v2::ipc::{IpcBatchSource, encode_stream};
-use quark_compute_v2::physical::{TaskInput, lower_physical_expr, lower_task};
-use quark_compute_v2::schema::{Schema, to_arrow_schema};
+use quark_compute::ipc::{IpcBatchSource, encode_stream};
+use quark_compute::physical::{TaskInput, lower_physical_expr, lower_task};
+use quark_compute::schema::{Schema, to_arrow_schema};
 use quark_plan::{self as plan, col, lit};
 
 struct MemorySource {

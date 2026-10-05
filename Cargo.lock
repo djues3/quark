@@ -2246,18 +2246,6 @@ dependencies = [
 name = "quark-compute"
 version = "0.1.0"
 dependencies = [
- "csv",
- "quark-plan",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "quark-compute-v2"
-version = "0.1.0"
-dependencies = [
  "arrow",
  "arrow-row",
  "arrow-select",
@@ -2389,7 +2377,7 @@ dependencies = [
  "bytes",
  "opendal",
  "quark-client",
- "quark-compute-v2",
+ "quark-compute",
  "quark-coordinator",
  "quark-core",
  "quark-worker",
@@ -2417,7 +2405,7 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry_sdk",
  "quark-client",
- "quark-compute-v2",
+ "quark-compute",
  "quark-coordinator",
  "quark-core",
  "quark-plan",

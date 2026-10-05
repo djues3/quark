@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use quark_compute_v2::Result;
-use quark_compute_v2::aggregate::group_table::GroupTable;
-use quark_compute_v2::aggregate::physical::{
+use quark_compute::Result;
+use quark_compute::aggregate::group_table::GroupTable;
+use quark_compute::aggregate::physical::{
     AggregateInput, AggregateStateLayout, PhysicalAggregateExpr,
 };
-use quark_compute_v2::physical_expr::{PhysicalExpr, column::Column};
+use quark_compute::physical_expr::{PhysicalExpr, column::Column};
 use quark_plan::AggregateFunction;
 
 #[test]

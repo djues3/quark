@@ -4,7 +4,7 @@ use arrow::{
     array::{Float64Array, Int64Array, RecordBatch},
     datatypes::{DataType, Schema as ArrowSchema},
 };
-use quark_compute_v2::{
+use quark_compute::{
     Result,
     exec::{BatchIter, ExecutionPlan, RecordBatchIterator, source::BatchSource},
     physical::{TaskInput, TaskOutput, lower_physical_expr, lower_task},
@@ -115,7 +115,7 @@ fn final_task(
 }
 fn batch(values: Vec<Option<i64>>) -> RecordBatch {
     RecordBatch::try_new(
-        quark_compute_v2::schema::to_arrow_schema(&raw_schema()),
+        quark_compute::schema::to_arrow_schema(&raw_schema()),
         vec![Arc::new(Int64Array::from(values))],
     )
     .unwrap()
@@ -236,7 +236,7 @@ fn scan_transforms_bind_current_indices_and_final_uses_post_projection_schema() 
 
 #[test]
 fn expressions_validate_children_types_and_coercions() -> Result<()> {
-    let schema = quark_compute_v2::schema::to_arrow_schema(&raw_schema());
+    let schema = quark_compute::schema::to_arrow_schema(&raw_schema());
     for expr in [
         col("missing"),
         col("missing").cast(plan::DataType::Int64),
@@ -328,7 +328,7 @@ fn expressions_validate_children_types_and_coercions() -> Result<()> {
 #[test]
 fn bad_recipes_and_state_schemas_fail_without_opening() -> Result<()> {
     let opens = Arc::new(AtomicUsize::new(0));
-    let schema = quark_compute_v2::schema::to_arrow_schema(&raw_schema());
+    let schema = quark_compute::schema::to_arrow_schema(&raw_schema());
     let invalid = [
         plan::sum(lit(true)).alias("a"),
         plan::min(lit(true)).alias("a"),
@@ -467,7 +467,7 @@ fn all_supported_recipes_and_empty_input_contracts() -> Result<()> {
                     }
                 );
                 // Independently resolved Single execution must agree with the split path.
-                use quark_compute_v2::{
+                use quark_compute::{
                     aggregate::physical::PhysicalAggregateExpr,
                     exec::{
                         aggregate::{AggregateMode, HashAggregateExec},
@@ -599,7 +599,7 @@ fn empty_streams_and_declared_source_schemas() -> Result<()> {
             options: plan::CsvOptions::default(),
         },
     ] {
-        let schema = quark_compute_v2::schema::to_arrow_schema(&raw_schema());
+        let schema = quark_compute::schema::to_arrow_schema(&raw_schema());
         let producer = lower_task(
             &partial(input.clone(), vec![], aggregates.clone()),
             TaskInput::Scan(source(schema, vec![], &opens)),
@@ -616,7 +616,7 @@ fn empty_streams_and_declared_source_schemas() -> Result<()> {
         assert_eq!(output.column(0).as_ref(), &Int64Array::from(vec![0]));
         assert_eq!(output.column(1).as_ref(), &Float64Array::from(vec![None]));
         opens.store(0, Ordering::SeqCst);
-        let wrong = quark_compute_v2::schema::to_arrow_schema(&plan::line_schema());
+        let wrong = quark_compute::schema::to_arrow_schema(&plan::line_schema());
         assert!(
             lower_task(
                 &partial(input, vec![], vec![]),
@@ -631,7 +631,7 @@ fn empty_streams_and_declared_source_schemas() -> Result<()> {
             path: "unused".into(),
         }),
     };
-    let schema = quark_compute_v2::schema::to_arrow_schema(&plan::line_schema());
+    let schema = quark_compute::schema::to_arrow_schema(&plan::line_schema());
     let compiled = lower_task(
         &partial(lines, vec![col("line")], vec![]),
         TaskInput::Scan(source(schema, vec![], &opens)),
