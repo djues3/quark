@@ -20,12 +20,13 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8) -> Result<Dataset> {
         schema::schema(),
         CsvOptions {
             has_header: false,
-            has_embedded_newlines: false,
             ..Default::default()
         },
     );
     Ok(match id {
-        1 => source.aggregate([], [count().alias("count")])?,
+        1 => source
+            .select(vec![])?
+            .aggregate([], [count().alias("count")])?,
         2 => source
             .filter(col("AdvEngineID").not_eq(0))?
             .aggregate([], [count().alias("count")])?,

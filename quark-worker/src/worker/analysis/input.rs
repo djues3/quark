@@ -7,8 +7,9 @@ use opendal::Operator;
 use quark_compute::{
     exec::source::BatchSource,
     input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
+    physical::CsvScanProjection,
 };
-use quark_plan::{LogicalPlan, ShuffleInput, SourcePartition};
+use quark_plan::{LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput};
 use std::{num::NonZero, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -31,17 +32,24 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
 }
 
 #[instrument(name = "analysis_scan_input", skip_all, fields(
-    block_id = %source.block_id, source_path = %source.source_path,
+    block_id = tracing::field::Empty, source_path = tracing::field::Empty,
 ))]
 pub(super) async fn scan(
     fs: &Operator,
     addr: &str,
     worker: u64,
-    logical: &LogicalPlan,
-    source: &SourcePartition,
+    task: &PhysicalTaskPlan,
+    projection: Option<&CsvScanProjection>,
     permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Box<dyn BatchSource>> {
+    let (logical, source) = match &task.kind {
+        PhysicalTaskKind::ScanWrite { input, source, .. }
+        | PhysicalTaskKind::PartialAggregate { input, source, .. } => (input, source),
+        _ => anyhow::bail!("Expected a scan task"),
+    };
+    tracing::Span::current().record("block_id", &source.block_id);
+    tracing::Span::current().record("source_path", &source.source_path);
     let started = Instant::now();
     let logical_source = source_plan(logical)?.clone();
     let mut reader = storage::reader(addr, worker).await?;
@@ -107,6 +115,7 @@ pub(super) async fn scan(
         }
     }
     let header_bytes = header.len();
+    let projection = projection.cloned();
     let format: Arc<dyn FormatFramer> = run_blocking(permits, cancel, move || {
         let size = NonZero::new(2048).unwrap();
         let format: Arc<dyn FormatFramer> = match logical_source {
@@ -117,8 +126,13 @@ pub(super) async fn scan(
             )),
             LogicalPlan::Csv {
                 schema, options, ..
-            } => Arc::new(StructuredFormat::csv(
-                quark_compute::schema::to_arrow_schema(&schema),
+            } => Arc::new(StructuredFormat::csv_projected(
+                quark_compute::schema::to_arrow_schema(
+                    projection.as_ref().map_or(&schema, |p| &p.schema),
+                ),
+                projection
+                    .as_ref()
+                    .map_or_else(|| (0..schema.fields.len()).collect(), |p| p.columns.clone()),
                 &options,
                 &header,
                 size,

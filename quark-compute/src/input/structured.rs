@@ -56,14 +56,29 @@ impl StructuredFormat {
         header: &[u8],
         batch_size: NonZeroUsize,
     ) -> Result<Self> {
+        let projection = (0..schema.fields().len()).collect();
+        Self::csv_projected(schema, projection, options, header, batch_size)
+    }
+
+    /// Decode only selected positions from the full declared CSV layout.
+    /// Header lookup maps those positions by name; headerless files retain the
+    /// original positions. An empty projection preserves record counts.
+    pub fn csv_projected(
+        full_schema: Schema,
+        columns: Vec<usize>,
+        options: &CsvOptions,
+        header: &[u8],
+        batch_size: NonZeroUsize,
+    ) -> Result<Self> {
+        let schema = Arc::new(full_schema.project(&columns)?);
         if options.has_embedded_newlines {
             return Err(invalid("CSV embedded newlines are not supported"));
         }
         if matches!(options.delimiter, b'\n' | b'\r' | b'"') {
             return Err(invalid("CSV delimiter cannot be a newline or quote"));
         }
-        let mut read_schema = schema.clone();
-        let mut projection: Vec<_> = (0..schema.fields().len()).collect();
+        let mut read_schema = full_schema.clone();
+        let mut projection = columns;
         let header_end = if options.has_header {
             validate_csv(header, options.delimiter)?;
             let mut reader = csv::ReaderBuilder::new()
@@ -94,7 +109,7 @@ impl StructuredFormat {
                 let fields: Vec<_> = record
                     .iter()
                     .map(|name| {
-                        schema
+                        full_schema
                             .field_with_name(name)
                             .cloned()
                             .unwrap_or_else(|_| Field::new(name, DataType::Utf8, true))

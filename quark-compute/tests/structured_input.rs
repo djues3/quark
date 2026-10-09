@@ -152,6 +152,66 @@ fn empty_sources_headers_and_zero_column_projections() -> Result<()> {
 }
 
 #[test]
+fn csv_scan_projection_preserves_positions_headers_and_empty_batch_counts() -> Result<()> {
+    let cases = [
+        (
+            &b"bad,message,2,true\nbad,other,4,false"[..],
+            CsvOptions {
+                has_header: false,
+                ..Default::default()
+            },
+            &b""[..],
+        ),
+        (
+            &b"ok,value,message,id\ntrue,2,message,bad\nfalse,4,other,bad"[..],
+            CsvOptions::default(),
+            &b"ok,value,message,id\n"[..],
+        ),
+    ];
+    for (data, options, header) in cases {
+        for columns in [vec![2], vec![]] {
+            let format = StructuredFormat::csv_projected(
+                schema(),
+                columns.clone(),
+                &options,
+                header,
+                size(),
+            )?;
+            for block_size in 1..=data.len() {
+                let batch = decode(data, &format, block_size)?;
+                assert_eq!(batch.num_rows(), 2);
+                assert_eq!(batch.num_columns(), columns.len());
+                if !columns.is_empty() {
+                    assert_eq!(
+                        batch.column(0).as_ref(),
+                        &Float64Array::from(vec![2.0, 4.0])
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn csv_scan_projection_still_validates_width_quoting_and_selected_types() -> Result<()> {
+    let options = CsvOptions {
+        has_header: false,
+        ..Default::default()
+    };
+    for columns in [vec![2], vec![]] {
+        let format = StructuredFormat::csv_projected(schema(), columns, &options, &[], size())?;
+        for data in [&b"1,message,2\n"[..], b"1,mes\"sage,2,true\n"] {
+            assert!(decode(data, &format, data.len()).is_err());
+        }
+    }
+    let format = StructuredFormat::csv_projected(schema(), vec![2], &options, &[], size())?;
+    let data = b"bad,message,not-a-float,true\n";
+    assert!(decode(data, &format, data.len()).is_err());
+    Ok(())
+}
+
+#[test]
 fn malformed_jsonl_fails_and_errors_terminate_the_iterator() -> Result<()> {
     for data in [
         &b"[]\n"[..],

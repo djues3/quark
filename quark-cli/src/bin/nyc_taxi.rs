@@ -246,7 +246,7 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
         }
         match proto::AnalysisJobStatus::try_from(status.status)? {
             proto::AnalysisJobStatus::Succeeded | proto::AnalysisJobStatus::Failed => break status,
-            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
         }
     };
     // Success means all task uploads have finished. A failed job can still have

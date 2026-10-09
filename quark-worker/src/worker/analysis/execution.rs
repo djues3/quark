@@ -85,12 +85,13 @@ async fn execute_inner(
     permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<artifacts::UploadedArtifacts> {
-    let plan = decode_physical_task_plan(&command.execution_plan)?;
+    let mut plan = decode_physical_task_plan(&command.execution_plan)?;
     ensure!(
         plan.task_id == command.task_id && plan.job_id == command.job_id,
         "Task command and plan identities differ"
     );
     let stage = plan.stage_id;
+    let projection = quark_compute::physical::prepare_scan(&mut plan)?;
     let kind = match &plan.kind {
         PhysicalTaskKind::ScanWrite { .. } => "scan_write",
         PhysicalTaskKind::PartialAggregate { .. } => "partial_aggregate",
@@ -115,17 +116,17 @@ async fn execute_inner(
             );
             outputs
         }
-        PhysicalTaskKind::ScanWrite {
-            input: logical,
-            source,
-            ..
-        }
-        | PhysicalTaskKind::PartialAggregate {
-            input: logical,
-            source,
-            ..
-        } => {
-            let source = input::scan(fs, addr, worker, logical, source, permits, cancel).await?;
+        PhysicalTaskKind::ScanWrite { .. } | PhysicalTaskKind::PartialAggregate { .. } => {
+            let source = input::scan(
+                fs,
+                addr,
+                worker,
+                &plan,
+                projection.as_ref(),
+                permits,
+                cancel,
+            )
+            .await?;
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::ScanWrite { .. } => {

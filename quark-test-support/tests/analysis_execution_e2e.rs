@@ -105,6 +105,69 @@ fn structured_schema() -> Schema {
 }
 
 #[tokio::test]
+async fn csv_scan_prunes_unused_columns_before_decoding() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let schema = Schema::new([
+        Field::new("unused", DataType::Int64, false),
+        Field::new("x", DataType::Int64, false),
+        Field::new("keep", DataType::Int64, false),
+    ])
+    .unwrap();
+    for has_header in [false, true] {
+        // Invalid integers in unused fields prove that pruning reaches the
+        // decoder, rather than discarding arrays after decoding them.
+        let data = if has_header {
+            &b"keep,unused,x\n1,bad,2\n0,bad,4\n1,bad,6"[..]
+        } else {
+            &b"bad,2,1\nbad,4,0\nbad,6,1"[..]
+        };
+        for query in ["count", "sum", "select"] {
+            let name = format!("pruned-{has_header}-{query}");
+            upload(&cluster, &name, data, 5).await;
+            let ctx = context(&cluster).await;
+            let dataset = ctx.csv_with_options(
+                format!("/events/{name}"),
+                schema.clone(),
+                CsvOptions {
+                    has_header,
+                    ..Default::default()
+                },
+            );
+            let (dataset, expected) = match query {
+                "count" => (
+                    dataset.aggregate([], [count().alias("count")]).unwrap(),
+                    vec!["{\"count\":3}"],
+                ),
+                "sum" => (
+                    dataset
+                        .filter(col("keep").eq(1))
+                        .unwrap()
+                        .with_column("unused", col("x") + lit(10))
+                        .unwrap()
+                        .select([col("unused").alias("renamed")])
+                        .unwrap()
+                        .aggregate([], [sum(col("renamed")).alias("sum")])
+                        .unwrap(),
+                    vec!["{\"sum\":28}"],
+                ),
+                _ => (
+                    dataset.select([col("x")]).unwrap(),
+                    vec!["{\"x\":2}", "{\"x\":4}", "{\"x\":6}"],
+                ),
+            };
+            let job = dataset
+                .save(format!("/out/{name}"), OutputFormat::JsonLines)
+                .await
+                .unwrap();
+            success(&cluster, &job.job_id).await;
+            assert_eq!(output(&cluster, &name).await, expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn structured_readers_support_transforms_and_distributed_aggregates() {
     init_tracing();
     let temp = TempDir::new().unwrap();
@@ -291,7 +354,9 @@ async fn malformed_structured_sources_fail_before_final_output() {
             ctx.json_lines(path, structured_schema())
         };
         let job = dataset
-            .aggregate([], [count().alias("count")])
+            // Type/header failures must involve selected columns: COUNT(*)
+            // intentionally no longer decodes unused CSV values.
+            .aggregate([], [count().alias("count"), sum(col("n")).alias("sum")])
             .unwrap()
             .save(format!("/out/{name}"), OutputFormat::JsonLines)
             .await
