@@ -1,4 +1,4 @@
-//! Progress-bar wrappers around async readers/writers for `put`/`get`.
+//! Shared progress-bar wrappers for CLI uploads/downloads and workload binaries.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -80,5 +80,42 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWriter<W> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn reader_counts_bytes_across_reads_without_counting_eof() {
+        let bar = ProgressBar::hidden();
+        let mut reader = ProgressReader::new(&b"upload data"[..], bar.clone());
+        let mut prefix = [0; 3];
+        reader.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"upl");
+        assert_eq!(bar.position(), 3);
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b"oad data");
+        assert_eq!(bar.position(), 11);
+        assert_eq!(reader.read(&mut prefix).await.unwrap(), 0);
+        assert_eq!(bar.position(), 11);
+    }
+
+    #[tokio::test]
+    async fn reader_counts_bytes_when_transfer_exceeds_buffer_capacity() {
+        let bar = ProgressBar::hidden();
+        let (source, mut sink) = tokio::io::duplex(2);
+        let task = tokio::spawn(async move {
+            sink.write_all(b"upload data").await.unwrap();
+        });
+        let mut reader = ProgressReader::new(source, bar.clone());
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(data, b"upload data");
+        assert_eq!(bar.position(), data.len() as u64);
     }
 }

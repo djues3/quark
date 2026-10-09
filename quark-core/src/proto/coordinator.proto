@@ -13,6 +13,7 @@ service CoordinatorService {
 
   // Block allocation
   rpc AllocateBlocks(AllocateBlocksRequest) returns (AllocateBlocksResponse);
+  rpc RenewWriteLease(RenewWriteLeaseRequest) returns (RenewWriteLeaseResponse);
   rpc GetFileBlocks(GetFileBlocksRequest) returns (GetFileBlocksResponse);
   rpc CompleteFile(CompleteFileRequest) returns (CompleteFileResponse);
   rpc FailFile(FailFileRequest) returns (FailFileResponse);
@@ -116,6 +117,13 @@ message AllocateBlocksResponse {
   repeated AllocatedBlock blocks = 1;
   LeaseToken write_lease = 2;
 }
+
+message RenewWriteLeaseRequest {
+  LeaseToken write_lease = 1;
+}
+
+// Renewal extends expiry without changing the lease's fencing token.
+message RenewWriteLeaseResponse {}
 
 message GetFileBlocksRequest {
   string path = 1;

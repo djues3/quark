@@ -220,6 +220,19 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         }))
     }
 
+    async fn renew_write_lease(
+        &self,
+        request: Request<proto::RenewWriteLeaseRequest>,
+    ) -> Result<Response<proto::RenewWriteLeaseResponse>, Status> {
+        let holder = self.get_lease_holder(&request)?;
+        let lease = self.parse_write_lease(request.into_inner().write_lease, holder)?;
+
+        self.validate_write_lease_revision(&lease).await?;
+        self.state.leases.renew_write(&lease)?;
+
+        Ok(Response::new(proto::RenewWriteLeaseResponse {}))
+    }
+
     async fn get_file_blocks(
         &self,
         request: Request<proto::GetFileBlocksRequest>,

@@ -101,9 +101,30 @@ pub fn test_coordinator_config(temp_dir: &Path, replication_factor: u8) -> Coord
 
 /// Spawn a coordinator server on an ephemeral `[::1]` port using `config`.
 pub async fn spawn_coordinator(config: CoordinatorConfig) -> anyhow::Result<CoordinatorServer> {
+    spawn_coordinator_inner(config, None).await
+}
+
+/// Spawn a coordinator with a short lease lifetime for keepalive tests.
+pub async fn spawn_coordinator_with_lease_timeout(
+    config: CoordinatorConfig,
+    timeout: Duration,
+) -> anyhow::Result<CoordinatorServer> {
+    spawn_coordinator_inner(config, Some(timeout)).await
+}
+
+async fn spawn_coordinator_inner(
+    config: CoordinatorConfig,
+    lease_timeout: Option<Duration>,
+) -> anyhow::Result<CoordinatorServer> {
     let addr = format!("[::1]:{}", get_free_port()).parse()?;
     let uri = format!("http://{addr}");
-    let state = Arc::new(CoordinatorState::new(config).await);
+    let mut state = CoordinatorState::new(config).await;
+    if let Some(timeout) = lease_timeout {
+        state.leases = Arc::new(quark_coordinator::storage::lease::LeaseManager::new(Some(
+            timeout,
+        )));
+    }
+    let state = Arc::new(state);
     let service = CoordinatorService::new(state.clone());
     let server = tokio::spawn(async move {
         Server::builder()

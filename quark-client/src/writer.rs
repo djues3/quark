@@ -6,12 +6,14 @@
 //! 3. Stream data to workers
 //! 4. Complete/abandon file
 
-use crate::error::Result;
+use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
 use crate::{CoordinatorClient, WorkerClient};
 use bytes::Bytes;
 use std::collections::hash_map::Entry;
+use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, info, instrument, warn};
 
@@ -27,6 +29,10 @@ pub struct BlockWriterConfig {
     pub chunk_size: usize,
     /// Coordinator address.
     pub coordinator_addr: String,
+    /// Keepalive period for active uploads (default: 20s, below the 60s lease).
+    pub lease_renewal_interval: Duration,
+    /// Maximum time allowed for renewal/failure-cleanup RPCs (default: 5s).
+    pub lease_rpc_timeout: Duration,
 }
 
 impl Default for BlockWriterConfig {
@@ -35,6 +41,8 @@ impl Default for BlockWriterConfig {
             block_size: DEFAULT_BLOCK_SIZE,
             chunk_size: crate::worker::DEFAULT_CHUNK_SIZE,
             coordinator_addr: "http://[::1]:50000".to_string(),
+            lease_renewal_interval: Duration::from_secs(20),
+            lease_rpc_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -59,6 +67,19 @@ impl BlockWriterConfig {
         self.chunk_size = size;
         self
     }
+
+    /// Set the keepalive period; it must be shorter than the coordinator lease.
+    #[must_use]
+    pub fn with_lease_renewal_interval(mut self, interval: Duration) -> Self {
+        self.lease_renewal_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn with_lease_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.lease_rpc_timeout = timeout;
+        self
+    }
 }
 
 /// High-level writer for uploading files to Quark.
@@ -77,6 +98,15 @@ impl BlockWriter {
     /// Create a new block writer with the given configuration.
     #[instrument(skip(identity))]
     pub async fn new(config: BlockWriterConfig, identity: ClientIdentity) -> Result<Self> {
+        if config.block_size == 0
+            || config.chunk_size == 0
+            || config.lease_renewal_interval.is_zero()
+            || config.lease_rpc_timeout.is_zero()
+        {
+            return Err(ClientError::InvalidArgument(
+                "block/chunk sizes and lease renewal durations must be nonzero".into(),
+            ));
+        }
         let coordinator =
             CoordinatorClient::connect(config.coordinator_addr.clone(), identity).await?;
 
@@ -129,6 +159,8 @@ impl BlockWriter {
     ///
     /// Same workflow as [`Self::upload_file`], but lets the caller provide the
     /// data source — e.g. a byte-counting reader for progress reporting.
+    /// The write lease is renewed during allocation, reads, and block RPCs.
+    /// Renewal failure aborts the transfer; dropping this future stops renewal.
     ///
     /// # Arguments
     /// * `reader` - Source of the file contents; must yield exactly `file_size` bytes
@@ -151,71 +183,81 @@ impl BlockWriter {
 
         let created_file = self.coordinator.create_file(&remote_path).await?;
         let file_id = created_file.file_id.clone();
-        let mut write_lease = created_file.write_lease;
+        let write_lease = created_file.write_lease;
         debug!(file_id = ?file_id, "File created in coordinator");
 
-        let num_blocks = file_size.div_ceil(self.config.block_size);
-        debug!(num_blocks, "Blocks needed for file");
+        let coordinator = self.coordinator.clone();
+        let lease = write_lease.clone();
+        let interval = self.config.lease_renewal_interval;
+        let rpc_timeout = self.config.lease_rpc_timeout;
 
-        let allocation = self
-            .coordinator
-            .allocate_blocks(write_lease.clone(), num_blocks as u32)
-            .await?;
-        if let Some(renewed_lease) = allocation.write_lease.clone() {
-            write_lease = renewed_lease;
-        }
+        let transfer = async {
+            let num_blocks = u32::try_from(file_size.div_ceil(self.config.block_size))
+                .map_err(|_| ClientError::InvalidArgument("too many upload blocks".into()))?;
 
-        let mut bytes_written = 0;
-        for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
-            let bytes_remaining = file_size.saturating_sub(bytes_written);
-            let block_size = bytes_remaining.min(self.config.block_size);
-            let mut block_data = vec![0u8; block_size];
-            reader.read_exact(&mut block_data).await?;
+            let allocation = self
+                .coordinator
+                .allocate_blocks(write_lease.clone(), num_blocks)
+                .await?;
 
-            debug!(
-                block_idx,
-                block_id = ?allocated_block.block_id,
-                block_size,
-                "Uploading block"
-            );
+            if allocation.blocks.len() != num_blocks as usize {
+                return Err(ClientError::InvalidArgument(
+                    "incomplete block allocation".into(),
+                ));
+            }
 
-            if let (Some(worker_info), Some(block_id)) =
-                (allocated_block.workers.first(), allocated_block.block_id)
-            {
+            let mut bytes_written = 0;
+
+            for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
+                let block_size = (file_size - bytes_written).min(self.config.block_size);
+                let mut block_data = vec![0u8; block_size];
+                reader.read_exact(&mut block_data).await?;
+                debug!(block_idx, block_size, "Uploading block");
+
+                let worker = allocated_block
+                    .workers
+                    .first()
+                    .ok_or(ClientError::NoWorkersAvailable)?;
+
+                let block_id = allocated_block.block_id.ok_or_else(|| {
+                    ClientError::InvalidArgument("allocated block is missing its ID".into())
+                })?;
+
                 let rest = allocated_block
                     .workers
                     .iter()
                     .skip(1)
                     .map(|w| w.advertise_addr.clone())
-                    .collect::<Vec<_>>();
-                if let Err(e) = self
-                    .upload_block_to_worker(
-                        block_id,
-                        Bytes::from(block_data),
-                        &worker_info.advertise_addr,
-                        rest,
-                    )
-                    .await
-                {
-                    warn!(block_id = ?block_id, error = %e, "Failed to upload block, failing file");
-                    self.coordinator.fail_file(write_lease.clone()).await?;
-                    return Err(e);
-                }
-            } else {
-                warn!(
-                    block_id = ?allocated_block.block_id,
-                    worker_info = allocated_block
-                        .workers
-                        .iter()
-                        .map(|w| w.advertise_addr.clone())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    "No workers assigned for block",
-                );
-                continue;
-            }
+                    .collect();
 
-            bytes_written += block_size;
+                self.upload_block_to_worker(
+                    block_id,
+                    Bytes::from(block_data),
+                    &worker.advertise_addr,
+                    rest,
+                )
+                .await?;
+                bytes_written += block_size;
+            }
+            Ok(())
+        };
+
+        let result = with_lease_renewal(transfer, interval, rpc_timeout, move || {
+            let mut coordinator = coordinator.clone();
+            let lease = lease.clone();
+            async move { coordinator.renew_write_lease(lease).await }
+        })
+        .await;
+
+        if let Err(error) = result {
+            match tokio::time::timeout(rpc_timeout, self.coordinator.fail_file(write_lease)).await {
+                Ok(Ok(())) => {}
+                cleanup => warn!(
+                    ?cleanup,
+                    "Failed to abandon upload after transfer/renewal error"
+                ),
+            }
+            return Err(error);
         }
 
         self.coordinator.complete_file(write_lease).await?;
@@ -223,7 +265,7 @@ impl BlockWriter {
         info!(
             remote = %remote_path,
             file_id = ?file_id,
-            bytes_written,
+            bytes_written = file_size,
             "File upload complete"
         );
 
@@ -239,70 +281,9 @@ impl BlockWriter {
         data: Bytes,
         remote_path: impl Into<String> + std::fmt::Debug,
     ) -> Result<Vec<u8>> {
-        let remote_path = remote_path.into();
-        let data_size = data.len();
-
-        info!(remote = %remote_path, data_size, "Starting data upload");
-
-        // Create file in coordinator
-        let created_file = self.coordinator.create_file(&remote_path).await?;
-        let file_id = created_file.file_id.clone();
-        let mut write_lease = created_file.write_lease;
-        debug!(file_id = ?file_id, "File created in coordinator");
-
-        // Calculate blocks
-        let num_blocks = data_size.div_ceil(self.config.block_size);
-
-        // 1. Allocate blocks
-        let allocation = self
-            .coordinator
-            .allocate_blocks(write_lease.clone(), num_blocks as u32)
-            .await?;
-        if let Some(renewed_lease) = allocation.write_lease.clone() {
-            write_lease = renewed_lease;
-        }
-
-        for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
-            let start = block_idx * self.config.block_size;
-            let end = (start + self.config.block_size).min(data_size);
-            let block_data = data[start..end].to_vec();
-
-            debug!(
-                block_idx,
-                block_id = ?allocated_block.block_id,
-                block_size = block_data.len(),
-                "Uploading block"
-            );
-
-            if let (Some(worker_info), Some(block_id)) =
-                (allocated_block.workers.first(), allocated_block.block_id)
-            {
-                let rest = allocated_block
-                    .workers
-                    .iter()
-                    .skip(1)
-                    .map(|w| w.advertise_addr.clone())
-                    .collect::<Vec<_>>();
-                self.upload_block_to_worker(
-                    block_id,
-                    Bytes::from(block_data),
-                    &worker_info.advertise_addr,
-                    rest,
-                )
-                .await?;
-            } else {
-                warn!(
-                    block_id = ?allocated_block.block_id,
-                    "No workers assigned for block"
-                );
-            }
-        }
-
-        // 2. Complete file
-        self.coordinator.complete_file(write_lease).await?;
-
-        info!(remote = %remote_path, "Data upload complete");
-        Ok(file_id)
+        let size = data.len();
+        self.upload_from_reader(std::io::Cursor::new(data), size, remote_path)
+            .await
     }
 
     /// Upload a block to a specific worker.
@@ -340,5 +321,155 @@ impl BlockWriter {
                 Ok(e.insert(client))
             }
         }
+    }
+}
+
+/// Poll transfer and renewal independently; neither a stalled reader/block nor
+/// a slow renewal RPC suspends the other. Cancellation drops both futures.
+async fn with_lease_renewal<T, F, R>(
+    operation: impl Future<Output = Result<T>>,
+    interval: Duration,
+    rpc_timeout: Duration,
+    mut renew: R,
+) -> Result<T>
+where
+    F: Future<Output = Result<()>>,
+    R: FnMut() -> F,
+{
+    let renewal = async {
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            timer.tick().await;
+            match tokio::time::timeout(rpc_timeout, renew()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return error,
+                Err(_) => {
+                    return ClientError::Rpc(tonic::Status::deadline_exceeded(
+                        "write lease renewal timed out",
+                    ));
+                }
+            }
+        }
+    };
+
+    tokio::pin!(operation, renewal);
+
+    tokio::select! {
+        biased;
+        error = &mut renewal => Err(error),
+        result = &mut operation => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn keepalive_runs_during_stalled_operation_and_stops_on_success() {
+        let renewals = Arc::new(AtomicUsize::new(0));
+        let count = renewals.clone();
+        with_lease_renewal(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(())
+            },
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        let before = renewals.load(Ordering::SeqCst);
+        assert!(before > 0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(renewals.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn slow_renewal_does_not_block_operation_completion() {
+        let result = with_lease_renewal(
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(42)
+            },
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            || async {
+                // Would never finish if polled serially with the operation.
+                std::future::pending::<Result<()>>().await
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), result)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_failure_and_timeout_abort_stalled_operation() {
+        let error = with_lease_renewal(
+            std::future::pending::<Result<()>>(),
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            || async {
+                Err(ClientError::Rpc(tonic::Status::permission_denied(
+                    "lease lost",
+                )))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Rpc(status) if status.code() == tonic::Code::PermissionDenied)
+        );
+        let error = with_lease_renewal(
+            std::future::pending::<Result<()>>(),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            std::future::pending::<Result<()>>,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Rpc(status) if status.code() == tonic::Code::DeadlineExceeded)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_upload_stops_renewal() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let renewals = count.clone();
+        let mut upload = Box::pin(with_lease_renewal(
+            std::future::pending::<Result<()>>(),
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            move || {
+                renewals.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        ));
+        tokio::select! {
+            _ = &mut upload => panic!("upload unexpectedly finished"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        drop(upload);
+        let before = count.load(Ordering::SeqCst);
+        assert!(before > 0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), before);
     }
 }

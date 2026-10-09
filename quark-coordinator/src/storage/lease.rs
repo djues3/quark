@@ -319,16 +319,25 @@ impl LeaseManager {
     }
 
     pub fn renew_write(&self, lease_token: &WriteLease) -> LeaseResult<WriteLease> {
-        self.validate_write(lease_token)?;
+        if lease_token.coordinator_epoch != self.coordinator_epoch {
+            return Err(LeaseError::Expired);
+        }
 
-        let now = Instant::now();
         let mut lease = self
             .map
             .get_mut(&lease_token.inode_id)
             .ok_or(LeaseError::NotFound)?;
+
+        let now = Instant::now();
+
         if lease.is_expired(now) {
             return Err(LeaseError::Expired);
         }
+
+        if lease.writer != Some(lease_token.holder) {
+            return Err(LeaseError::NotOwner);
+        }
+
         lease.refresh(now, self.lease_timeout);
         Ok(*lease_token)
     }
@@ -419,6 +428,15 @@ mod tests {
 
     fn epoch(value: u64) -> LeaseEpoch {
         LeaseEpoch(value)
+    }
+
+    #[test]
+    fn default_timeout_is_sixty_seconds_and_can_be_overridden() {
+        let timeout = Duration::from_secs(60);
+        assert_eq!(LeaseManager::default().lease_timeout, timeout);
+        assert_eq!(LeaseManager::new(None).lease_timeout, timeout);
+        let custom = Duration::from_secs(10);
+        assert_eq!(LeaseManager::new(Some(custom)).lease_timeout, custom);
     }
 
     #[test]

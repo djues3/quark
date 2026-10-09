@@ -7,8 +7,8 @@ use quark_core::proto::{
     AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
     CreateFileRequest, DeleteRequest, FailFileRequest, GetAnalysisJobRequest,
     GetAnalysisJobResponse, GetFileBlocksRequest, GetFileBlocksResponse, INode, LeaseToken,
-    ListDirectoryRequest, RenameRequest, StatRequest, SubmitAnalysisJobRequest,
-    SubmitAnalysisJobResponse,
+    ListDirectoryRequest, RenameRequest, RenewWriteLeaseRequest, StatRequest,
+    SubmitAnalysisJobRequest, SubmitAnalysisJobResponse,
 };
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
@@ -265,6 +265,17 @@ impl CoordinatorClient {
         Ok(response)
     }
 
+    /// Extend an unexpired write lease,
+    #[instrument(skip(self, write_lease))]
+    pub async fn renew_write_lease(&mut self, write_lease: LeaseToken) -> Result<()> {
+        self.inner
+            .renew_write_lease(RenewWriteLeaseRequest {
+                write_lease: Some(write_lease),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Complete a file upload.
     #[instrument(skip(self, write_lease))]
     pub async fn complete_file(&mut self, write_lease: LeaseToken) -> Result<()> {
@@ -277,6 +288,7 @@ impl CoordinatorClient {
         Ok(())
     }
 
+    /// Fail a file upload.
     pub async fn fail_file(&mut self, write_lease: LeaseToken) -> Result<()> {
         debug!("Failing file");
         self.inner

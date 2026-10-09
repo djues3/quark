@@ -410,7 +410,7 @@ fn walk_inode_tree(
     path: impl AsRef<Path>,
 ) -> Result<INodeId> {
     let path = path.as_ref();
-    debug!("Walking inode tree with path: {path:?}");
+    trace!("Walking inode tree with path: {path:?}");
     if path == Path::new("/") {
         debug!("Root path");
         return Ok(*root_id);
