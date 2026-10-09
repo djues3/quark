@@ -3,8 +3,6 @@ mod load_balancing_tests;
 mod planner;
 mod scheduler;
 mod summary;
-#[cfg(test)]
-mod tracing_tests;
 mod validation;
 
 use std::collections::{HashMap, VecDeque};

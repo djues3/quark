@@ -122,8 +122,8 @@ fn spawn_process(
             .stderr(Stdio::piped())
             .env(
                 "RUST_LOG",
-                "quark_coordinator=debug,quark_worker=debug,quark_core=debug,opentelemetry_sdk=off,info",
-            )
+                std::env::var("RUST_LOG").unwrap_or_else(|_|
+                "quark_coordinator=debug,quark_worker=debug,quark_core=debug,opentelemetry_sdk=off,info".into()))
             .kill_on_drop(true)
             .spawn()
         {
