@@ -468,34 +468,185 @@ async fn multi_producer_aggregate_uses_ipc_and_matches_single_block() {
             .connect(ClientIdentity::new_client(122))
             .await
             .unwrap();
-        let mut reader = BlockReader::new(
-            cluster.coordinator_uri.clone(),
-            ClientIdentity::new_client(456),
-        )
-        .await
-        .unwrap();
+        // Small shuffle payloads (<= 64 KiB) are inlined through the coordinator
+        // rather than uploaded to DFS; shuffle partition directories remain empty
+        // and job cleanup deletes the namespace cleanly.
         let base = format!("/_quark/analysis/{}/shuffle/stage-0", job.job_id);
-        let mut count = 0;
+        let mut dfs_shuffle_files = 0;
         for partition in client.list_directory(&base).await.unwrap() {
             let dir = format!("{base}/{}", partition.name);
-            for artifact in client.list_directory(&dir).await.unwrap() {
-                assert!(artifact.name.ends_with(".arrow"));
-                let bytes = reader
-                    .read_to_bytes(&format!("{dir}/{}", artifact.name))
-                    .await
-                    .unwrap();
-                let source = quark_compute::ipc::IpcBatchSource::try_new(bytes.into()).unwrap();
-                use quark_compute::exec::source::BatchSource;
-                let batches = source
-                    .open()
-                    .unwrap()
-                    .collect::<quark_compute::Result<Vec<_>>>()
-                    .unwrap();
-                assert!(batches.iter().any(|b| b.num_rows() > 0));
-                count += 1;
+            dfs_shuffle_files += client.list_directory(&dir).await.unwrap().len();
+        }
+        assert_eq!(
+            dfs_shuffle_files, 0,
+            "small shuffle payloads must be inlined without DFS files"
+        );
+        client
+            .delete(&format!("/_quark/analysis/{}", job.job_id), true)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn large_spilled_shuffle_uses_replication_one_and_is_not_re_replicated() {
+    use quark_coordinator::{INodeId, cluster::ReplicationMonitor, storage::inode::INodeKind};
+    use quark_test_support::{spawn_analysis_worker, spawn_coordinator, test_coordinator_config};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let coordinator = spawn_coordinator(test_coordinator_config(temp.path(), 3))
+        .await
+        .unwrap();
+    let monitor = ReplicationMonitor::new(
+        coordinator.state.cluster.clone(),
+        coordinator.state.blocks.clone(),
+        3,
+        Duration::from_millis(200),
+    );
+    tokio::spawn(monitor.run());
+
+    let mut nodes = Vec::new();
+    for index in 0..3 {
+        let storage_dir = temp.path().join(format!("worker-{index}"));
+        nodes.push(
+            spawn_analysis_worker(&coordinator, &storage_dir)
+                .await
+                .unwrap(),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let cluster = Cluster {
+        coordinator_uri: coordinator.uri,
+        coordinator_addr: coordinator.addr,
+        state: coordinator.state,
+        coordinator_server: coordinator.server,
+        nodes,
+    };
+
+    // Generate enough distinct long keys across multiple blocks so each grouped
+    // shuffle partition's Arrow IPC artifact exceeds the 64 KiB inline threshold.
+    let group_count = 12_000usize;
+    let mut payload = String::with_capacity(group_count * 48);
+    for i in 0..group_count {
+        payload.push_str(&format!(
+            "group-{i:05}-padding-payload-to-force-dfs-spill\n"
+        ));
+    }
+    upload(&cluster, "spilled-shuffle", payload.as_bytes(), 200 * 1024).await;
+
+    let job = context(&cluster)
+        .await
+        .text_file("/events/spilled-shuffle")
+        .lines()
+        .unwrap()
+        .aggregate([col("line")], [count().alias("count")])
+        .unwrap()
+        .save("/out/spilled-shuffle", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job.job_id).await;
+
+    let rows = output(&cluster, "spilled-shuffle").await;
+    let expected: Vec<String> = (0..group_count)
+        .map(|i| {
+            format!("{{\"line\":\"group-{i:05}-padding-payload-to-force-dfs-spill\",\"count\":1}}")
+        })
+        .collect();
+    assert_eq!(rows, expected);
+
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(122))
+        .await
+        .unwrap();
+    let mut reader = BlockReader::new(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(456),
+    )
+    .await
+    .unwrap();
+    let base = format!("/_quark/analysis/{}/shuffle/stage-0", job.job_id);
+    let mut spilled_block_ids = Vec::new();
+    for partition in client.list_directory(&base).await.unwrap() {
+        let dir = format!("{base}/{}", partition.name);
+        for artifact in client.list_directory(&dir).await.unwrap() {
+            assert!(artifact.name.ends_with(".arrow"));
+            let full_path = format!("{dir}/{}", artifact.name);
+            let bytes = reader.read_to_bytes(&full_path).await.unwrap();
+            assert!(
+                bytes.len() > 64 * 1024,
+                "spilled shuffle artifact {} should exceed 64 KiB, got {} bytes",
+                full_path,
+                bytes.len()
+            );
+            let source = quark_compute::ipc::IpcBatchSource::try_new(bytes.into()).unwrap();
+            use quark_compute::exec::source::BatchSource;
+            let batches = source
+                .open()
+                .unwrap()
+                .collect::<quark_compute::Result<Vec<_>>>()
+                .unwrap();
+            assert!(batches.iter().any(|b| b.num_rows() > 0));
+
+            let file_id = INodeId(Uuid::from_u64_pair(artifact.id_high, artifact.id_low));
+            let inode = cluster.state.fs.get_inode_by_id(file_id).await.unwrap();
+            let INodeKind::File {
+                blocks,
+                replication_factor,
+            } = inode.kind
+            else {
+                panic!("expected file inode for spilled shuffle artifact");
+            };
+            assert_eq!(replication_factor, Some(1));
+            assert!(!blocks.is_empty());
+            for block_id in blocks {
+                let info = cluster.state.blocks.blocks.get(&block_id).unwrap();
+                assert_eq!(info.replication_factor, Some(1));
+                assert_eq!(info.locations.len(), 1);
+                spilled_block_ids.push(block_id);
             }
         }
-        assert!(count > 0);
+    }
+    assert!(
+        !spilled_block_ids.is_empty(),
+        "expected spilled shuffle artifacts on DFS"
+    );
+
+    // Final user sink outputs must retain cluster default replication (3).
+    let out_entries = client.list_directory("/out/spilled-shuffle").await.unwrap();
+    assert!(!out_entries.is_empty());
+    for entry in out_entries {
+        let file_id = INodeId(Uuid::from_u64_pair(entry.id_high, entry.id_low));
+        let inode = cluster.state.fs.get_inode_by_id(file_id).await.unwrap();
+        let INodeKind::File {
+            blocks,
+            replication_factor,
+        } = inode.kind
+        else {
+            panic!("expected file inode for sink output");
+        };
+        assert_eq!(replication_factor, None);
+        for block_id in blocks {
+            let info = cluster.state.blocks.blocks.get(&block_id).unwrap();
+            assert_eq!(info.replication_factor, None);
+            assert_eq!(info.locations.len(), 3);
+        }
+    }
+
+    // Let ReplicationMonitor run several ticks and verify spilled shuffle blocks
+    // are NOT re-replicated back up to 3.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    for block_id in spilled_block_ids {
+        let info = cluster.state.blocks.blocks.get(&block_id).unwrap();
+        assert_eq!(
+            info.locations.len(),
+            1,
+            "spilled shuffle block {block_id} was unexpectedly re-replicated: {:?}",
+            info.locations
+        );
     }
 }
 #[tokio::test]

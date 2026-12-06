@@ -59,7 +59,7 @@ impl CoordinatorState {
         ));
         let fs = Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await);
         let blocks = Arc::new(blocks::Manager::new());
-        blocks.register_recovered_blocks(fs.all_block_ids().await);
+        blocks.register_recovered_blocks(fs.all_blocks_with_replication().await);
         Self {
             fs,
             leases: Arc::new(lease::LeaseManager::new(None)),

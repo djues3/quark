@@ -128,7 +128,11 @@ async fn spawn_coordinator_inner(
     let service = CoordinatorService::new(state.clone());
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(proto::coordinator_service_server::CoordinatorServiceServer::new(service))
+            .add_service(
+                proto::coordinator_service_server::CoordinatorServiceServer::new(service)
+                    .max_decoding_message_size(net::MAX_GRPC_MESSAGE_SIZE)
+                    .max_encoding_message_size(net::MAX_GRPC_MESSAGE_SIZE),
+            )
             .serve(addr)
             .await
             .unwrap();

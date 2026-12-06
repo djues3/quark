@@ -361,43 +361,68 @@ pub(super) async fn shuffle(
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
-
-    let base_reader = storage.reader().await?;
-    let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_SHUFFLE_READS));
-    let mut join_set = JoinSet::new();
-    for (index, input) in inputs.iter().enumerate() {
-        let mut reader = base_reader.clone();
-        let path = input.path.clone();
-        let expected_size = input.size_bytes;
-        let concurrency = concurrency.clone();
-        let cancel = cancel.clone();
-        join_set.spawn(async move {
-            let _permit = tokio::select! {
-                _ = cancel.cancelled() => anyhow::bail!("Task cancelled during shuffle download"),
-                permit = concurrency.acquire_owned() => permit.context("shuffle read semaphore closed")?,
-            };
-            let download_started = Instant::now();
-            let bytes = reader.read_to_bytes(&path).await?;
-            ensure!(
-                bytes.len() as u64 == expected_size,
-                "Shuffle artifact {path} has incorrect size"
-            );
-            debug!(
-                path = %path,
-                bytes = bytes.len(),
-                elapsed_ms = download_started.elapsed().as_secs_f64() * 1000.0,
-                "Analysis shuffle artifact downloaded"
-            );
-            Ok::<_, anyhow::Error>((index, Bytes::from(bytes)))
-        });
-    }
+    ensure!(
+        !cancel.is_cancelled(),
+        "Task cancelled during shuffle input"
+    );
 
     let mut total_bytes = 0u64;
+    let mut inline_artifacts = 0usize;
     let mut ordered: Vec<Option<Bytes>> = vec![None; inputs.len()];
-    while let Some(res) = join_set.join_next().await {
-        let (index, bytes) = res.context("shuffle download task panicked")??;
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        ordered[index] = Some(bytes);
+    let mut remote_indices = Vec::new();
+
+    for (index, input) in inputs.iter().enumerate() {
+        if let Some(inline_bytes) = &input.inline_data {
+            ensure!(
+                inline_bytes.len() as u64 == input.size_bytes,
+                "Inline shuffle artifact {} has incorrect size",
+                input.path
+            );
+            total_bytes = total_bytes.saturating_add(inline_bytes.len() as u64);
+            inline_artifacts += 1;
+            ordered[index] = Some(Bytes::from(inline_bytes.clone()));
+        } else {
+            remote_indices.push(index);
+        }
+    }
+
+    if !remote_indices.is_empty() {
+        let base_reader = storage.reader().await?;
+        let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_SHUFFLE_READS));
+        let mut join_set = JoinSet::new();
+        for index in remote_indices {
+            let input = &inputs[index];
+            let mut reader = base_reader.clone();
+            let path = input.path.clone();
+            let expected_size = input.size_bytes;
+            let concurrency = concurrency.clone();
+            let cancel = cancel.clone();
+            join_set.spawn(async move {
+                let _permit = tokio::select! {
+                    _ = cancel.cancelled() => anyhow::bail!("Task cancelled during shuffle download"),
+                    permit = concurrency.acquire_owned() => permit.context("shuffle read semaphore closed")?,
+                };
+                let download_started = Instant::now();
+                let bytes = reader.read_to_bytes(&path).await?;
+                ensure!(
+                    bytes.len() as u64 == expected_size,
+                    "Shuffle artifact {path} has incorrect size"
+                );
+                debug!(
+                    path = %path,
+                    bytes = bytes.len(),
+                    elapsed_ms = download_started.elapsed().as_secs_f64() * 1000.0,
+                    "Analysis shuffle artifact downloaded"
+                );
+                Ok::<_, anyhow::Error>((index, Bytes::from(bytes)))
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            let (index, bytes) = res.context("shuffle download task panicked")??;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            ordered[index] = Some(bytes);
+        }
     }
 
     let artifacts: Vec<Bytes> = ordered
@@ -407,6 +432,8 @@ pub(super) async fn shuffle(
 
     info!(
         bytes = total_bytes,
+        inline_artifacts,
+        remote_artifacts = inputs.len() - inline_artifacts,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Analysis shuffle input acquired"
     );

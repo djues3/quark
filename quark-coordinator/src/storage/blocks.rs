@@ -9,6 +9,8 @@ pub struct BlockInfo {
     pub locations: Vec<WorkerId>,
     /// The size of the block in bytes. The last block may not be full.
     pub size: u64,
+    /// Optional per-block target replication factor. `None` uses the cluster default.
+    pub replication_factor: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -34,11 +36,15 @@ impl Manager {
     /// Seeds block metadata for blocks recovered from the namespace WAL so
     /// reconnecting workers' block reports populate locations and sizes instead
     /// of treating them as unrecognized orphans.
-    pub fn register_recovered_blocks(&self, block_ids: impl IntoIterator<Item = BlockId>) {
-        for block_id in block_ids {
+    pub fn register_recovered_blocks(
+        &self,
+        blocks: impl IntoIterator<Item = (BlockId, Option<u8>)>,
+    ) {
+        for (block_id, replication_factor) in blocks {
             self.blocks.entry(block_id).or_insert_with(|| BlockInfo {
                 locations: Vec::new(),
                 size: 0,
+                replication_factor,
             });
         }
     }

@@ -38,9 +38,23 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         request: Request<proto::CreateFileRequest>,
     ) -> Result<Response<proto::CreateFileResponse>, Status> {
         let holder = self.get_lease_holder(&request)?;
-        let path = request.into_inner().path;
+        let inner = request.into_inner();
+        let path = inner.path;
+        let replication_factor = match inner.replication_factor {
+            None | Some(0) => None,
+            Some(rf) => Some(u8::try_from(rf).map_err(|_| {
+                Status::invalid_argument(format!(
+                    "replication_factor {rf} exceeds maximum {}",
+                    u8::MAX
+                ))
+            })?),
+        };
 
-        let id = self.state.fs.create_file(&path).await?;
+        let id = self
+            .state
+            .fs
+            .create_file_with_replication(&path, replication_factor)
+            .await?;
         let revision = self.state.fs.bump_inode_revision(id).await?;
 
         debug!("Created file {:?} with id {:?}", path, id);
@@ -171,10 +185,24 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             return Err(Status::unavailable("No live workers available"));
         }
 
+        let inode = self.state.fs.get_inode_by_id(write_lease.inode_id).await?;
+        let file_replication_factor = match inode.kind {
+            crate::storage::inode::INodeKind::File {
+                replication_factor, ..
+            } => replication_factor,
+            crate::storage::inode::INodeKind::Directory { .. } => {
+                return Err(Status::invalid_argument(
+                    "Cannot allocate blocks for a directory",
+                ));
+            }
+        };
+        let num_replicas = file_replication_factor
+            .unwrap_or(self.state.config.default_replication_factor)
+            as usize;
+
         let mut block_ids = Vec::with_capacity(count);
 
         for _ in 0..count {
-            let num_replicas = self.state.config.default_replication_factor as usize;
             let workers_to_use = if live_workers.len() <= num_replicas {
                 live_workers.clone()
             } else {
@@ -193,6 +221,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
                 .allocate_block(crate::storage::blocks::BlockInfo {
                     locations: workers_to_use.iter().map(|(id, _)| *id).collect(),
                     size: 0,
+                    replication_factor: file_replication_factor,
                 });
 
             block_ids.push(block_id);

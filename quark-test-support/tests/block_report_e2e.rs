@@ -46,6 +46,7 @@ async fn test_block_report_e2e() {
         BlockInfo {
             locations: vec![],
             size: 11,
+            replication_factor: None,
         },
     );
 
@@ -114,6 +115,7 @@ async fn test_block_report_multiple_workers() {
         BlockInfo {
             locations: vec![],
             size: 100,
+            replication_factor: None,
         },
     );
 

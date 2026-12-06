@@ -172,6 +172,7 @@ impl AnalysisJobManager {
                     size_bytes: artifact.size_bytes,
                     format: artifact.format,
                     row_count: artifact.row_count,
+                    inline_data: (!artifact.inline_data.is_empty()).then_some(artifact.inline_data),
                 })
                 .collect();
             info!(output_bytes = task.result_size_bytes, shuffle_artifacts = task.shuffle_artifacts.len(),
@@ -637,6 +638,11 @@ fn validate_artifacts(
         );
         if artifact.path != expected || artifact.size_bytes == 0 || artifact.row_count == 0 {
             return Err("Invalid shuffle artifact path, size, or row count".into());
+        }
+        if !artifact.inline_data.is_empty()
+            && artifact.inline_data.len() as u64 != artifact.size_bytes
+        {
+            return Err("Invalid inline shuffle artifact size".into());
         }
     }
     Ok(())

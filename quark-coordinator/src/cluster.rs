@@ -218,9 +218,9 @@ impl ReplicationMonitor {
         for entry in &self.blocks.blocks {
             let block_id = *entry.key();
             let info = entry.value();
+            let target_replication = info.replication_factor.unwrap_or(self.replication_factor);
 
-            if !info.locations.is_empty() && info.locations.len() < self.replication_factor as usize
-            {
+            if !info.locations.is_empty() && info.locations.len() < target_replication as usize {
                 // Find target workers that don't have this block
                 let targets: Vec<_> = live_workers
                     .iter()
@@ -247,7 +247,7 @@ impl ReplicationMonitor {
                             "Block {} is under-replicated ({}/{}), triggering replication to worker {}",
                             block_id,
                             info.locations.len(),
-                            self.replication_factor,
+                            target_replication,
                             target_id
                         );
 
@@ -288,6 +288,59 @@ mod tests {
         assert_eq!(
             worker_advertise_endpoint("127.0.0.1:50051"),
             "http://127.0.0.1:50051"
+        );
+    }
+
+    #[test]
+    fn replication_monitor_respects_per_block_replication_factor() {
+        use super::{Registry, ReplicationMonitor, WorkerStatus};
+        use crate::WorkerId;
+        use crate::storage::blocks::{BlockInfo, Manager as BlockManager};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let registry = Arc::new(Registry::new());
+        let (w0, _) = registry.insert_worker("127.0.0.1:50051".into());
+        let (w1, _) = registry.insert_worker("127.0.0.1:50052".into());
+        let (w2, _) = registry.insert_worker("127.0.0.1:50053".into());
+        for id in [w0, w1, w2] {
+            registry.workers.get_mut(&WorkerId(id)).unwrap().status = WorkerStatus::Live;
+        }
+
+        let blocks = Arc::new(BlockManager::new());
+        let rf1_block = blocks.allocate_block(BlockInfo {
+            locations: vec![WorkerId(w0)],
+            size: 128,
+            replication_factor: Some(1),
+        });
+        let default_block = blocks.allocate_block(BlockInfo {
+            locations: vec![WorkerId(w0)],
+            size: 128,
+            replication_factor: None,
+        });
+
+        let monitor =
+            ReplicationMonitor::new(registry.clone(), blocks.clone(), 3, Duration::from_secs(1));
+        monitor.check_replication();
+
+        let mut replicated_blocks = Vec::new();
+        for id in [w0, w1, w2] {
+            for cmd in registry.pop_commands(WorkerId(id)) {
+                if let Some(quark_core::proto::worker_command::Command::Replicate(rep)) =
+                    cmd.command
+                {
+                    replicated_blocks.push(crate::BlockId::from(rep.block_id.unwrap()));
+                }
+            }
+        }
+
+        assert!(
+            !replicated_blocks.contains(&rf1_block),
+            "replication_factor=1 block must not be re-replicated"
+        );
+        assert!(
+            replicated_blocks.contains(&default_block),
+            "default replication block must be scheduled for replication"
         );
     }
 }

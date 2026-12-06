@@ -36,6 +36,8 @@ pub struct BlockWriterConfig {
     pub lease_renewal_interval: Duration,
     /// Maximum time allowed for renewal/failure-cleanup RPCs (default: 5s).
     pub lease_rpc_timeout: Duration,
+    /// Optional per-file replication factor (`None` uses the coordinator default).
+    pub replication_factor: Option<u32>,
 }
 
 impl Default for BlockWriterConfig {
@@ -46,6 +48,7 @@ impl Default for BlockWriterConfig {
             coordinator_addr: "http://[::1]:50000".to_string(),
             lease_renewal_interval: Duration::from_secs(20),
             lease_rpc_timeout: Duration::from_secs(5),
+            replication_factor: None,
         }
     }
 }
@@ -83,6 +86,13 @@ impl BlockWriterConfig {
         self.lease_rpc_timeout = timeout;
         self
     }
+
+    /// Override the target replication factor for uploaded files.
+    #[must_use]
+    pub fn with_replication_factor(mut self, replication_factor: u32) -> Self {
+        self.replication_factor = Some(replication_factor);
+        self
+    }
 }
 
 /// High-level writer for uploading files to Quark.
@@ -105,9 +115,11 @@ impl BlockWriter {
             || config.chunk_size == 0
             || config.lease_renewal_interval.is_zero()
             || config.lease_rpc_timeout.is_zero()
+            || config.replication_factor == Some(0)
         {
             return Err(ClientError::InvalidArgument(
-                "block/chunk sizes and lease renewal durations must be nonzero".into(),
+                "block/chunk sizes, lease renewal durations, and replication factor must be nonzero"
+                    .into(),
             ));
         }
         let coordinator =
@@ -129,9 +141,11 @@ impl BlockWriter {
             || config.chunk_size == 0
             || config.lease_renewal_interval.is_zero()
             || config.lease_rpc_timeout.is_zero()
+            || config.replication_factor == Some(0)
         {
             return Err(ClientError::InvalidArgument(
-                "block/chunk sizes and lease renewal durations must be nonzero".into(),
+                "block/chunk sizes, lease renewal durations, and replication factor must be nonzero"
+                    .into(),
             ));
         }
         Ok(Self {
@@ -205,7 +219,10 @@ impl BlockWriter {
     {
         let remote_path = remote_path.into();
 
-        let created_file = self.coordinator.create_file(&remote_path).await?;
+        let created_file = self
+            .coordinator
+            .create_file_with_replication(&remote_path, self.config.replication_factor)
+            .await?;
         let file_id = created_file.file_id.clone();
         let write_lease = created_file.write_lease;
         debug!(file_id = ?file_id, "File created in coordinator");
@@ -360,7 +377,10 @@ impl BlockWriter {
         let remote_path = remote_path.into();
         let file_size = data.len();
 
-        let created_file = self.coordinator.create_file(&remote_path).await?;
+        let created_file = self
+            .coordinator
+            .create_file_with_replication(&remote_path, self.config.replication_factor)
+            .await?;
         let file_id = created_file.file_id.clone();
         let write_lease = created_file.write_lease;
 

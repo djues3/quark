@@ -33,6 +33,8 @@ pub enum INodeKind {
     File {
         /// The list of block IDs that make up this file's content.
         blocks: Vec<BlockId>,
+        /// Optional per-file target replication factor. `None` uses the cluster default.
+        replication_factor: Option<u8>,
     },
     /// A directory, which contains other `INodes`.
     Directory {
@@ -72,7 +74,7 @@ impl INode {
     #[must_use]
     pub fn create_file(name: String, parent_id: Uuid) -> Self {
         let id = Uuid::now_v7();
-        INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
+        Self::create_file_with_id_and_replication(name, id, parent_id, None)
     }
 
     #[must_use]
@@ -89,7 +91,25 @@ impl INode {
 
     #[must_use]
     pub fn create_file_with_id(name: String, id: Uuid, parent_id: Uuid) -> Self {
-        INode::new(name, id, parent_id, INodeKind::File { blocks: Vec::new() })
+        Self::create_file_with_id_and_replication(name, id, parent_id, None)
+    }
+
+    #[must_use]
+    pub fn create_file_with_id_and_replication(
+        name: String,
+        id: Uuid,
+        parent_id: Uuid,
+        replication_factor: Option<u8>,
+    ) -> Self {
+        INode::new(
+            name,
+            id,
+            parent_id,
+            INodeKind::File {
+                blocks: Vec::new(),
+                replication_factor,
+            },
+        )
     }
 
     #[must_use]
@@ -114,7 +134,7 @@ impl INode {
         new_blocks: impl IntoIterator<Item = BlockId>,
     ) -> Result<(), INodeError> {
         match &mut self.kind {
-            INodeKind::File { blocks } => {
+            INodeKind::File { blocks, .. } => {
                 blocks.extend(new_blocks);
                 Ok(())
             }

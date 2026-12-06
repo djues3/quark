@@ -244,6 +244,9 @@ pub struct CreateFile {
     pub id_high: u64,
     #[prost(fixed64, tag = "3")]
     pub id_low: u64,
+    /// Optional per-file target replication factor; 0 means cluster default.
+    #[prost(uint32, tag = "4")]
+    pub replication_factor: u32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

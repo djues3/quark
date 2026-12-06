@@ -93,7 +93,8 @@ impl CoordinatorClient {
         self.identity
     }
 
-    /// Create a new file at the given path.
+    /// Create a new file at the given path using the coordinator's default
+    /// replication factor.
     ///
     /// Returns the file's inode ID as bytes.
     #[instrument(skip(self))]
@@ -101,11 +102,25 @@ impl CoordinatorClient {
         &mut self,
         path: impl Into<String> + std::fmt::Debug,
     ) -> Result<CreatedFile> {
+        self.create_file_with_replication(path, None).await
+    }
+
+    /// Create a new file at the given path with an optional replication factor
+    /// override (`None` uses the coordinator's default replication factor).
+    #[instrument(skip(self))]
+    pub async fn create_file_with_replication(
+        &mut self,
+        path: impl Into<String> + std::fmt::Debug,
+        replication_factor: Option<u32>,
+    ) -> Result<CreatedFile> {
         let path = path.into();
-        debug!(path = %path, "Creating file");
+        debug!(path = %path, ?replication_factor, "Creating file");
         let response = self
             .inner
-            .create_file(CreateFileRequest { path })
+            .create_file(CreateFileRequest {
+                path,
+                replication_factor,
+            })
             .await?
             .into_inner();
         let write_lease = response.write_lease.ok_or_else(|| {

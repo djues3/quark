@@ -447,6 +447,7 @@ mod tests {
                 blocks.allocate_block(BlockInfo {
                     locations: vec![worker_id],
                     size: 16,
+                    replication_factor: None,
                 })
             })
             .collect();
@@ -514,6 +515,7 @@ mod tests {
                     size_bytes: 16,
                     format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
                     row_count: 1,
+                    inline_data: Vec::new(),
                 })
                 .collect(),
         }
@@ -708,7 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_artifact_reports_fail_job_and_never_dispatch_finals() {
-        for case in 0..7 {
+        for case in 0..8 {
             let (manager, state, commands) = aggregate_fixture(2, false).await;
             let mut result = partial_result(&commands[0], &[0]);
             match case {
@@ -718,6 +720,7 @@ mod tests {
                 3 => result.shuffle_artifacts[0].path = "/foreign/artifact.arrow".into(),
                 4 => result.shuffle_artifacts[0].row_count = 0,
                 5 => result.shuffle_artifacts[0].size_bytes = 0,
+                6 => result.shuffle_artifacts[0].inline_data = vec![1, 2, 3],
                 _ => result
                     .shuffle_artifacts
                     .push(result.shuffle_artifacts[0].clone()),
@@ -735,6 +738,39 @@ mod tests {
             );
             assert!(manager.worker_loads.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn inline_shuffle_payloads_propagate_to_final_aggregate_inputs() {
+        let (manager, _state, commands) = aggregate_fixture(2, true).await;
+        let payload0 = vec![1u8, 2, 3, 4, 5];
+        let payload1 = vec![9u8, 8, 7];
+
+        let mut res0 = partial_result(&commands[0], &[0]);
+        res0.shuffle_artifacts[0].size_bytes = payload0.len() as u64;
+        res0.shuffle_artifacts[0].inline_data = payload0.clone();
+        manager.handle_task_result(res0).await;
+
+        let mut res1 = partial_result(&commands[1], &[0]);
+        res1.shuffle_artifacts[0].size_bytes = payload1.len() as u64;
+        res1.shuffle_artifacts[0].inline_data = payload1.clone();
+        manager.handle_task_result(res1).await;
+
+        let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(all.len(), 3);
+        let final_plan = decode_physical_task_plan(&all[2].execution_plan).unwrap();
+        let PhysicalTaskKind::FinalAggregate { inputs, .. } = final_plan.kind else {
+            panic!("expected final")
+        };
+        assert_eq!(inputs.len(), 2);
+        let mut inline_payloads: Vec<_> = inputs
+            .into_iter()
+            .map(|input| input.inline_data.expect("inline data must be preserved"))
+            .collect();
+        inline_payloads.sort();
+        let mut expected = vec![payload0, payload1];
+        expected.sort();
+        assert_eq!(inline_payloads, expected);
     }
 
     #[tokio::test]
@@ -1025,6 +1061,7 @@ mod tests {
                     size_bytes: 16,
                     format: "arrow-ipc".into(),
                     row_count: 1,
+                    inline_data: Vec::new(),
                 }],
             })
             .await;

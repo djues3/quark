@@ -376,11 +376,28 @@ mod tests {
             }),
         })
         .unwrap();
-        for (path, size, format) in [
-            ("/artifacts/invalid.arrow", data.len() as u64, "arrow-ipc"),
-            ("/artifacts/invalid.arrow", 99, "arrow-ipc"),
-            ("/artifacts/missing.arrow", 0, "arrow-ipc"),
-            ("/artifacts/missing.arrow", 0, "rkyv"),
+        for (path, size, format, inline_data) in [
+            (
+                "/artifacts/invalid.arrow",
+                data.len() as u64,
+                "arrow-ipc",
+                None,
+            ),
+            ("/artifacts/invalid.arrow", 99, "arrow-ipc", None),
+            ("/artifacts/missing.arrow", 0, "arrow-ipc", None),
+            ("/artifacts/missing.arrow", 0, "rkyv", None),
+            (
+                "/artifacts/inline-invalid.arrow",
+                data.len() as u64,
+                "arrow-ipc",
+                Some(data.to_vec()),
+            ),
+            (
+                "/artifacts/inline-bad-size.arrow",
+                99,
+                "arrow-ipc",
+                Some(data.to_vec()),
+            ),
         ] {
             let plan = PhysicalTaskPlan {
                 job_id: "job".into(),
@@ -397,6 +414,7 @@ mod tests {
                         partition_index: 0,
                         path: path.into(),
                         size_bytes: size,
+                        inline_data,
                     }],
                     sink: Sink::Save {
                         path: "/out".into(),

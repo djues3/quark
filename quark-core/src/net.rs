@@ -1,5 +1,9 @@
 pub use tokio::net::*;
 
+/// Maximum gRPC message size for coordinator/worker control streams (e.g.
+/// `FinalAggregate` task plans carrying many inlined small shuffle payloads).
+pub const MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
 pub async fn serve_grpc(
     addr: std::net::SocketAddr,
     router: tonic::transport::server::Router,

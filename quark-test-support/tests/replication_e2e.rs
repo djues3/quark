@@ -59,7 +59,7 @@ async fn test_replication_e2e() {
     let file_id = INodeId(Uuid::from_u64_pair(stat.id_high, stat.id_low));
     let inode = coordinator.state.fs.get_inode_by_id(file_id).await.unwrap();
     let block_id = match inode.kind {
-        INodeKind::File { blocks } => blocks[0],
+        INodeKind::File { blocks, .. } => blocks[0],
         _ => panic!("Expected file"),
     };
     {
@@ -103,4 +103,114 @@ async fn test_replication_e2e() {
     // Verify file content on worker 2
     let data = std::fs::read(worker2_storage.join(block_id.0.to_string())).unwrap();
     assert_eq!(data, content.as_bytes());
+}
+
+#[tokio::test]
+async fn test_per_file_replication_factor_one_is_not_re_replicated() {
+    init_tracing();
+
+    let temp_dir = TempDir::new().unwrap();
+    let coordinator = spawn_coordinator(test_coordinator_config(temp_dir.path(), 3))
+        .await
+        .unwrap();
+    let coord_uri = coordinator.uri.clone();
+
+    let monitor = ReplicationMonitor::new(
+        coordinator.state.cluster.clone(),
+        coordinator.state.blocks.clone(),
+        3,
+        Duration::from_millis(200),
+    );
+    tokio::spawn(monitor.run());
+
+    let mut workers = Vec::new();
+    for idx in 0..3 {
+        let storage = temp_dir.path().join(format!("worker_{idx}"));
+        workers.push(
+            spawn_worker_with_heartbeat(&coordinator, &storage, Duration::from_millis(100))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let rf1_config = BlockWriterConfig::default()
+        .with_coordinator(coord_uri.clone())
+        .with_block_size(1024)
+        .with_replication_factor(1);
+    let mut rf1_writer = BlockWriter::new(rf1_config, ClientIdentity::new_client(201))
+        .await
+        .unwrap();
+    rf1_writer
+        .upload_data(bytes::Bytes::from_static(b"ephemeral shuffle"), "/rf1.bin")
+        .await
+        .unwrap();
+
+    let default_config = BlockWriterConfig::default()
+        .with_coordinator(coord_uri)
+        .with_block_size(1024);
+    let mut default_writer = BlockWriter::new(default_config, ClientIdentity::new_client(202))
+        .await
+        .unwrap();
+    default_writer
+        .upload_data(bytes::Bytes::from_static(b"durable data"), "/rf3.bin")
+        .await
+        .unwrap();
+
+    let mut client = default_writer.coordinator().clone();
+    let rf1_stat = client.stat("/rf1.bin").await.unwrap();
+    let rf1_inode = coordinator
+        .state
+        .fs
+        .get_inode_by_id(INodeId(Uuid::from_u64_pair(
+            rf1_stat.id_high,
+            rf1_stat.id_low,
+        )))
+        .await
+        .unwrap();
+    let rf1_block = match rf1_inode.kind {
+        INodeKind::File {
+            blocks,
+            replication_factor,
+        } => {
+            assert_eq!(replication_factor, Some(1));
+            blocks[0]
+        }
+        _ => panic!("expected file"),
+    };
+
+    let rf3_stat = client.stat("/rf3.bin").await.unwrap();
+    let rf3_inode = coordinator
+        .state
+        .fs
+        .get_inode_by_id(INodeId(Uuid::from_u64_pair(
+            rf3_stat.id_high,
+            rf3_stat.id_low,
+        )))
+        .await
+        .unwrap();
+    let rf3_block = match rf3_inode.kind {
+        INodeKind::File {
+            blocks,
+            replication_factor,
+        } => {
+            assert_eq!(replication_factor, None);
+            blocks[0]
+        }
+        _ => panic!("expected file"),
+    };
+
+    // Wait across multiple ReplicationMonitor ticks.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let rf1_info = coordinator.state.blocks.blocks.get(&rf1_block).unwrap();
+    assert_eq!(rf1_info.replication_factor, Some(1));
+    assert_eq!(
+        rf1_info.locations.len(),
+        1,
+        "rf=1 block must stay at 1 replica"
+    );
+
+    let rf3_info = coordinator.state.blocks.blocks.get(&rf3_block).unwrap();
+    assert_eq!(rf3_info.replication_factor, None);
+    assert_eq!(rf3_info.locations.len(), 3);
 }

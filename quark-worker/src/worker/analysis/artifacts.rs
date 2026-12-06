@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
 const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
+pub(super) const INLINE_SHUFFLE_MAX_BYTES: usize = 64 * 1024;
 
 pub(super) struct UploadedArtifacts {
     pub size_bytes: u64,
@@ -39,47 +40,121 @@ pub(super) async fn upload(
         }
     }
 
-    let mut uploaded = Vec::with_capacity(outputs.len());
+    let mut inlined = Vec::new();
+    let mut to_upload = Vec::new();
+    for output in outputs {
+        if output.metadata.shuffle_partition.is_some()
+            && output.bytes.len() <= INLINE_SHUFFLE_MAX_BYTES
+        {
+            inlined.push(output);
+        } else {
+            to_upload.push(output);
+        }
+    }
+
+    let inlined_count = inlined.len();
+    let mut uploaded = Vec::with_capacity(to_upload.len());
     let result = async {
         let mut result = UploadedArtifacts {
             size_bytes: 0,
-            shuffle_artifacts: Vec::new(),
+            shuffle_artifacts: Vec::with_capacity(inlined_count + to_upload.len()),
         };
-        if outputs.len() <= 1 {
-            let mut writer = storage.writer().await?;
-            for output in outputs {
-                let upload_started = Instant::now();
-                ensure!(
-                    !cancel.is_cancelled(),
-                    "Task cancelled during artifact upload"
-                );
-                let meta = output.metadata;
-                writer.upload_data(output.bytes, &meta.path).await?;
-                debug!(path = %meta.path, bytes = meta.byte_size, rows = meta.row_count,
-                    elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.0,
-                    "Analysis artifact uploaded");
-                uploaded.push(meta.path.clone());
-                result.size_bytes = result
-                    .size_bytes
-                    .checked_add(meta.byte_size)
-                    .ok_or_else(|| anyhow::anyhow!("Artifact size overflow"))?;
-                if let Some(partition_index) = meta.shuffle_partition {
-                    result.shuffle_artifacts.push(proto::ShuffleArtifact {
-                        stage_id,
-                        partition_index,
-                        path: meta.path,
-                        size_bytes: meta.byte_size,
-                        format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
-                        row_count: meta.row_count as u64,
-                    });
-                }
+
+        for output in inlined {
+            ensure!(
+                !cancel.is_cancelled(),
+                "Task cancelled during artifact upload"
+            );
+            let meta = output.metadata;
+            let partition_index = meta
+                .shuffle_partition
+                .expect("inlined artifact must be a shuffle partition");
+            debug!(
+                path = %meta.path,
+                bytes = meta.byte_size,
+                rows = meta.row_count,
+                partition_index,
+                "Analysis shuffle artifact inlined"
+            );
+            result.size_bytes = result
+                .size_bytes
+                .checked_add(meta.byte_size)
+                .ok_or_else(|| anyhow::anyhow!("Artifact size overflow"))?;
+            result.shuffle_artifacts.push(proto::ShuffleArtifact {
+                stage_id,
+                partition_index,
+                path: meta.path,
+                size_bytes: meta.byte_size,
+                format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+                row_count: meta.row_count as u64,
+                inline_data: Vec::from(output.bytes),
+            });
+        }
+
+        if to_upload.len() == 1 {
+            let output = to_upload.pop().expect("single artifact to upload");
+            let mut writer = if output.metadata.shuffle_partition.is_some() {
+                storage.shuffle_writer().await?
+            } else {
+                storage.writer().await?
+            };
+            let upload_started = Instant::now();
+            ensure!(
+                !cancel.is_cancelled(),
+                "Task cancelled during artifact upload"
+            );
+            let meta = output.metadata;
+            writer.upload_data(output.bytes, &meta.path).await?;
+            debug!(path = %meta.path, bytes = meta.byte_size, rows = meta.row_count,
+                elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.0,
+                "Analysis artifact uploaded");
+            uploaded.push(meta.path.clone());
+            result.size_bytes = result
+                .size_bytes
+                .checked_add(meta.byte_size)
+                .ok_or_else(|| anyhow::anyhow!("Artifact size overflow"))?;
+            if let Some(partition_index) = meta.shuffle_partition {
+                result.shuffle_artifacts.push(proto::ShuffleArtifact {
+                    stage_id,
+                    partition_index,
+                    path: meta.path,
+                    size_bytes: meta.byte_size,
+                    format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+                    row_count: meta.row_count as u64,
+                    inline_data: Vec::new(),
+                });
             }
-        } else {
-            let base_writer = storage.writer().await?;
+        } else if to_upload.len() > 1 {
+            let shuffle_writer = if to_upload
+                .iter()
+                .any(|output| output.metadata.shuffle_partition.is_some())
+            {
+                Some(storage.shuffle_writer().await?)
+            } else {
+                None
+            };
+            let sink_writer = if to_upload
+                .iter()
+                .any(|output| output.metadata.shuffle_partition.is_none())
+            {
+                Some(storage.writer().await?)
+            } else {
+                None
+            };
             let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACT_UPLOADS));
             let mut join_set = JoinSet::new();
-            for output in outputs {
-                let mut writer = base_writer.clone();
+            for output in to_upload {
+                let mut writer = if output.metadata.shuffle_partition.is_some() {
+                    shuffle_writer
+                        .as_ref()
+                        .expect("shuffle writer initialized")
+                        .clone()
+                } else {
+                    sink_writer
+                        .as_ref()
+                        .expect("sink writer initialized")
+                        .clone()
+                };
                 let concurrency = concurrency.clone();
                 let cancel = cancel.clone();
                 join_set.spawn(async move {
@@ -117,6 +192,7 @@ pub(super) async fn upload(
                                 size_bytes: meta.byte_size,
                                 format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
                                 row_count: meta.row_count as u64,
+                                inline_data: Vec::new(),
                             });
                         }
                     }
@@ -130,10 +206,10 @@ pub(super) async fn upload(
             if let Some(err) = first_error {
                 return Err(err);
             }
-            result
-                .shuffle_artifacts
-                .sort_by_key(|artifact| artifact.partition_index);
         }
+        result
+            .shuffle_artifacts
+            .sort_by_key(|artifact| artifact.partition_index);
         ensure!(
             !cancel.is_cancelled(),
             "Task cancelled after artifact upload"
@@ -150,8 +226,10 @@ pub(super) async fn upload(
     } else if let Ok(output) = &result {
         info!(
             output_bytes = output.size_bytes,
+            inlined_artifacts = inlined_count,
+            uploaded_artifacts = uploaded.len(),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Analysis artifacts uploaded"
+            "Analysis artifacts finalized"
         );
     }
     result

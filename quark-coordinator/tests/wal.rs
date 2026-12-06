@@ -58,6 +58,7 @@ async fn wal_roundtrip_append_and_read_all() {
             path: "/a/f".to_string(),
             id_high: 0,
             id_low: 0,
+            replication_factor: 0,
         })),
     };
     wal.append(&op2).await.expect("append op2");
@@ -223,4 +224,38 @@ async fn wal_roundtrip_allocate_blocks() {
     } else {
         panic!("Wrong op type");
     }
+}
+
+#[tokio::test]
+async fn fsmanager_wal_persists_per_file_replication_factor() {
+    use quark_coordinator::storage::inode::INodeKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("replication.wal");
+
+    let (default_id, rf1_id) = {
+        let mgr = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+        let default_id = mgr.create_file("/default").await.unwrap();
+        let rf1_id = mgr
+            .create_file_with_replication("/ephemeral", Some(1))
+            .await
+            .unwrap();
+        (default_id, rf1_id)
+    };
+
+    let recovered = FsManager::new(FileSystem::default(), Some(&wal_path)).await;
+    assert!(matches!(
+        recovered.get_inode_by_id(default_id).await.unwrap().kind,
+        INodeKind::File {
+            replication_factor: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        recovered.get_inode_by_id(rf1_id).await.unwrap().kind,
+        INodeKind::File {
+            replication_factor: Some(1),
+            ..
+        }
+    ));
 }

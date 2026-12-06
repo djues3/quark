@@ -65,7 +65,9 @@ pub(super) async fn run(
         if shutdown.is_cancelled() {
             return;
         }
-        let mut client = CoordinatorServiceClient::new(channel.clone());
+        let mut client = CoordinatorServiceClient::new(channel.clone())
+            .max_decoding_message_size(quark_core::net::MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(quark_core::net::MAX_GRPC_MESSAGE_SIZE);
         outbound.init(worker_id);
         let connection = tokio::select! {
             _ = shutdown.cancelled() => return,

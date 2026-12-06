@@ -63,6 +63,14 @@ impl FsManager {
     }
 
     pub async fn create_file(&self, path: impl AsRef<Path>) -> Result<INodeId, FileError> {
+        self.create_file_with_replication(path, None).await
+    }
+
+    pub async fn create_file_with_replication(
+        &self,
+        path: impl AsRef<Path>,
+        replication_factor: Option<u8>,
+    ) -> Result<INodeId, FileError> {
         let path = normalize_path(path)?;
         let path_str = path.to_str().unwrap().to_string();
         let now = std::time::SystemTime::now();
@@ -74,9 +82,11 @@ impl FsManager {
                 path: path_str,
                 id_high,
                 id_low,
+                replication_factor: u32::from(replication_factor.unwrap_or(0)),
             }),
             move |fs| {
-                let file_id = fs.create_file_with_id(path, INodeId(id))?;
+                let file_id =
+                    fs.create_file_with_id_and_replication(path, INodeId(id), replication_factor)?;
                 Ok((file_id, inner::Undo::Remove(file_id)))
             },
         )
@@ -206,7 +216,10 @@ impl FsManager {
             }),
             move |fs| {
                 let inode = fs.namespace.get(&file_id).ok_or(FileError::NotFound)?;
-                let super::INodeKind::File { blocks: previous } = &inode.kind else {
+                let super::INodeKind::File {
+                    blocks: previous, ..
+                } = &inode.kind
+                else {
                     return Err(FileError::AppendBlocksToDirectory);
                 };
                 let undo = inner::Undo::TruncateBlocks {
@@ -296,10 +309,30 @@ impl FsManager {
             .namespace
             .values()
             .flat_map(|inode| match &inode.kind {
-                super::INodeKind::File { blocks } => blocks.as_slice(),
+                super::INodeKind::File { blocks, .. } => blocks.as_slice(),
                 super::INodeKind::Directory { .. } => &[],
             })
             .copied()
+            .collect()
+    }
+
+    pub async fn all_blocks_with_replication(&self) -> Vec<(BlockId, Option<u8>)> {
+        let inner = self.inner.read().await;
+        inner
+            .fs
+            .namespace
+            .values()
+            .flat_map(|inode| match &inode.kind {
+                super::INodeKind::File {
+                    blocks,
+                    replication_factor,
+                } => blocks
+                    .iter()
+                    .copied()
+                    .map(|block_id| (block_id, *replication_factor))
+                    .collect::<Vec<_>>(),
+                super::INodeKind::Directory { .. } => Vec::new(),
+            })
             .collect()
     }
 }
@@ -321,15 +354,27 @@ async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) -> Result<(), FileError>
 
 fn replay_op(fs: &mut FileSystem, op: Option<Op>) -> Result<(), FileError> {
     match op.ok_or_else(|| FileError::Corrupted("OpEnvelope should have an op".to_string()))? {
-        Op::CreateFile(create_file) => fs
-            .create_file_with_id(
+        Op::CreateFile(create_file) => {
+            let replication_factor = if create_file.replication_factor == 0 {
+                None
+            } else {
+                Some(u8::try_from(create_file.replication_factor).map_err(|_| {
+                    FileError::Corrupted(format!(
+                        "Invalid replication_factor {} in WAL CreateFile",
+                        create_file.replication_factor
+                    ))
+                })?)
+            };
+            fs.create_file_with_id_and_replication(
                 create_file.path,
                 INodeId(uuid::Uuid::from_u64_pair(
                     create_file.id_high,
                     create_file.id_low,
                 )),
+                replication_factor,
             )
-            .map(|_| ()),
+            .map(|_| ())
+        }
         Op::CreateDirectory(create_dir) => fs
             .create_directory_with_id(
                 create_dir.path,
@@ -420,7 +465,7 @@ mod inner {
                 Self::Remove(id) => fs.delete_by_id(id),
                 Self::TruncateBlocks { id, len } => {
                     let inode = fs.namespace.get_mut(&id).ok_or(FileError::NotFound)?;
-                    let INodeKind::File { blocks } = &mut inode.kind else {
+                    let INodeKind::File { blocks, .. } = &mut inode.kind else {
                         return Err(FileError::PossibleCorruption);
                     };
                     if blocks.len() < len {
@@ -681,8 +726,18 @@ mod tests {
             assert_eq!(after.modified_at, before.modified_at);
             assert_eq!(after.revision, before.revision);
             match (&after.kind, &before.kind) {
-                (INodeKind::File { blocks: after }, INodeKind::File { blocks: before }) => {
-                    assert_eq!(after, before)
+                (
+                    INodeKind::File {
+                        blocks: after,
+                        replication_factor: after_rf,
+                    },
+                    INodeKind::File {
+                        blocks: before,
+                        replication_factor: before_rf,
+                    },
+                ) => {
+                    assert_eq!(after, before);
+                    assert_eq!(after_rf, before_rf);
                 }
                 (
                     INodeKind::Directory { children: after },
@@ -745,10 +800,13 @@ mod tests {
                 assert!(!recovered.exists("/created").await);
                 assert!(!recovered.exists("/renamed").await);
                 let inode = recovered.get_inode_by_id(id).await.unwrap();
-                let INodeKind::File { blocks } = inode.kind else {
+                let INodeKind::File { blocks, .. } = inode.kind else {
                     panic!("Expected file")
                 };
-                let INodeKind::File { blocks: previous } = &before[&id].kind else {
+                let INodeKind::File {
+                    blocks: previous, ..
+                } = &before[&id].kind
+                else {
                     panic!("Expected file")
                 };
                 assert_eq!(&blocks, previous);
@@ -772,7 +830,7 @@ mod tests {
                     }
                     Mutation::Allocate => {
                         let inode = recovered.get_inode_by_id(id).await.unwrap();
-                        let INodeKind::File { blocks } = inode.kind else {
+                        let INodeKind::File { blocks, .. } = inode.kind else {
                             panic!("Expected file")
                         };
                         assert_eq!(blocks.len(), 2);
@@ -1036,10 +1094,18 @@ mod tests {
                 path: "/demo.txt".to_string(),
                 id_high: 0,
                 id_low: 0,
+                replication_factor: 1,
             })),
         )
         .unwrap();
 
-        assert!(fs.get_inode("/demo.txt").is_ok());
+        let inode = fs.get_inode("/demo.txt").unwrap();
+        assert!(matches!(
+            inode.kind,
+            INodeKind::File {
+                replication_factor: Some(1),
+                ..
+            }
+        ));
     }
 }

@@ -43,7 +43,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .map_request(record_trace_id)
                 .map_request(accept_trace),
         )
-        .add_service(CoordinatorServiceServer::new(coordinator_service))
+        .add_service(
+            CoordinatorServiceServer::new(coordinator_service)
+                .max_decoding_message_size(quark_core::net::MAX_GRPC_MESSAGE_SIZE)
+                .max_encoding_message_size(quark_core::net::MAX_GRPC_MESSAGE_SIZE),
+        )
         .serve(addr)
         .await?;
 

@@ -45,7 +45,7 @@ pub enum EntryType {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 enum CreateType {
     Directory,
-    File,
+    File { replication_factor: Option<u8> },
 }
 impl FileSystem {
     /// Creates a new filesystem with a root directory.
@@ -84,6 +84,15 @@ impl FileSystem {
     }
 
     pub fn create_file_with_id(&mut self, path: impl AsRef<Path>, id: INodeId) -> Result<INodeId> {
+        self.create_file_with_id_and_replication(path, id, None)
+    }
+
+    pub fn create_file_with_id_and_replication(
+        &mut self,
+        path: impl AsRef<Path>,
+        id: INodeId,
+        replication_factor: Option<u8>,
+    ) -> Result<INodeId> {
         let path = path.as_ref();
 
         // TODO: make this nicer?
@@ -94,7 +103,7 @@ impl FileSystem {
         {
             return Err(FileError::FileError);
         }
-        self.create_inode(path, CreateType::File, id.0)
+        self.create_inode(path, CreateType::File { replication_factor }, id.0)
     }
 
     /// Returns the `INode` matching the provided path.
@@ -194,7 +203,14 @@ impl FileSystem {
                     CreateType::Directory => {
                         INode::create_directory_with_id(name.clone(), id, parent_id.0)
                     }
-                    CreateType::File => INode::create_file_with_id(name.clone(), id, parent_id.0),
+                    CreateType::File { replication_factor } => {
+                        INode::create_file_with_id_and_replication(
+                            name.clone(),
+                            id,
+                            parent_id.0,
+                            replication_factor,
+                        )
+                    }
                 };
 
                 let new_inode_id = new_inode.id;
@@ -248,7 +264,7 @@ impl FileSystem {
                 .ok_or(FileError::PossibleCorruption)?;
             match &inode.kind {
                 // `BlockId` implements `Copy` so this will copy the ids
-                INodeKind::File { blocks } => block_ids.extend(blocks.iter()),
+                INodeKind::File { blocks, .. } => block_ids.extend(blocks.iter()),
                 INodeKind::Directory { children } => {
                     // Cannot delete a directory without recursive mode (matches Unix)
                     if !recursive {
@@ -451,7 +467,7 @@ impl DirectoryEntry {
             created_at: inode.created_at,
             modified_at: inode.modified_at,
             entry_type: match &inode.kind {
-                INodeKind::File { blocks } => EntryType::File {
+                INodeKind::File { blocks, .. } => EntryType::File {
                     blocks: blocks.clone(),
                 },
                 INodeKind::Directory { children } => EntryType::Directory {

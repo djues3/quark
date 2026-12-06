@@ -221,6 +221,7 @@ async fn failed_planning_rolls_back_only_its_own_reservations() {
         .unwrap();
     let crate::storage::inode::INodeKind::File {
         blocks: source_blocks,
+        ..
     } = inode.kind
     else {
         panic!("expected file")

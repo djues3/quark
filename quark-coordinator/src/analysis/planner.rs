@@ -38,6 +38,7 @@ impl AnalysisJobManager {
         let inode = fs.get_inode_by_id(entry.id).await?;
         let INodeKind::File {
             blocks: source_blocks,
+            ..
         } = inode.kind
         else {
             return Err(AnalysisError::UnsupportedSource(format!(

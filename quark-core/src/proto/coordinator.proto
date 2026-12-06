@@ -33,6 +33,9 @@ service CoordinatorService {
 
 message CreateFileRequest {
   string path = 1;
+  // Optional per-file target replication factor. Unset or 0 uses the
+  // coordinator's default_replication_factor.
+  optional uint32 replication_factor = 2;
 }
 
 message LeaseToken {
@@ -317,6 +320,7 @@ message ShuffleArtifact {
   uint64 size_bytes = 4;
   string format = 5; // "arrow-ipc" for batch shuffle streams
   uint64 row_count = 6;
+  bytes inline_data = 7;
 }
 
 message CoordinatorToWorker {

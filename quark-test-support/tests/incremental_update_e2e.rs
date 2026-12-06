@@ -53,6 +53,7 @@ async fn test_incremental_update_e2e() {
         BlockInfo {
             locations: vec![],
             size: 0,
+            replication_factor: None,
         },
     );
 

@@ -256,6 +256,16 @@ impl SharedStorage {
             self.worker_pool.clone(),
         )?)
     }
+
+    pub(super) async fn shuffle_writer(&self) -> anyhow::Result<BlockWriter> {
+        Ok(BlockWriter::from_coordinator_and_pool(
+            self.coordinator().await?,
+            BlockWriterConfig::default()
+                .with_coordinator(self.coordinator_addr.clone())
+                .with_replication_factor(1),
+            self.worker_pool.clone(),
+        )?)
+    }
 }
 
 #[cfg(test)]
