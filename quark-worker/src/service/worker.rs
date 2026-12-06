@@ -3,14 +3,17 @@ use opendal::ErrorKind;
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, UploadBlockRequest, UploadBlockResponse};
-use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::RwLock;
 use tokio::sync::mpsc::error::SendError;
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
+use tonic::transport::Channel;
 use tracing::{Instrument, debug, info, info_span, instrument};
 use uuid::Uuid;
 
@@ -63,6 +66,34 @@ enum PipelineError {
 pub struct WorkerService {
     pub fs: opendal::Operator,
     pub update_tx: tokio::sync::mpsc::Sender<proto::BlockStatusUpdate>,
+    peer_channels: Arc<RwLock<HashMap<String, Channel>>>,
+}
+
+impl WorkerService {
+    #[must_use]
+    pub fn new(
+        fs: opendal::Operator,
+        update_tx: tokio::sync::mpsc::Sender<proto::BlockStatusUpdate>,
+    ) -> Self {
+        Self {
+            fs,
+            update_tx,
+            peer_channels: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    async fn get_or_connect_peer(
+        &self,
+        addr: &str,
+    ) -> Result<WorkerServiceClient<Channel>, tonic::transport::Error> {
+        if let Some(channel) = self.peer_channels.read().await.get(addr).cloned() {
+            return Ok(WorkerServiceClient::new(channel));
+        }
+        let channel = quark_core::net::connect_grpc(addr.to_string()).await?;
+        let mut guard = self.peer_channels.write().await;
+        let ch = guard.entry(addr.to_string()).or_insert(channel).clone();
+        Ok(WorkerServiceClient::new(ch))
+    }
 }
 
 #[tonic::async_trait]
@@ -149,8 +180,8 @@ impl proto::worker_service_server::WorkerService for WorkerService {
                     )))?;
                 }
 
-                let bytes = buffer.to_vec();
-                let checksum = Sha256::digest(&bytes).to_vec();
+                let bytes = buffer.to_bytes();
+                let checksum = quark_core::chunk_checksum(&bytes);
                 let len = bytes.len() as u64;
                 yield proto::DownloadBlockResponse {
                     data: bytes,
@@ -193,7 +224,7 @@ impl WorkerService {
                     return Err(UploadError::PipelineFail(PipelineError::SendFailed(e)));
                 }
             }
-            let mut client = match WorkerServiceClient::connect(next).await {
+            let mut client = match self.get_or_connect_peer(&next).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!("Failed to connect to worker service: {}", e);
@@ -214,6 +245,7 @@ impl WorkerService {
 
         // the uuid protects against races in case of client retry
         let part_file = format!("{}.{}.part", block_id, Uuid::now_v7());
+        let mut writer = self.fs.writer(&part_file).await?;
         info!(block_id = %block_id, "Received metadata, starting chunk processing.");
         let mut total_size: u64 = 0;
         while let Some(message) = stream.next().await {
@@ -231,6 +263,8 @@ impl WorkerService {
                             "Failed to send message to downstream worker service: {}",
                             e
                         );
+                        drop(writer);
+                        self.fs.delete(&part_file).await.ok();
                         return Err(UploadError::PipelineFail(PipelineError::SendFailed(e)));
                     }
                 }
@@ -238,27 +272,31 @@ impl WorkerService {
 
             match message.content {
                 Some(Content::Chunk(chunk)) => {
-                    if !verify_checksum(&chunk.data, &chunk.checksum) {
+                    if !quark_core::verify_chunk_checksum(&chunk.data, &chunk.checksum) {
+                        drop(writer);
                         self.fs.delete(&part_file).await.ok();
                         return Err(UploadError::ChecksumMismatch);
                     }
                     let chunk_size = chunk.data.len();
 
-                    self.fs
-                        .write_with(&part_file, chunk.data)
-                        .append(true)
-                        .await?;
+                    writer.write(chunk.data).await?;
                     total_size += chunk_size as u64;
-                    info!(block_id = %block_id, chunk_size, "Appended chunk to partfile");
+                    debug!(block_id = %block_id, chunk_size, "Appended chunk to partfile");
                 }
                 Some(Content::Metadata(_)) => {
+                    drop(writer);
+                    self.fs.delete(&part_file).await.ok();
                     return Err(UploadError::UnexpectedMetadata);
                 }
                 None => {
+                    drop(writer);
+                    self.fs.delete(&part_file).await.ok();
                     return Err(UploadError::MissingContent);
                 }
             }
         }
+
+        writer.close().await?;
 
         drop(downstream_tx);
         if let Some(handle) = downstream_handle.take() {
@@ -310,12 +348,6 @@ impl WorkerService {
             None => Err(UploadError::NoInitialMessage),
         }
     }
-}
-
-fn verify_checksum(data: &[u8], checksum: &[u8]) -> bool {
-    let hash = Sha256::digest(data);
-
-    hash.as_slice() == checksum
 }
 
 impl From<UploadError> for tonic::Status {

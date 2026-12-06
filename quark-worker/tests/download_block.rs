@@ -2,7 +2,6 @@ use opendal::Operator;
 use quark_core::proto;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_test_support::spawn_worker_server;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tonic::transport::{Channel, Uri};
 use tonic::{Code, Request};
@@ -36,7 +35,7 @@ async fn download(
     let mut data = Vec::new();
 
     while let Some(chunk) = stream.message().await? {
-        assert_eq!(chunk.checksum, Sha256::digest(&chunk.data).to_vec());
+        assert_eq!(chunk.checksum, quark_core::chunk_checksum(&chunk.data));
         data.extend_from_slice(&chunk.data);
     }
 

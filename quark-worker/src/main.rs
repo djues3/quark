@@ -86,15 +86,13 @@ async fn main() -> anyhow::Result<()> {
 
     daemons.add(sweeper);
 
-    let worker = WorkerService {
-        fs: operator,
-        update_tx,
-    };
+    let worker = WorkerService::new(operator, update_tx);
 
     info!("Quark worker listening on {}", addr);
 
     let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel();
     let server = Server::builder()
+        .http2_adaptive_window(Some(true))
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_grpc().make_span_with(make_span))

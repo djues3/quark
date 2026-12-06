@@ -8,17 +8,20 @@
 
 use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
-use crate::{CoordinatorClient, WorkerClient};
+use crate::{CoordinatorClient, WorkerClient, WorkerPool};
 use bytes::Bytes;
-use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, info, instrument, warn};
 
 /// Default block size (64 MB, same as HDFS).
 pub const DEFAULT_BLOCK_SIZE: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_BLOCK_UPLOADS: usize = 4;
 
 /// Configuration for the block writer.
 #[derive(Debug, Clone)]
@@ -86,12 +89,12 @@ impl BlockWriterConfig {
 ///
 /// Handles the full upload workflow, including coordination with
 /// the coordinator for block allocation and streaming to workers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BlockWriter {
     coordinator: CoordinatorClient,
     config: BlockWriterConfig,
-    /// Cache of connected worker clients.
-    worker_clients: std::collections::HashMap<String, WorkerClient>,
+    /// Shared pool of connected worker clients.
+    worker_clients: WorkerPool,
 }
 
 impl BlockWriter {
@@ -113,7 +116,28 @@ impl BlockWriter {
         Ok(Self {
             coordinator,
             config,
-            worker_clients: std::collections::HashMap::new(),
+            worker_clients: WorkerPool::new(),
+        })
+    }
+
+    pub fn from_coordinator_and_pool(
+        coordinator: CoordinatorClient,
+        config: BlockWriterConfig,
+        worker_clients: WorkerPool,
+    ) -> Result<Self> {
+        if config.block_size == 0
+            || config.chunk_size == 0
+            || config.lease_renewal_interval.is_zero()
+            || config.lease_rpc_timeout.is_zero()
+        {
+            return Err(ClientError::InvalidArgument(
+                "block/chunk sizes and lease renewal durations must be nonzero".into(),
+            ));
+        }
+        Ok(Self {
+            coordinator,
+            config,
+            worker_clients,
         })
     }
 
@@ -208,36 +232,88 @@ impl BlockWriter {
 
             let mut bytes_written = 0;
 
-            for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
-                let block_size = (file_size - bytes_written).min(self.config.block_size);
-                let mut block_data = vec![0u8; block_size];
-                reader.read_exact(&mut block_data).await?;
-                debug!(block_idx, block_size, "Uploading block");
+            if allocation.blocks.len() <= 1 {
+                for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
+                    let block_size = (file_size - bytes_written).min(self.config.block_size);
+                    let mut block_data = vec![0u8; block_size];
+                    reader.read_exact(&mut block_data).await?;
+                    debug!(block_idx, block_size, "Uploading block");
 
-                let worker = allocated_block
-                    .workers
-                    .first()
-                    .ok_or(ClientError::NoWorkersAvailable)?;
+                    let worker = allocated_block
+                        .workers
+                        .first()
+                        .ok_or(ClientError::NoWorkersAvailable)?;
 
-                let block_id = allocated_block.block_id.ok_or_else(|| {
-                    ClientError::InvalidArgument("allocated block is missing its ID".into())
-                })?;
+                    let block_id = allocated_block.block_id.ok_or_else(|| {
+                        ClientError::InvalidArgument("allocated block is missing its ID".into())
+                    })?;
 
-                let rest = allocated_block
-                    .workers
-                    .iter()
-                    .skip(1)
-                    .map(|w| w.advertise_addr.clone())
-                    .collect();
+                    let rest = allocated_block
+                        .workers
+                        .iter()
+                        .skip(1)
+                        .map(|w| w.advertise_addr.clone())
+                        .collect();
 
-                self.upload_block_to_worker(
-                    block_id,
-                    Bytes::from(block_data),
-                    &worker.advertise_addr,
-                    rest,
-                )
-                .await?;
-                bytes_written += block_size;
+                    self.upload_block_to_worker(
+                        block_id,
+                        Bytes::from(block_data),
+                        &worker.advertise_addr,
+                        rest,
+                    )
+                    .await?;
+                    bytes_written += block_size;
+                }
+            } else {
+                let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCK_UPLOADS));
+                let mut in_flight = JoinSet::new();
+                for (block_idx, allocated_block) in allocation.blocks.into_iter().enumerate() {
+                    let permit = permits.clone().acquire_owned().await.map_err(|_| {
+                        ClientError::InvalidArgument("upload semaphore closed".into())
+                    })?;
+                    while let Some(res) = in_flight.try_join_next() {
+                        res.map_err(|e| ClientError::Io(std::io::Error::other(e.to_string())))??;
+                    }
+                    let block_size = (file_size - bytes_written).min(self.config.block_size);
+                    let mut block_data = vec![0u8; block_size];
+                    reader.read_exact(&mut block_data).await?;
+                    bytes_written += block_size;
+                    debug!(block_idx, block_size, "Uploading block");
+
+                    let worker = allocated_block
+                        .workers
+                        .first()
+                        .ok_or(ClientError::NoWorkersAvailable)?;
+
+                    let block_id = allocated_block.block_id.ok_or_else(|| {
+                        ClientError::InvalidArgument("allocated block is missing its ID".into())
+                    })?;
+
+                    let worker_addr = worker.advertise_addr.clone();
+                    let rest = allocated_block
+                        .workers
+                        .iter()
+                        .skip(1)
+                        .map(|w| w.advertise_addr.clone())
+                        .collect();
+
+                    let mut writer = self.clone();
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        writer
+                            .upload_block_to_worker(
+                                block_id,
+                                Bytes::from(block_data),
+                                worker_addr,
+                                rest,
+                            )
+                            .await
+                            .map(|_| ())
+                    });
+                }
+                while let Some(res) = in_flight.join_next().await {
+                    res.map_err(|e| ClientError::Io(std::io::Error::other(e.to_string())))??;
+                }
             }
             Ok(())
         };
@@ -272,7 +348,7 @@ impl BlockWriter {
         Ok(file_id)
     }
 
-    /// Upload data directly (not from a file).
+    /// Upload data directly (not from a file), slicing `Bytes` zero-copy across blocks.
     ///
     /// Useful for workers writing shuffle output.
     #[instrument(skip(self, data))]
@@ -281,9 +357,79 @@ impl BlockWriter {
         data: Bytes,
         remote_path: impl Into<String> + std::fmt::Debug,
     ) -> Result<Vec<u8>> {
-        let size = data.len();
-        self.upload_from_reader(std::io::Cursor::new(data), size, remote_path)
-            .await
+        let remote_path = remote_path.into();
+        let file_size = data.len();
+
+        let created_file = self.coordinator.create_file(&remote_path).await?;
+        let file_id = created_file.file_id.clone();
+        let write_lease = created_file.write_lease;
+
+        let coordinator = self.coordinator.clone();
+        let lease = write_lease.clone();
+        let interval = self.config.lease_renewal_interval;
+        let rpc_timeout = self.config.lease_rpc_timeout;
+
+        let transfer = async {
+            let num_blocks = u32::try_from(file_size.div_ceil(self.config.block_size))
+                .map_err(|_| ClientError::InvalidArgument("too many upload blocks".into()))?;
+
+            let allocation = self
+                .coordinator
+                .allocate_blocks(write_lease.clone(), num_blocks)
+                .await?;
+
+            if allocation.blocks.len() != num_blocks as usize {
+                return Err(ClientError::InvalidArgument(
+                    "incomplete block allocation".into(),
+                ));
+            }
+
+            let mut offset = 0;
+            for allocated_block in allocation.blocks {
+                let block_size = (file_size - offset).min(self.config.block_size);
+                let block_data = data.slice(offset..offset + block_size);
+                offset += block_size;
+
+                let worker = allocated_block
+                    .workers
+                    .first()
+                    .ok_or(ClientError::NoWorkersAvailable)?;
+                let block_id = allocated_block.block_id.ok_or_else(|| {
+                    ClientError::InvalidArgument("allocated block is missing its ID".into())
+                })?;
+                let rest = allocated_block
+                    .workers
+                    .iter()
+                    .skip(1)
+                    .map(|w| w.advertise_addr.clone())
+                    .collect();
+
+                self.upload_block_to_worker(block_id, block_data, &worker.advertise_addr, rest)
+                    .await?;
+            }
+            Ok(())
+        };
+
+        let result = with_lease_renewal(transfer, interval, rpc_timeout, move || {
+            let mut coordinator = coordinator.clone();
+            let lease = lease.clone();
+            async move { coordinator.renew_write_lease(lease).await }
+        })
+        .await;
+
+        if let Err(error) = result {
+            match tokio::time::timeout(rpc_timeout, self.coordinator.fail_file(write_lease)).await {
+                Ok(Ok(())) => {}
+                cleanup => warn!(
+                    ?cleanup,
+                    "Failed to abandon upload after transfer/renewal error"
+                ),
+            }
+            return Err(error);
+        }
+
+        self.coordinator.complete_file(write_lease).await?;
+        Ok(file_id)
     }
 
     /// Upload a block to a specific worker.
@@ -303,7 +449,7 @@ impl BlockWriter {
 
         let chunk_size = self.config.chunk_size;
 
-        let client = self.get_or_connect_worker(&worker_addr).await?;
+        let mut client = self.get_or_connect_worker(&worker_addr).await?;
 
         let response = client
             .upload_block(block_id, data, Some(chunk_size), pipeline)
@@ -313,14 +459,8 @@ impl BlockWriter {
     }
 
     /// Get or create a connection to a worker.
-    async fn get_or_connect_worker(&mut self, addr: &str) -> Result<&mut WorkerClient> {
-        match self.worker_clients.entry(addr.to_string()) {
-            Entry::Occupied(e) => Ok(e.into_mut()),
-            Entry::Vacant(e) => {
-                let client = WorkerClient::connect(addr).await?;
-                Ok(e.insert(client))
-            }
-        }
+    async fn get_or_connect_worker(&self, addr: &str) -> Result<WorkerClient> {
+        self.worker_clients.get_or_connect(addr).await
     }
 }
 

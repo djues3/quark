@@ -4,13 +4,37 @@ use crate::error::{ClientError, Result};
 use bytes::Bytes;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, BlockMetadata, DataChunk, UploadBlockRequest, UploadBlockResponse};
-use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tracing::{debug, instrument};
 
-/// Default chunk size for block uploads (256KB).
-pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+/// Default chunk size for block uploads (1MB).
+pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Shared, cheaply cloneable pool of connected [`WorkerClient`] channels.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerPool {
+    clients: Arc<RwLock<HashMap<String, WorkerClient>>>,
+}
+
+impl WorkerPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_or_connect(&self, addr: &str) -> Result<WorkerClient> {
+        if let Some(client) = self.clients.read().await.get(addr).cloned() {
+            return Ok(client);
+        }
+        let client = WorkerClient::connect(addr).await?;
+        let mut guard = self.clients.write().await;
+        Ok(guard.entry(addr.to_string()).or_insert(client).clone())
+    }
+}
 
 /// High-level client for communicating with Quark workers.
 ///
@@ -123,8 +147,8 @@ impl WorkerClient {
                 match reader.read(&mut buf).await {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        let chunk_data = buf[..n].to_vec();
-                        let checksum = compute_checksum(&chunk_data);
+                        let chunk_data = Bytes::copy_from_slice(&buf[..n]);
+                        let checksum = quark_core::chunk_checksum(&chunk_data);
                         let request = UploadBlockRequest {
                             content: Some(quark_core::proto::upload_block_request::Content::Chunk(
                                 DataChunk {
@@ -164,7 +188,7 @@ impl WorkerClient {
         Ok(response)
     }
 
-    /// Create a stream of upload requests from data.
+    /// Create a lazy, zero-copy stream of upload requests from data.
     fn create_upload_stream(
         &self,
         block_id: quark_core::proto::BlockId,
@@ -181,20 +205,20 @@ impl WorkerClient {
             )),
         };
 
-        let chunks = data
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let checksum = compute_checksum(chunk);
-                UploadBlockRequest {
-                    content: Some(quark_core::proto::upload_block_request::Content::Chunk(
-                        DataChunk {
-                            data: chunk.to_vec(),
-                            checksum,
-                        },
-                    )),
-                }
-            })
-            .collect::<Vec<_>>();
+        let len = data.len();
+        let chunks = (0..len).step_by(chunk_size).map(move |offset| {
+            let end = (offset + chunk_size).min(len);
+            let chunk = data.slice(offset..end);
+            let checksum = quark_core::chunk_checksum(&chunk);
+            UploadBlockRequest {
+                content: Some(quark_core::proto::upload_block_request::Content::Chunk(
+                    DataChunk {
+                        data: chunk,
+                        checksum,
+                    },
+                )),
+            }
+        });
 
         tokio_stream::once(metadata).chain(tokio_stream::iter(chunks))
     }
@@ -244,11 +268,4 @@ impl WorkerClient {
             .into_inner();
         Ok(response)
     }
-}
-
-/// Compute SHA-256 checksum of data.
-fn compute_checksum(data: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
 }

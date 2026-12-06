@@ -44,10 +44,7 @@ async fn test_incremental_update_e2e() {
     tokio::spawn(heartbeat_daemon.run(CancellationToken::new()));
 
     // 4. Simulate a block upload in WorkerService
-    let worker_service = WorkerService {
-        fs: operator.clone(),
-        update_tx,
-    };
+    let worker_service = WorkerService::new(operator.clone(), update_tx);
 
     let block_id = Uuid::now_v7();
     // Pre-allocate block in coordinator so it's recognized

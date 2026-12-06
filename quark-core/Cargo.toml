@@ -10,6 +10,8 @@ executor = []
 [dependencies]
 #turmoil = { workspace = true, optional = true
 async-stream = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
 http = { workspace = true }
 hyper-util = { workspace = true }
 opentelemetry = { workspace = true }

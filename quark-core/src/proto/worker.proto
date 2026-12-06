@@ -35,7 +35,7 @@ message BlockMetadata {
 
 message DataChunk {
   bytes data = 1;
-  // SHA2-256 checksum of the data
+  // CRC32 checksum of the data (little-endian u32)
   bytes checksum = 2;
 }
 

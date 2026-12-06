@@ -2250,7 +2250,6 @@ dependencies = [
  "bytes",
  "quark-core",
  "quark-plan",
- "sha2",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -2321,6 +2320,8 @@ name = "quark-core"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "bytes",
+ "crc32fast",
  "http",
  "hyper-util",
  "opentelemetry",
@@ -2432,7 +2433,6 @@ dependencies = [
  "quark-plan",
  "quark-test-support",
  "serde",
- "sha2",
  "tempfile",
  "thiserror",
  "tikv-jemallocator",

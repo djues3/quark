@@ -35,6 +35,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!("Quark coordinator listening on {addr}");
 
     Server::builder()
+        .tcp_nodelay(true)
+        .http2_adaptive_window(Some(true))
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_grpc().make_span_with(make_span))

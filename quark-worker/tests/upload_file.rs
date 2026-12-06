@@ -1,8 +1,8 @@
+use bytes::Bytes;
 use quark_core::proto::upload_block_request::Content;
 use quark_core::proto::worker_service_client::WorkerServiceClient;
 use quark_core::proto::{self, UploadBlockRequest};
 use quark_test_support::spawn_worker_server;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_stream as stream;
 use tonic::Request;
@@ -36,9 +36,9 @@ async fn test_upload_block_success() {
 
     let block_id = uuid::Uuid::now_v7();
     let proto_block_id = Some(proto::BlockId::from_uuid(block_id));
-    let chunk1_data = b"Hello, ".to_vec();
-    let chunk2_data = b"World!".to_vec();
-    let full_content = [chunk1_data.clone(), chunk2_data.clone()].concat();
+    let chunk1_data = Bytes::from_static(b"Hello, ");
+    let chunk2_data = Bytes::from_static(b"World!");
+    let full_content = [chunk1_data.as_ref(), chunk2_data.as_ref()].concat();
     let requests = vec![
         UploadBlockRequest {
             content: Some(Content::Metadata(proto::BlockMetadata {
@@ -48,13 +48,13 @@ async fn test_upload_block_success() {
         },
         UploadBlockRequest {
             content: Some(Content::Chunk(proto::DataChunk {
-                checksum: Sha256::digest(&chunk1_data).to_vec(),
+                checksum: quark_core::chunk_checksum(&chunk1_data),
                 data: chunk1_data,
             })),
         },
         UploadBlockRequest {
             content: Some(Content::Chunk(proto::DataChunk {
-                checksum: Sha256::digest(&chunk2_data).to_vec(),
+                checksum: quark_core::chunk_checksum(&chunk2_data),
                 data: chunk2_data,
             })),
         },
@@ -91,7 +91,7 @@ async fn test_upload_block_checksum_mismatch() {
         },
         UploadBlockRequest {
             content: Some(Content::Chunk(proto::DataChunk {
-                data: b"some data".to_vec(),
+                data: Bytes::from_static(b"some data"),
                 // Deliberately wrong checksum
                 checksum: b"not-the-right-checksum".to_vec(),
             })),
@@ -120,8 +120,8 @@ async fn test_upload_block_metadata_not_first() {
 
     let requests = vec![UploadBlockRequest {
         content: Some(Content::Chunk(proto::DataChunk {
-            data: b"some data".to_vec(),
-            checksum: Sha256::digest(b"some data").to_vec(),
+            data: Bytes::from_static(b"some data"),
+            checksum: quark_core::chunk_checksum(b"some data"),
         })),
     }];
     let request_stream = stream::iter(requests);

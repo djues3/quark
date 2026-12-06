@@ -13,6 +13,8 @@ pub async fn connect_grpc(
     dst: String,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     let r = tonic::transport::Endpoint::from_shared(dst)?
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
         .connect()
         .await;
     tracing::debug!("Connection result: {:?}", r);

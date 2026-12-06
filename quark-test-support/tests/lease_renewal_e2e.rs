@@ -114,10 +114,10 @@ async fn in_memory_worker_upload_renews_during_slow_block_rpc() {
     let storage = temp.path().join("worker");
     let (update_tx, _updates) = tokio::sync::mpsc::channel(16);
     let service = SlowWorker {
-        inner: quark_worker::service::worker::WorkerService {
-            fs: worker_operator(&storage).unwrap(),
+        inner: quark_worker::service::worker::WorkerService::new(
+            worker_operator(&storage).unwrap(),
             update_tx,
-        },
+        ),
     };
     let addr = format!("[::1]:{}", get_free_port());
     let listen = addr.parse().unwrap();

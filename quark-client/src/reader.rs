@@ -2,23 +2,20 @@
 
 use crate::error::{ClientError, Result};
 use crate::identity::ClientIdentity;
-use crate::{CoordinatorClient, WorkerClient};
+use crate::{CoordinatorClient, WorkerClient, WorkerPool};
 use quark_core::block_offset::BlockOffsetIndex;
 use quark_core::proto;
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ops::Range;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_stream::StreamExt;
 use tracing::{debug, info, instrument, warn};
 
 /// High-level reader for downloading files from Quark.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BlockReader {
     coordinator: CoordinatorClient,
-    /// Cache of connected worker clients.
-    worker_clients: HashMap<String, WorkerClient>,
+    /// Shared pool of connected worker clients.
+    worker_clients: WorkerPool,
 }
 
 impl BlockReader {
@@ -29,14 +26,21 @@ impl BlockReader {
 
         Ok(Self {
             coordinator,
-            worker_clients: HashMap::new(),
+            worker_clients: WorkerPool::new(),
         })
     }
 
     pub fn from_coordinator_client(client: CoordinatorClient) -> Self {
+        Self::from_coordinator_and_pool(client, WorkerPool::new())
+    }
+
+    pub fn from_coordinator_and_pool(
+        client: CoordinatorClient,
+        worker_clients: WorkerPool,
+    ) -> Self {
         Self {
             coordinator: client,
-            worker_clients: HashMap::new(),
+            worker_clients,
         }
     }
 
@@ -104,7 +108,7 @@ impl BlockReader {
         &mut self,
         remote_path: &str,
         range: Range<u64>,
-        mut writer: W,
+        writer: W,
     ) -> Result<u64>
     where
         W: AsyncWrite + Unpin + Send,
@@ -119,6 +123,29 @@ impl BlockReader {
         info!(remote_path, ?range, "Starting file range download");
 
         let response = self.coordinator.get_file_blocks(remote_path).await?;
+        self.download_file_range_with_blocks(remote_path, &response, range, writer)
+            .await
+    }
+
+    /// Download a file range using an already-fetched [`proto::GetFileBlocksResponse`],
+    /// avoiding redundant coordinator `get_file_blocks` RPCs.
+    pub async fn download_file_range_with_blocks<W>(
+        &mut self,
+        remote_path: &str,
+        response: &proto::GetFileBlocksResponse,
+        range: Range<u64>,
+        mut writer: W,
+    ) -> Result<u64>
+    where
+        W: AsyncWrite + Unpin + Send,
+    {
+        if range.start > range.end {
+            return Err(ClientError::InvalidArgument(format!(
+                "range start {} exceeds range end {}",
+                range.start, range.end
+            )));
+        }
+
         let index = BlockOffsetIndex::try_new(response.blocks.iter().map(|block| block.size))
             .ok_or_else(|| {
                 ClientError::Io(std::io::Error::new(
@@ -210,8 +237,23 @@ impl BlockReader {
         remote_path: &str,
         range: Range<u64>,
     ) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0));
         self.download_file_range(remote_path, range, &mut bytes)
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Download a file range into memory using already-fetched block metadata.
+    pub async fn read_range_to_bytes_with_blocks(
+        &mut self,
+        remote_path: &str,
+        blocks: &proto::GetFileBlocksResponse,
+        range: Range<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0));
+        self.download_file_range_with_blocks(remote_path, blocks, range, &mut bytes)
             .await?;
         Ok(bytes)
     }
@@ -226,7 +268,7 @@ impl BlockReader {
     where
         W: AsyncWrite + Unpin + Send,
     {
-        let client = self.get_or_connect_worker(worker_addr).await?;
+        let mut client = self.get_or_connect_worker(worker_addr).await?;
         let mut stream = client.download_block(block_id).await?;
         let mut block_bytes = 0;
 
@@ -234,8 +276,7 @@ impl BlockReader {
             let chunk = res?;
 
             // Verify checksum
-            let actual_checksum = Sha256::digest(&chunk.data).to_vec();
-            if actual_checksum != chunk.checksum {
+            if !quark_core::verify_chunk_checksum(&chunk.data, &chunk.checksum) {
                 return Err(ClientError::Io(std::io::Error::other(
                     "Checksum mismatch during download",
                 )));
@@ -256,16 +297,15 @@ impl BlockReader {
         range: Range<u64>,
     ) -> Result<Vec<u8>> {
         let expected_bytes = range.end - range.start;
-        let client = self.get_or_connect_worker(worker_addr).await?;
+        let mut client = self.get_or_connect_worker(worker_addr).await?;
         let mut stream = client
             .download_block_range(block_id, Some(range.start), Some(expected_bytes))
             .await?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(usize::try_from(expected_bytes).unwrap_or(0));
 
         while let Some(response) = stream.next().await {
             let chunk = response?;
-            let actual_checksum = Sha256::digest(&chunk.data).to_vec();
-            if actual_checksum != chunk.checksum {
+            if !quark_core::verify_chunk_checksum(&chunk.data, &chunk.checksum) {
                 return Err(ClientError::Io(std::io::Error::other(
                     "Checksum mismatch during download",
                 )));
@@ -287,13 +327,7 @@ impl BlockReader {
     }
 
     /// Get or create a connection to a worker.
-    async fn get_or_connect_worker(&mut self, addr: &str) -> Result<&mut WorkerClient> {
-        match self.worker_clients.entry(addr.to_string()) {
-            Entry::Occupied(e) => Ok(e.into_mut()),
-            Entry::Vacant(e) => {
-                let client = WorkerClient::connect(addr).await?;
-                Ok(e.insert(client))
-            }
-        }
+    async fn get_or_connect_worker(&self, addr: &str) -> Result<WorkerClient> {
+        self.worker_clients.get_or_connect(addr).await
     }
 }

@@ -3,6 +3,18 @@ pub mod error;
 pub mod net;
 pub mod tracing;
 
+/// Computes the CRC32 integrity checksum for a transferred block chunk.
+#[must_use]
+pub fn chunk_checksum(data: &[u8]) -> Vec<u8> {
+    crc32fast::hash(data).to_le_bytes().to_vec()
+}
+
+/// Verifies a transferred block chunk against its CRC32 checksum.
+#[must_use]
+pub fn verify_chunk_checksum(data: &[u8], checksum: &[u8]) -> bool {
+    checksum == crc32fast::hash(data).to_le_bytes()
+}
+
 pub mod proto {
     pub mod coordinator {
         tonic::include_proto!("coordinator");

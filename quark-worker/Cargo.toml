@@ -17,7 +17,6 @@ quark-compute = { workspace = true }
 quark-core = { workspace = true }
 quark-plan = { workspace = true }
 serde = { workspace = true }
-sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

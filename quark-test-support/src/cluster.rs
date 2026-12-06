@@ -167,10 +167,7 @@ async fn spawn_worker_server_with_channel(
     update_tx: mpsc::Sender<proto::BlockStatusUpdate>,
 ) -> anyhow::Result<WorkerServer> {
     let operator = worker_operator(storage_dir)?;
-    let service = WorkerService {
-        fs: operator.clone(),
-        update_tx: update_tx.clone(),
-    };
+    let service = WorkerService::new(operator.clone(), update_tx.clone());
     let addr = format!("[::1]:{}", get_free_port());
     let listen = addr.parse()?;
     tokio::spawn(async move {
