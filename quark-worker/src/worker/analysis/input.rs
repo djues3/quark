@@ -1,6 +1,7 @@
-//! Independent scan acquisition. Nominal block bytes remain local; only the
-//! preceding byte and necessary suffix ranges are downloaded from the file.
-use super::storage::SharedStorage;
+//! Independent scan acquisition. Nominal block bytes remain local; preceding
+//! bytes, CSV headers, and suffix ranges also read directly from local replicas
+//! when present, falling back to remote block reads otherwise.
+use super::storage::{CachedSourceMetadata, SharedStorage};
 use anyhow::{Context, ensure};
 use bytes::{Bytes, BytesMut};
 use opendal::Operator;
@@ -10,11 +11,11 @@ use quark_compute::{
     physical::CsvScanProjection,
 };
 use quark_plan::{LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput};
-use std::{num::NonZero, sync::Arc, time::Instant};
+use std::{future::Future, num::NonZero, ops::Range, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, instrument};
+use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 const EXTENSION_SIZE: u64 = 64 * 1024;
@@ -31,6 +32,138 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
         | LogicalPlan::WithColumn { input, .. } => source_plan(input),
         _ => anyhow::bail!("Unsupported scan source"),
     }
+}
+
+async fn read_local_block_range(
+    fs: &Operator,
+    block_uuid_str: &str,
+    local_range: Range<u64>,
+) -> anyhow::Result<opendal::Buffer> {
+    let expected = local_range.end - local_range.start;
+    let reader = fs.reader(block_uuid_str).await?;
+    let buffer = reader.read(local_range).await?;
+    ensure!(
+        buffer.len() as u64 == expected,
+        "Local block {block_uuid_str} returned {} bytes, expected {expected}",
+        buffer.len()
+    );
+    Ok(buffer)
+}
+
+pub(super) async fn read_source_range_with_fallback<F, Fut>(
+    fs: &Operator,
+    worker_id: u64,
+    metadata: &CachedSourceMetadata,
+    range: Range<u64>,
+    mut remote_read: F,
+) -> anyhow::Result<Vec<u8>>
+where
+    F: FnMut(Range<u64>) -> Fut,
+    Fut: Future<Output = anyhow::Result<Vec<u8>>>,
+{
+    ensure!(
+        range.start <= range.end,
+        "Invalid source range {}..{}",
+        range.start,
+        range.end
+    );
+    let file_size = metadata.offsets.file_end();
+    ensure!(
+        range.end <= file_size,
+        "Source range {}..{} exceeds file size {file_size}",
+        range.start,
+        range.end
+    );
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let expected_len = usize::try_from(range.end - range.start)
+        .context("Source range length exceeds addressable memory")?;
+    let mut out = Vec::with_capacity(expected_len);
+
+    let covered = metadata
+        .offsets
+        .cover(range.clone())
+        .context("Source range is not covered by file blocks")?;
+
+    for (block_index, local_range) in covered {
+        let block = &metadata.response.blocks[block_index];
+        let block_file_range = metadata
+            .offsets
+            .block_range(block_index)
+            .context("Covered block missing from offset index")?;
+        let sub_start = block_file_range.start + local_range.start;
+        let sub_end = block_file_range.start + local_range.end;
+        let expected_slice_len = local_range.end - local_range.start;
+
+        let is_local = block.workers.iter().any(|worker| worker.id == worker_id);
+        if is_local && let Some(block_id) = block.block_id {
+            let block_uuid_str = block_id.to_uuid().to_string();
+            match read_local_block_range(fs, &block_uuid_str, local_range).await {
+                Ok(buffer) => {
+                    debug!(
+                        block_id = %block_uuid_str,
+                        range_start = sub_start,
+                        range_end = sub_end,
+                        "Read source range slice from local block replica"
+                    );
+                    for chunk in buffer {
+                        out.extend_from_slice(chunk.as_ref());
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        block_id = %block_uuid_str,
+                        range_start = sub_start,
+                        range_end = sub_end,
+                        %error,
+                        "Local replica range read failed; falling back to remote read"
+                    );
+                }
+            }
+        } else {
+            debug!(
+                block_index,
+                range_start = sub_start,
+                range_end = sub_end,
+                "Source block not held locally; reading range remotely"
+            );
+        }
+
+        let remote_bytes = remote_read(sub_start..sub_end).await?;
+        ensure!(
+            remote_bytes.len() as u64 == expected_slice_len,
+            "Remote range read {sub_start}..{sub_end} returned {} bytes, expected {expected_slice_len}",
+            remote_bytes.len()
+        );
+        out.extend_from_slice(&remote_bytes);
+    }
+
+    Ok(out)
+}
+
+async fn read_source_range(
+    fs: &Operator,
+    storage: &SharedStorage,
+    source_path: &str,
+    metadata: &CachedSourceMetadata,
+    range: Range<u64>,
+) -> anyhow::Result<Vec<u8>> {
+    read_source_range_with_fallback(
+        fs,
+        storage.worker_id(),
+        metadata,
+        range,
+        |sub_range| async move {
+            let mut reader = storage.reader().await?;
+            Ok(reader
+                .read_range_to_bytes_with_blocks(source_path, &metadata.response, sub_range)
+                .await?)
+        },
+    )
+    .await
 }
 
 #[instrument(name = "analysis_scan_input", skip_all, fields(
@@ -52,28 +185,12 @@ pub(super) async fn scan(
     tracing::Span::current().record("source_path", &source.source_path);
     let started = Instant::now();
     let logical_source = source_plan(logical)?.clone();
-    let mut reader = storage.reader().await?;
-    // Upload completion can precede the heartbeat publishing finalized sizes.
-    // Zero sizes cannot define file offsets; wait boundedly, without a compute
-    // permit, instead of treating provisional registry metadata as EOF.
-    let mut coordinator = reader.coordinator().clone();
-    let mut metadata = coordinator.get_file_blocks(&source.source_path).await?;
-    for _ in 0..50 {
-        if metadata.blocks.iter().all(|block| block.size > 0) {
-            break;
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("Task cancelled while awaiting block sizes"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-        }
-        metadata = coordinator.get_file_blocks(&source.source_path).await?;
-    }
-    ensure!(
-        metadata.blocks.iter().all(|block| block.size > 0),
-        "Finalized source block sizes were not published"
-    );
+    let metadata = storage
+        .scan_source_metadata(&task.job_id, &source.source_path, cancel)
+        .await?;
     let index = source.partition_index as usize;
     let block = metadata
+        .response
         .blocks
         .get(index)
         .context("Source partition no longer exists")?;
@@ -82,38 +199,39 @@ pub(super) async fn scan(
         block.block_id == Some(quark_core::proto::BlockId::from_uuid(block_id)),
         "Source block changed after planning"
     );
-    let start = metadata.blocks[..index]
-        .iter()
-        .try_fold(0u64, |offset, b| {
-            offset.checked_add(b.size).context("File offset overflow")
-        })?;
-    let file_size = metadata.blocks.iter().try_fold(0u64, |offset, b| {
-        offset.checked_add(b.size).context("File size overflow")
-    })?;
+    let block_range = metadata
+        .offsets
+        .block_range(index)
+        .context("Source partition no longer exists")?;
+    let start = block_range.start;
+    let end = block_range.end;
+    let file_size = metadata.offsets.file_end();
     // Header lookup is independent of source partition ownership. It can span
-    // multiple blocks, and no worker waits for another scan's header context.
-    let mut header = Vec::new();
-    if matches!(&logical_source, LogicalPlan::Csv { options, .. } if options.has_header) {
-        loop {
-            ensure!(
-                !cancel.is_cancelled(),
-                "Task cancelled while reading CSV header"
-            );
-            if let Some(end) =
-                StructuredFormat::csv_header_end(&header, header.len() as u64 == file_size)
-            {
-                header.truncate(end);
-                break;
-            }
-            let start = header.len() as u64;
-            let end = start.saturating_add(EXTENSION_SIZE).min(file_size);
-            header.extend(
-                reader
-                    .read_range_to_bytes_with_blocks(&source.source_path, &metadata, start..end)
-                    .await?,
-            );
-        }
-    }
+    // multiple blocks, and is coalesced per (job_id, source_path) on this worker.
+    let header = if matches!(&logical_source, LogicalPlan::Csv { options, .. } if options.has_header)
+    {
+        storage
+            .scan_csv_header(&task.job_id, &source.source_path, cancel, || async {
+                let mut header = Vec::new();
+                loop {
+                    if let Some(end) =
+                        StructuredFormat::csv_header_end(&header, header.len() as u64 == file_size)
+                    {
+                        header.truncate(end);
+                        return Ok(Bytes::from(header));
+                    }
+                    let start = header.len() as u64;
+                    let end = start.saturating_add(EXTENSION_SIZE).min(file_size);
+                    header.extend(
+                        read_source_range(fs, storage, &source.source_path, &metadata, start..end)
+                            .await?,
+                    );
+                }
+            })
+            .await?
+    } else {
+        Bytes::new()
+    };
     let header_bytes = header.len();
     let size = NonZero::new(8192).unwrap();
     let format: Box<dyn FormatFramer> = match logical_source {
@@ -133,9 +251,6 @@ pub(super) async fn scan(
         )?),
         _ => unreachable!("source_plan returns only sources"),
     };
-    let end = start
-        .checked_add(block.size)
-        .context("Partition end overflow")?;
     let prefix = u64::from(start > 0);
     let data_start = start - prefix;
     let extra_reserve = if end < file_size {
@@ -149,9 +264,14 @@ pub(super) async fn scan(
             .saturating_add(extra_reserve),
     );
     if prefix > 0 {
-        let prefix_bytes = reader
-            .read_range_to_bytes_with_blocks(&source.source_path, &metadata, data_start..start)
-            .await?;
+        let prefix_bytes = read_source_range(
+            fs,
+            storage,
+            &source.source_path,
+            &metadata,
+            data_start..start,
+        )
+        .await?;
         buf.extend_from_slice(&prefix_bytes);
     }
     let local = fs
@@ -204,13 +324,14 @@ pub(super) async fn scan(
                     range_end = next_end,
                     "Extending analysis partition to complete a record"
                 );
-                let suffix = reader
-                    .read_range_to_bytes_with_blocks(
-                        &source.source_path,
-                        &metadata,
-                        read_end..next_end,
-                    )
-                    .await?;
+                let suffix = read_source_range(
+                    fs,
+                    storage,
+                    &source.source_path,
+                    &metadata,
+                    read_end..next_end,
+                )
+                .await?;
                 buf = partition
                     .into_data()
                     .try_into_mut()
