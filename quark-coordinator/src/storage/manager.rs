@@ -5,21 +5,51 @@ use super::wal::Wal;
 use super::wal::op_envelope::Op;
 use super::{FileSystem, wal};
 use crate::{BlockId, INodeId};
+use std::any::Any;
 use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{RwLock, oneshot};
+
+type BoxedValue = Box<dyn Any + Send>;
+type ApplyFn =
+    Box<dyn FnOnce(&mut FileSystem) -> Result<(BoxedValue, inner::Undo), FileError> + Send>;
+
+struct PendingTx {
+    op: Op,
+    apply: ApplyFn,
+    reply: oneshot::Sender<Result<BoxedValue, FileError>>,
+}
+
+struct PendingQueue {
+    flushing: bool,
+    queue: Vec<PendingTx>,
+}
+
+impl std::fmt::Debug for PendingQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingQueue")
+            .field("flushing", &self.flushing)
+            .field("queued", &self.queue.len())
+            .finish()
+    }
+}
 
 /// `FsManager` orchestrates the application of namespace operations.
 #[derive(Debug)]
 pub struct FsManager {
     inner: Arc<RwLock<inner::Inner>>,
+    pending: Arc<Mutex<PendingQueue>>,
 }
 
 impl FsManager {
     pub async fn new(mut fs: FileSystem, wal_path: Option<impl AsRef<Path>>) -> Self {
+        let pending = Arc::new(Mutex::new(PendingQueue {
+            flushing: false,
+            queue: Vec::new(),
+        }));
         let Some(wal_path) = wal_path else {
             let inner = Arc::new(RwLock::new(inner::Inner { fs, wal: None }));
-            return Self { inner };
+            return Self { inner, pending };
         };
         let mut wal = Wal::open(wal_path).await.expect("Failed to open WAL");
 
@@ -29,7 +59,7 @@ impl FsManager {
             .await
             .unwrap_or_else(|e| panic!("Failed to replay WAL: {e}"));
         let inner = Arc::new(RwLock::new(inner::Inner { fs, wal: Some(wal) }));
-        Self { inner }
+        Self { inner, pending }
     }
 
     pub async fn create_file(&self, path: impl AsRef<Path>) -> Result<INodeId, FileError> {
@@ -219,21 +249,40 @@ impl FsManager {
         T: Send + 'static,
         F: FnOnce(&mut FileSystem) -> Result<(T, inner::Undo), FileError> + Send + 'static,
     {
-        let inner = self.inner.clone();
-        // Dropping the caller must not cancel persistence or rollback after mutation.
-        tokio::spawn(async move {
-            let mut inner = inner.write().await;
-            let (result, undo) = apply(&mut inner.fs)?;
-            if let Err(error) = inner.append_to_wal(op).await {
-                // Wal::append restores the durable log before returning an error.
-                if let Err(rollback_error) = undo.rollback(&mut inner.fs) {
-                    tracing::error!(%error, %rollback_error, "Filesystem persistence and rollback failed");
-                    std::process::abort();
-                }
-                return Err(error);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = PendingTx {
+            op,
+            apply: Box::new(move |fs| {
+                let (value, undo) = apply(fs)?;
+                Ok((Box::new(value) as BoxedValue, undo))
+            }),
+            reply: reply_tx,
+        };
+        let should_spawn = {
+            let mut pending = self
+                .pending
+                .lock()
+                .expect("WAL group-commit queue poisoned");
+            pending.queue.push(tx);
+            if pending.flushing {
+                false
+            } else {
+                pending.flushing = true;
+                true
             }
-            Ok(result)
-        }).await.expect("Filesystem transaction panicked")
+        };
+        if should_spawn {
+            let inner = self.inner.clone();
+            let pending = self.pending.clone();
+            // Dropping the caller must not cancel persistence or rollback after mutation.
+            tokio::spawn(async move {
+                flush_pending(inner, pending).await;
+            });
+        }
+        let boxed = reply_rx.await.expect("Filesystem transaction panicked")?;
+        Ok(*boxed
+            .downcast::<T>()
+            .expect("Filesystem transaction return type mismatch"))
     }
 
     pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
@@ -432,25 +481,118 @@ mod inner {
     }
 
     impl Inner {
-        pub(super) async fn append_to_wal(&mut self, op: Op) -> Result<(), FileError> {
-            if let Some(wal) = &mut self.wal {
-                // TODO: maybe add timestamp as additional param
-                let next_id = wal.next_op_id();
-                let now = std::time::SystemTime::now();
-                let op = OpEnvelope {
-                    op_id: next_id,
-                    timestamp_ms: now
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .expect("now should be after UNIX_EPOCH")
-                        .as_millis() as u64,
+        pub(super) async fn append_batch_to_wal(
+            &mut self,
+            ops: Vec<Op>,
+        ) -> Result<(), std::io::Error> {
+            let Some(wal) = &mut self.wal else {
+                return Ok(());
+            };
+            let timestamp_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("now should be after UNIX_EPOCH")
+                .as_millis() as u64;
+            let envelopes: Vec<OpEnvelope> = ops
+                .into_iter()
+                .map(|op| OpEnvelope {
+                    op_id: wal.next_op_id(),
+                    timestamp_ms,
                     op: Some(op),
-                };
-                wal.append(&op).await.map_err(|e| {
-                    error!("Failed to append to WAL: {e:?}");
-                    FileError::from(e)
                 })
-            } else {
-                Ok(())
+                .collect();
+            wal.append_batch(&envelopes).await.map_err(|e| {
+                error!("Failed to append to WAL: {e:?}");
+                e
+            })
+        }
+    }
+}
+
+struct FlushingGuard {
+    pending: Arc<Mutex<PendingQueue>>,
+    active: bool,
+}
+
+impl Drop for FlushingGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut pending) = self.pending.lock()
+        {
+            pending.flushing = false;
+        }
+    }
+}
+
+async fn flush_pending(inner: Arc<RwLock<inner::Inner>>, pending: Arc<Mutex<PendingQueue>>) {
+    let mut guard_flag = FlushingGuard {
+        pending: pending.clone(),
+        active: true,
+    };
+    loop {
+        let mut inner_guard = inner.write().await;
+        let batch = {
+            let mut queue = pending.lock().expect("WAL group-commit queue poisoned");
+            if queue.queue.is_empty() {
+                queue.flushing = false;
+                guard_flag.active = false;
+                return;
+            }
+            std::mem::take(&mut queue.queue)
+        };
+
+        let mut ops = Vec::with_capacity(batch.len());
+        let mut applied = Vec::with_capacity(batch.len());
+        let mut failed_apply = Vec::new();
+
+        for tx in batch {
+            match (tx.apply)(&mut inner_guard.fs) {
+                Ok((value, undo)) => {
+                    ops.push(tx.op);
+                    applied.push((value, undo, tx.reply));
+                }
+                Err(error) => {
+                    failed_apply.push((tx.reply, error));
+                }
+            }
+        }
+
+        let wal_result = if ops.is_empty() {
+            Ok(())
+        } else {
+            inner_guard.append_batch_to_wal(ops).await
+        };
+
+        if let Err(error) = wal_result {
+            let kind = error.kind();
+            let message = error.to_string();
+            for (_, undo, _) in applied.iter_mut().rev() {
+                let undo = std::mem::replace(undo, inner::Undo::None);
+                if let Err(rollback_error) = undo.rollback(&mut inner_guard.fs) {
+                    tracing::error!(
+                        %error,
+                        %rollback_error,
+                        "Filesystem persistence and rollback failed"
+                    );
+                    std::process::abort();
+                }
+            }
+            drop(inner_guard);
+            for (reply, err) in failed_apply {
+                let _ = reply.send(Err(err));
+            }
+            for (_, _, reply) in applied {
+                let _ = reply.send(Err(FileError::WalError(std::io::Error::new(
+                    kind,
+                    message.clone(),
+                ))));
+            }
+        } else {
+            drop(inner_guard);
+            for (reply, err) in failed_apply {
+                let _ = reply.send(Err(err));
+            }
+            for (value, _, reply) in applied {
+                let _ = reply.send(Ok(value));
             }
         }
     }

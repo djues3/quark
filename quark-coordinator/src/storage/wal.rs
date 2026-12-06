@@ -2,12 +2,13 @@ use super::FileError;
 use prost::Message;
 use std::path::Path;
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug)]
 pub struct Wal {
     f: File,
+    len: u64,
     op_id: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub(crate) append_failure: Option<AppendFailure>,
@@ -29,9 +30,11 @@ impl Wal {
             .read(true)
             .open(path)
             .await?;
+        let len = f.metadata().await?.len();
         let zero = std::sync::atomic::AtomicU64::new(0);
         Ok(Self {
             f,
+            len,
             op_id: zero,
             #[cfg(test)]
             append_failure: None,
@@ -39,43 +42,68 @@ impl Wal {
     }
 
     pub async fn append(&mut self, msg: &OpEnvelope) -> std::io::Result<()> {
-        let previous_len = self.f.metadata().await?.len();
-        if let Err(error) = self.write_record(msg).await {
-            let cleanup = async {
-                self.f.set_len(previous_len).await?;
-                self.f.sync_all().await
-            }
-            .await;
-
-            if let Err(cleanup_error) = cleanup {
-                error!(%error, %cleanup_error, "WAL append and restoration failed");
-                std::process::abort();
-            }
-            return Err(error);
-        }
-        Ok(())
+        self.append_batch(std::slice::from_ref(msg)).await
     }
 
-    async fn write_record(&mut self, msg: &OpEnvelope) -> std::io::Result<()> {
-        let mut payload = Vec::with_capacity(msg.encoded_len());
-        msg.encode(&mut payload)?;
-        let len = payload.len() as u64;
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&payload);
-        let checksum = hasher.finalize();
-        self.f.write_all(&len.to_le_bytes()).await?;
-        self.f.write_all(&payload).await?;
+    pub async fn append_batch(&mut self, msgs: &[OpEnvelope]) -> std::io::Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let previous_len = self.len;
+        match self.write_records(msgs).await {
+            Ok(written) => {
+                self.len = previous_len + written as u64;
+                Ok(())
+            }
+            Err(error) => {
+                let cleanup = async {
+                    self.f.set_len(previous_len).await?;
+                    self.f.sync_data().await
+                }
+                .await;
+
+                if let Err(cleanup_error) = cleanup {
+                    error!(%error, %cleanup_error, "WAL append and restoration failed");
+                    std::process::abort();
+                }
+                self.len = previous_len;
+                Err(error)
+            }
+        }
+    }
+
+    async fn write_records(&mut self, msgs: &[OpEnvelope]) -> std::io::Result<usize> {
+        let total_size: usize = msgs.iter().map(|msg| 8 + msg.encoded_len() + 4).sum();
+        let mut buf = Vec::with_capacity(total_size);
+        for msg in msgs {
+            let encoded_len = msg.encoded_len();
+            let len = encoded_len as u64;
+            buf.extend_from_slice(&len.to_le_bytes());
+            let payload_start = buf.len();
+            msg.encode(&mut buf)?;
+            let payload = &buf[payload_start..];
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(payload);
+            let checksum = hasher.finalize();
+            buf.extend_from_slice(&checksum.to_le_bytes());
+            debug!(
+                "Encoded op for WAL: {:?}, length: {len:x}, checksum: {checksum:x}",
+                msg
+            );
+        }
+
         #[cfg(test)]
-        self.fail_append_at(AppendFailure::AfterPayload)?;
-        self.f.write_all(&checksum.to_le_bytes()).await?;
-        self.f.flush().await?;
+        if self.append_failure == Some(AppendFailure::AfterPayload) {
+            let partial = buf.len().saturating_sub(4);
+            self.f.write_all(&buf[..partial]).await?;
+            self.fail_append_at(AppendFailure::AfterPayload)?;
+        }
+
+        self.f.write_all(&buf).await?;
         #[cfg(test)]
         self.fail_append_at(AppendFailure::BeforeSync)?;
-        debug!(
-            "Wrote op to WAL: {:?}, length: {len:x}, checksum: {checksum:x}",
-            msg
-        );
-        self.f.sync_all().await
+        self.f.sync_data().await?;
+        Ok(buf.len())
     }
 
     #[cfg(test)]
@@ -103,11 +131,13 @@ impl Wal {
     {
         let mut offset = 0;
         self.f.seek(std::io::SeekFrom::Start(0)).await?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut self.f);
         let mut last_good = 0; // the last good offset
         let mut last_op_id = 0;
+        let mut payload = Vec::new();
         loop {
             let mut len_bytes = [0u8; 8];
-            if let Err(e) = self.f.read_exact(&mut len_bytes).await {
+            if let Err(e) = reader.read_exact(&mut len_bytes).await {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
@@ -120,8 +150,8 @@ impl Wal {
                 warn!("OpEnvelope length {len:x} is too large");
                 break;
             }
-            let mut payload = vec![0u8; len];
-            if let Err(e) = self.f.read_exact(&mut payload).await {
+            payload.resize(len, 0);
+            if let Err(e) = reader.read_exact(&mut payload).await {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
@@ -130,7 +160,7 @@ impl Wal {
             }
             offset += len;
             let mut checksum_bytes = [0u8; 4];
-            if let Err(e) = self.f.read_exact(&mut checksum_bytes).await {
+            if let Err(e) = reader.read_exact(&mut checksum_bytes).await {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
@@ -154,7 +184,7 @@ impl Wal {
                     "Failed to decode OpEnvelope at offset {offset:x}: {e}"
                 ))
             })?;
-            info!(
+            debug!(
                 "Read op from WAL: {:?}, length: {len:x}, checksum: {checksum:x}",
                 op
             );
@@ -162,7 +192,9 @@ impl Wal {
             last_good = offset;
             on_op(op);
         }
+        drop(reader);
         self.f.set_len(last_good as u64).await?;
+        self.len = last_good as u64;
         // make sure that write is immediately visible to other readers
         self.op_id.store(
             last_op_id.saturating_add(1),
