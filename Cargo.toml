@@ -64,6 +64,7 @@ sha2 = "0.11.0"
 smallvec = "1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tikv-jemallocator = "0.6"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = "0.7.19"
@@ -78,3 +79,7 @@ tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 turmoil = "0.7.2"
 uuid = { version = "1.26.1", features = ["v7", "v4", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

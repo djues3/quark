@@ -15,6 +15,10 @@ use tonic::transport::Server;
 use tower::ServiceBuilder;
 use tracing::info;
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = quark_coordinator::config::load_config();

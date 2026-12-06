@@ -31,6 +31,18 @@ impl Manager {
         block_id
     }
 
+    /// Seeds block metadata for blocks recovered from the namespace WAL so
+    /// reconnecting workers' block reports populate locations and sizes instead
+    /// of treating them as unrecognized orphans.
+    pub fn register_recovered_blocks(&self, block_ids: impl IntoIterator<Item = BlockId>) {
+        for block_id in block_ids {
+            self.blocks.entry(block_id).or_insert_with(|| BlockInfo {
+                locations: Vec::new(),
+                size: 0,
+            });
+        }
+    }
+
     pub fn handle_block_report(
         &self,
         worker_id: WorkerId,

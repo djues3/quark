@@ -32,6 +32,9 @@ tracing-subscriber = { workspace = true }
 turmoil = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }

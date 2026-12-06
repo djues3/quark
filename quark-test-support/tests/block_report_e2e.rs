@@ -163,3 +163,93 @@ async fn test_block_report_multiple_workers() {
         "Block should have 2 locations after reports from 2 workers"
     );
 }
+
+#[tokio::test]
+async fn test_coordinator_restart_recovers_blocks_from_wal_and_block_report() {
+    use bytes::Bytes;
+    use quark_client::{BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity};
+    use quark_test_support::spawn_worker_with_heartbeat;
+
+    init_tracing();
+
+    let temp_dir = TempDir::new().unwrap();
+    let worker_storage = temp_dir.path().join("worker_storage");
+
+    // 1. Boot coordinator + worker and upload a multi-block file.
+    let coordinator = spawn_coordinator(test_coordinator_config(temp_dir.path(), 1))
+        .await
+        .unwrap();
+    let _worker =
+        spawn_worker_with_heartbeat(&coordinator, &worker_storage, Duration::from_millis(200))
+            .await
+            .unwrap();
+
+    let payload = Bytes::from(
+        (0..20_000usize)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let mut writer = BlockWriter::new(
+        BlockWriterConfig::default()
+            .with_coordinator(coordinator.uri.clone())
+            .with_block_size(8 * 1024),
+        ClientIdentity::new_client(1),
+    )
+    .await
+    .unwrap();
+    writer
+        .upload_data(payload.clone(), "/persisted.bin")
+        .await
+        .unwrap();
+
+    // Also drop an unrecognized orphan block file on disk to ensure orphans are still GC'd.
+    let orphan_id = Uuid::now_v7();
+    let orphan_path = worker_storage.join(orphan_id.to_string());
+    std::fs::write(&orphan_path, b"orphan").unwrap();
+
+    // 2. Simulate coordinator restart from the same WAL and worker restart from the same storage dir.
+    coordinator.server.abort();
+    let restarted = spawn_coordinator(test_coordinator_config(temp_dir.path(), 1))
+        .await
+        .unwrap();
+    let _restarted_worker =
+        spawn_worker_with_heartbeat(&restarted, &worker_storage, Duration::from_millis(200))
+            .await
+            .unwrap();
+
+    // 3. Wait for the worker's startup block report to repopulate locations and sizes.
+    let mut reader = BlockReader::new(restarted.uri.clone(), ClientIdentity::new_client(2))
+        .await
+        .unwrap();
+    let mut recovered = false;
+    for _ in 0..25 {
+        let blocks = reader
+            .coordinator()
+            .clone()
+            .get_file_blocks("/persisted.bin")
+            .await
+            .unwrap();
+        if blocks.blocks.len() == 3
+            && blocks
+                .blocks
+                .iter()
+                .all(|b| b.size > 0 && !b.workers.is_empty())
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered,
+        "Restarted coordinator did not recover block locations and sizes from WAL + block report"
+    );
+
+    // 4. Verify data is intact and readable, and that the orphan block was removed.
+    let downloaded = reader.read_to_bytes("/persisted.bin").await.unwrap();
+    assert_eq!(downloaded, payload.as_ref());
+    assert!(
+        !orphan_path.exists(),
+        "Orphan block should still be deleted by block report after restart"
+    );
+}

@@ -239,6 +239,20 @@ impl FsManager {
     pub async fn exists(&self, path: impl AsRef<Path>) -> bool {
         self.stat(path).await.is_ok()
     }
+
+    pub async fn all_block_ids(&self) -> Vec<BlockId> {
+        let inner = self.inner.read().await;
+        inner
+            .fs
+            .namespace
+            .values()
+            .flat_map(|inode| match &inode.kind {
+                super::INodeKind::File { blocks } => blocks.as_slice(),
+                super::INodeKind::Directory { .. } => &[],
+            })
+            .copied()
+            .collect()
+    }
 }
 
 async fn replay_wal(wal: &mut Wal, fs: &mut FileSystem) -> Result<(), FileError> {

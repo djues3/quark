@@ -57,11 +57,14 @@ impl CoordinatorState {
         analysis.spawn_watchdog(std::time::Duration::from_secs(
             config.analysis_task_timeout_secs,
         ));
+        let fs = Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await);
+        let blocks = Arc::new(blocks::Manager::new());
+        blocks.register_recovered_blocks(fs.all_block_ids().await);
         Self {
-            fs: Arc::new(FsManager::new(FileSystem::default(), config.wal_path.clone()).await),
+            fs,
             leases: Arc::new(lease::LeaseManager::new(None)),
             cluster: Arc::new(cluster::Registry::new()),
-            blocks: Arc::new(blocks::Manager::new()),
+            blocks,
             analysis,
             config,
         }
