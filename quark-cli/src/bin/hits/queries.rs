@@ -14,10 +14,14 @@ pub fn parse_query(value: &str) -> Result<u8, String> {
     }
 }
 
-pub fn build(ctx: &QuarkContext, input: &str, id: u8) -> Result<Dataset> {
+pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Dataset> {
     let source = ctx.csv_with_options(
         input,
-        schema::schema(),
+        if pruned {
+            schema::pruned_schema()
+        } else {
+            schema::schema()
+        },
         CsvOptions {
             has_header: false,
             ..Default::default()

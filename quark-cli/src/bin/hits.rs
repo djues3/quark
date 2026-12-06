@@ -60,6 +60,9 @@ struct UploadArgs {
 struct AnalyzeArgs {
     #[arg(long)]
     input: String,
+    /// Read five-column CSV: EventDate, UserID, URL, ResolutionWidth, AdvEngineID
+    #[arg(long)]
+    pruned: bool,
     /// One-based query numbers in the supplied ClickBench list
     #[arg(long, value_delimiter = ',', default_value = "1,2,3,7,20,21,30", value_parser = hits::queries::parse_query)]
     queries: Vec<u8>,
@@ -223,7 +226,7 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
                     if warmup { "warmup" } else { "run" }
                 );
                 client.create_directory(&output).await?;
-                let dataset = hits::queries::build(&ctx, &options.input, query)?;
+                let dataset = hits::queries::build(&ctx, &options.input, query, options.pruned)?;
                 let start = Instant::now();
                 let job = dataset.save(&output, OutputFormat::JsonLines).await?;
                 println!(

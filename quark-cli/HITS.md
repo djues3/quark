@@ -70,6 +70,23 @@ null both fail the predicate. Date/timestamp fields remain non-nullable.
 FlashMinor2 is text, not the double type an automatic CSV sniffer may infer.
 Compare against the explicit DuckDB schema, not inferred column types.
 
+### Pruned input
+
+Use `analyze --pruned` for a **headerless, five-column CSV** containing, in order:
+`EventDate`, `UserID`, `URL`, `ResolutionWidth`, `AdvEngineID`. Types and
+nullability are identical to the corresponding fields in the full schema.
+Only the source schema changes; queries, timings, repetitions, and cleanup
+behave exactly as for the full input. Upload is schema-independent and needs
+no additional option.
+
+```sh
+cargo run --release -p quark-cli --bin hits -- upload --dataset /mnt/storage/clickbench/hits-pruned.csv --block-size-mib 32
+cargo run --release -p quark-cli --bin hits -- analyze --input /hits/<upload-id>/hits.csv --pruned --warmups 1 --repetitions 3
+```
+
+Do not use `--pruned` with the original 105-column file, or omit it when
+analyzing the five-column file.
+
 ## Measurements
 
 Each measured run prints `Measurement: <JSON>` and optionally writes that JSON

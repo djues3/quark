@@ -4,6 +4,19 @@
 //! are nullable here. These queries do not distinguish empty strings from nulls.
 use quark_client::prelude::*;
 
+/// Columns used by the supported queries, in their original relative order.
+/// Matches the headerless hits-pruned.csv export.
+pub fn pruned_schema() -> Schema {
+    Schema::new([
+        Field::new("EventDate", DataType::Utf8, false),
+        Field::new("UserID", DataType::Int64, false),
+        Field::new("URL", DataType::Utf8, true),
+        Field::new("ResolutionWidth", DataType::Int64, false),
+        Field::new("AdvEngineID", DataType::Int64, false),
+    ])
+    .expect("Pruned ClickBench field names are unique")
+}
+
 pub fn schema() -> Schema {
     use DataType::{Int64, Utf8};
     Schema::new([

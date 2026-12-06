@@ -48,6 +48,10 @@ fn fixture() -> String {
     assert_eq!(schema.fields[25].name, "FlashMinor2");
     assert_eq!(schema.fields[40].name, "AdvEngineID");
     assert_eq!(schema.fields[104].name, "CLID");
+    fixture_with_schema(schema)
+}
+
+fn fixture_with_schema(schema: quark_client::prelude::Schema) -> String {
     let mut csv = String::new();
     for row in 0..4 {
         let fields: Vec<String> = schema
@@ -78,6 +82,88 @@ fn fixture() -> String {
         csv.push('\n');
     }
     csv
+}
+
+#[tokio::test]
+async fn pruned_input_matches_full_input_for_every_query() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let full_schema = schema::schema();
+    let pruned_schema = schema::pruned_schema();
+    assert_eq!(
+        pruned_schema.fields,
+        [5, 9, 13, 20, 40].map(|index| full_schema.fields[index].clone())
+    );
+    let mut results = Vec::new();
+    for pruned in [false, true] {
+        let csv = if pruned {
+            fixture_with_schema(pruned_schema.clone())
+        } else {
+            fixture()
+        };
+        let dataset = temp.path().join(format!("hits-{pruned}.csv"));
+        std::fs::write(&dataset, csv).unwrap();
+        let uploaded = successful(
+            invoke(
+                &cluster,
+                &[
+                    "upload",
+                    "--dataset",
+                    dataset.to_str().unwrap(),
+                    "--rows",
+                    "3",
+                ],
+            )
+            .await,
+        );
+        let input = value_after(&uploaded, "Uploaded input: ");
+        let mut args = vec![
+            "analyze",
+            "--input",
+            input,
+            "--warmups",
+            "1",
+            "--repetitions",
+            "2",
+            "--cleanup",
+        ];
+        if pruned {
+            args.push("--pruned");
+        }
+        let analyzed = successful(invoke(&cluster, &args).await);
+        assert_eq!(
+            analyzed
+                .lines()
+                .filter(|line| line.starts_with("Warmup query "))
+                .count(),
+            7
+        );
+        let measurements: Vec<serde_json::Value> = analyzed
+            .lines()
+            .filter_map(|line| line.strip_prefix("Measurement: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(measurements.len(), 14);
+        results.push(
+            measurements
+                .iter()
+                .map(|m| (m["query"].clone(), m["run"].clone(), m["results"].clone()))
+                .collect::<Vec<_>>(),
+        );
+        let mut client = cluster
+            .connect(ClientIdentity::new_client(988))
+            .await
+            .unwrap();
+        client.stat(input).await.unwrap();
+        assert!(
+            client
+                .stat(value_after(&analyzed, "Analysis results: "))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 #[tokio::test]
