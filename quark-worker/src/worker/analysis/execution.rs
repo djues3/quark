@@ -1,5 +1,5 @@
 //! Task lifecycle; only CPU work holds a compute permit.
-use super::{artifacts, input, reporting, stream::SharedOutbound};
+use super::{artifacts, input, reporting, storage::SharedStorage, stream::SharedOutbound};
 use anyhow::{Context, ensure};
 use opendal::Operator;
 use quark_compute::task::{run_final, run_partial, run_scan};
@@ -11,22 +11,24 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info, info_span, instrument, warn};
 
-const BATCH_SIZE: usize = 2048;
+const BATCH_SIZE: usize = 8192;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     worker: u64,
     fs: Operator,
-    addr: String,
+    storage: SharedStorage,
     command: proto::ExecuteTaskCommand,
     outbound: SharedOutbound,
     permits: Arc<Semaphore>,
+    io_permits: Arc<Semaphore>,
     cancel: CancellationToken,
 ) {
     let task_span = task_span(worker, &command);
     async move {
         let started = Instant::now();
         reporting::started(&outbound, &command.task_id);
-        let result = execute_inner(worker, &fs, &addr, &command, &permits, &cancel).await;
+        let result = execute_inner(&fs, &storage, &command, &permits, &io_permits, &cancel).await;
         match result {
             Ok(output) if !cancel.is_cancelled() => {
                 info!(
@@ -78,11 +80,11 @@ fn task_span(worker: u64, command: &proto::ExecuteTaskCommand) -> Span {
 }
 
 async fn execute_inner(
-    worker: u64,
     fs: &Operator,
-    addr: &str,
+    storage: &SharedStorage,
     command: &proto::ExecuteTaskCommand,
     permits: &Arc<Semaphore>,
+    io_permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<artifacts::UploadedArtifacts> {
     let mut plan = decode_physical_task_plan(&command.execution_plan)?;
@@ -102,7 +104,7 @@ async fn execute_inner(
     info!("Analysis task started");
     let outputs = match &plan.kind {
         PhysicalTaskKind::FinalAggregate { inputs, .. } => {
-            let bytes = input::shuffle(addr, worker, inputs).await?;
+            let bytes = input::shuffle(storage, inputs, cancel).await?;
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || {
                 Ok(vec![run_final(&plan, bytes, BATCH_SIZE)?])
@@ -117,16 +119,11 @@ async fn execute_inner(
             outputs
         }
         PhysicalTaskKind::ScanWrite { .. } | PhysicalTaskKind::PartialAggregate { .. } => {
-            let source = input::scan(
-                fs,
-                addr,
-                worker,
-                &plan,
-                projection.as_ref(),
-                permits,
-                cancel,
-            )
-            .await?;
+            let _io_permit = tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
+                permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
+            };
+            let source = input::scan(fs, storage, &plan, projection.as_ref(), cancel).await?;
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::ScanWrite { .. } => {
@@ -148,7 +145,7 @@ async fn execute_inner(
         }
     };
     ensure!(!cancel.is_cancelled(), "Task cancelled before upload");
-    artifacts::upload(addr, worker, stage, outputs, cancel).await
+    artifacts::upload(storage, stage, outputs, cancel).await
 }
 
 #[instrument(name = "analysis_blocking", level = "debug", skip_all)]
@@ -415,13 +412,15 @@ mod tests {
                 partition_path: "/unused".into(),
                 trace_context: Default::default(),
             };
+            let shared_storage =
+                SharedStorage::new(cluster.nodes[0].id, cluster.coordinator_uri.clone());
             assert!(
                 execute_inner(
-                    cluster.nodes[0].id,
                     &cluster.nodes[0].operator,
-                    &cluster.coordinator_uri,
+                    &shared_storage,
                     &command,
                     &Arc::new(Semaphore::new(1)),
+                    &Arc::new(Semaphore::new(2)),
                     &CancellationToken::new()
                 )
                 .await

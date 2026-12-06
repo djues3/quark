@@ -53,6 +53,11 @@ impl WorkerDaemon for AnalysisDaemon {
     async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let outbound = stream::SharedOutbound::new();
         let (inbound_tx, mut inbound_rx) = mpsc::channel(64);
+        let shared_storage =
+            storage::SharedStorage::new(self.worker_id, self.coordinator_addr.clone());
+        let io_permits = Arc::new(Semaphore::new(
+            self.compute_permits.available_permits().saturating_add(2),
+        ));
         let writer = tokio::spawn(stream::run(
             self.worker_id,
             self.channel,
@@ -82,8 +87,16 @@ impl WorkerDaemon for AnalysisDaemon {
                             }
                             let cancel = shutdown.child_token();
                             tasks.insert(command.task_id.clone(), cancel.clone());
-                            tokio::spawn(execution::execute(self.worker_id, self.fs.clone(), self.coordinator_addr.clone(), command,
-                                outbound.clone(), self.compute_permits.clone(), cancel));
+                            tokio::spawn(execution::execute(
+                                self.worker_id,
+                                self.fs.clone(),
+                                shared_storage.clone(),
+                                command,
+                                outbound.clone(),
+                                self.compute_permits.clone(),
+                                io_permits.clone(),
+                                cancel,
+                            ));
                         }
                         Some(proto::coordinator_to_worker::Message::TaskCancelled(command)) => {
                             info!(worker_id = self.worker_id, task_id = %command.task_id,
