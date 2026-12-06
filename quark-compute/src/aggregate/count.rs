@@ -97,15 +97,23 @@ impl Accumulator for CountAccumulator {
 
         match nulls {
             Some(nulls) => {
-                for (row, &group) in group_indices.iter().enumerate() {
-                    if nulls.is_valid(row) {
-                        self.state.counts[group] += 1;
+                if total_groups == 1 {
+                    self.state.counts[0] += (group_indices.len() - nulls.null_count()) as i64;
+                } else {
+                    for (row, &group) in group_indices.iter().enumerate() {
+                        if nulls.is_valid(row) {
+                            self.state.counts[group] += 1;
+                        }
                     }
                 }
             }
             None => {
-                for &group in group_indices {
-                    self.state.counts[group] += 1;
+                if total_groups == 1 {
+                    self.state.counts[0] += group_indices.len() as i64;
+                } else {
+                    for &group in group_indices {
+                        self.state.counts[group] += 1;
+                    }
                 }
             }
         }

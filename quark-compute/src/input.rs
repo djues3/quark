@@ -19,7 +19,7 @@ fn newline_records(input: &Partition) -> std::result::Result<Range<usize>, Exten
     {
         nominal.start
     } else {
-        match input.data[nominal].iter().position(|&byte| byte == b'\n') {
+        match memchr::memchr(b'\n', &input.data[nominal]) {
             Some(relative) => nominal.start + relative + 1,
             None => {
                 return Ok(Range {
@@ -35,10 +35,7 @@ fn newline_records(input: &Partition) -> std::result::Result<Range<usize>, Exten
     let end = if input.data[nominal.end - 1] == b'\n' {
         nominal.end
     } else {
-        match input.data[nominal.end..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-        {
+        match memchr::memchr(b'\n', &input.data[nominal.end..]) {
             Some(relative) => nominal.end + relative + 1,
             None if input.start + input.data.len() as u64 == input.file_size => input.data.len(),
             None => return Err(ExtensionDirection::Suffix),
@@ -117,6 +114,10 @@ impl Partition {
 
     pub fn data(&self) -> &Bytes {
         &self.data
+    }
+
+    pub fn into_data(self) -> Bytes {
+        self.data
     }
 
     pub fn start(&self) -> u64 {

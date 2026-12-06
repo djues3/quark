@@ -2,10 +2,11 @@
 
 use std::ops::Range;
 
+use ahash::RandomState;
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use arrow_row::{OwnedRow, RowConverter, SortField};
-use indexmap::IndexSet;
+use hashbrown::HashTable;
 
 use crate::Result;
 use crate::error::ComputeError;
@@ -19,7 +20,9 @@ enum GroupTableKind {
     Keyed {
         types: Vec<DataType>,
         converter: RowConverter,
-        keys: IndexSet<OwnedRow>,
+        hasher: RandomState,
+        table: HashTable<usize>,
+        keys: Vec<OwnedRow>,
     },
 }
 
@@ -33,7 +36,9 @@ impl GroupTable {
             GroupTableKind::Keyed {
                 types,
                 converter: RowConverter::new(fields)?,
-                keys: IndexSet::new(),
+                hasher: RandomState::new(),
+                table: HashTable::new(),
+                keys: Vec::new(),
             }
         };
         Ok(Self { kind })
@@ -65,6 +70,8 @@ impl GroupTable {
             GroupTableKind::Keyed {
                 types,
                 converter,
+                hasher,
+                table,
                 keys,
             } => {
                 // Check before Arrow conversion or mutating the table.
@@ -87,7 +94,19 @@ impl GroupTable {
                 let rows = converter.convert_columns(columns)?;
                 let mut group_indices = Vec::with_capacity(num_rows);
                 for row in rows.iter() {
-                    let (index, _) = keys.insert_full(row.owned());
+                    let row_bytes = row.as_ref();
+                    let hash = hasher.hash_one(row_bytes);
+                    let index = match table.find(hash, |&idx| keys[idx].as_ref() == row_bytes) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = keys.len();
+                            keys.push(row.owned());
+                            table.insert_unique(hash, idx, |&existing| {
+                                hasher.hash_one(keys[existing].as_ref())
+                            });
+                            idx
+                        }
+                    };
                     group_indices.push(index);
                 }
                 Ok(group_indices)
@@ -108,10 +127,7 @@ impl GroupTable {
             GroupTableKind::Global => Ok(vec![]),
             GroupTableKind::Keyed {
                 converter, keys, ..
-            } => {
-                Ok(converter
-                    .convert_rows(groups.map(|index| keys.get_index(index).unwrap().row()))?)
-            }
+            } => Ok(converter.convert_rows(groups.map(|index| keys[index].row()))?),
         }
     }
 }

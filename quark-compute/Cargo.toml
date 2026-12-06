@@ -4,16 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ahash = { workspace = true }
 arrow = { workspace = true }
 arrow-row = "60"
 arrow-select = { workspace = true }
 bytes = { workspace = true }
 csv = { workspace = true }
-indexmap = "2"
+hashbrown = { workspace = true }
+memchr = { workspace = true }
 quark-plan = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+simdutf8 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

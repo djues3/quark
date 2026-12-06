@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{AsArray, RecordBatch};
+use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::DataType;
 
 use crate::Result;
@@ -68,10 +68,13 @@ pub struct FilterIter {
 }
 
 impl FilterIter {
-    fn filter_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+    fn filter_batch(&self, batch: RecordBatch) -> Result<Option<RecordBatch>> {
+        if batch.num_rows() == 0 {
+            return Ok(None);
+        }
         let array = self
             .predicate
-            .evaluate(batch)?
+            .evaluate(&batch)?
             .try_into_array(batch.num_rows())?;
 
         if array.len() != batch.num_rows() {
@@ -89,9 +92,17 @@ impl FilterIter {
             ))
         })?;
 
-        Ok(arrow_select::filter::filter_record_batch(
-            batch, bool_array,
-        )?)
+        let matched = bool_array.true_count();
+        if matched == 0 {
+            return Ok(None);
+        }
+        if matched == batch.num_rows() && bool_array.null_count() == 0 {
+            return Ok(Some(batch));
+        }
+
+        Ok(Some(arrow_select::filter::filter_record_batch(
+            &batch, bool_array,
+        )?))
     }
 }
 
@@ -99,10 +110,15 @@ impl Iterator for FilterIter {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.input.next()? {
-            // TODO: coalesce batches
-            Ok(batch) => Some(self.filter_batch(&batch)),
-            Err(err) => Some(Err(err)),
+        loop {
+            match self.input.next()? {
+                Ok(batch) => match self.filter_batch(batch) {
+                    Ok(Some(filtered)) => return Some(Ok(filtered)),
+                    Ok(None) => continue,
+                    Err(err) => return Some(Err(err)),
+                },
+                Err(err) => return Some(Err(err)),
+            }
         }
     }
 }

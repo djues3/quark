@@ -312,32 +312,43 @@ impl Iterator for JsonIter {
 /// Reject malformed quoting and embedded CR/LF before Arrow's permissive CSV
 /// parser can merge physical lines or accept an unterminated quoted field.
 fn validate_csv(bytes: &[u8], delimiter: u8) -> Result<()> {
-    std::str::from_utf8(bytes).map_err(|error| invalid(format!("CSV is not UTF-8: {error}")))?;
-    #[derive(Clone, Copy)]
-    enum State {
-        Start,
-        Bare,
-        Quoted,
-        Closed,
+    if let Err(error) = simdutf8::basic::from_utf8(bytes) {
+        return Err(invalid(format!("CSV is not UTF-8: {error}")));
     }
-    let mut state = State::Start;
-    for &byte in bytes {
-        state = match (state, byte) {
-            (State::Quoted, b'\n' | b'\r') => {
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'"', &bytes[pos..]) {
+        let quote = pos + rel;
+        if quote > 0 {
+            let prev = bytes[quote - 1];
+            if prev != delimiter && prev != b'\n' && prev != b'\r' {
+                return Err(invalid("Invalid CSV quoting"));
+            }
+        }
+        let mut cur = quote + 1;
+        loop {
+            let Some(rel_inner) = memchr::memchr3(b'"', b'\n', b'\r', &bytes[cur..]) else {
+                return Err(invalid("Unterminated CSV quoted field"));
+            };
+            let hit = cur + rel_inner;
+            let byte = bytes[hit];
+            if byte == b'\n' || byte == b'\r' {
                 return Err(invalid("CSV embedded newlines are not supported"));
             }
-            (State::Quoted, b'"') => State::Closed,
-            (State::Quoted, _) => State::Quoted,
-            (State::Closed, b'"') => State::Quoted,
-            (_, b'\n' | b'\r') => State::Start,
-            (_, byte) if byte == delimiter => State::Start,
-            (State::Start, b'"') => State::Quoted,
-            (State::Bare, b'"') | (State::Closed, _) => return Err(invalid("Invalid CSV quoting")),
-            (_, _) => State::Bare,
-        };
-    }
-    if matches!(state, State::Quoted) {
-        return Err(invalid("Unterminated CSV quoted field"));
+            let next = hit + 1;
+            if next == bytes.len() {
+                return Ok(());
+            }
+            let after = bytes[next];
+            if after == b'"' {
+                cur = next + 1;
+                continue;
+            }
+            if after == delimiter || after == b'\n' || after == b'\r' {
+                pos = next + 1;
+                break;
+            }
+            return Err(invalid("Invalid CSV quoting"));
+        }
     }
     Ok(())
 }

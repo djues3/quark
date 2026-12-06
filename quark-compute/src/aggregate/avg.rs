@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use arrow::{
     array::{
-        ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Float64Array, PrimitiveArray,
-        UInt64Array,
+        Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Float64Array,
+        PrimitiveArray, UInt64Array,
     },
     datatypes::UInt64Type,
 };
@@ -88,10 +88,31 @@ where
 
         self.resize(total_groups)?;
 
-        for (value, &group) in array.iter().zip(group_indices) {
-            if let Some(v) = value {
-                self.sums[group] = self.sums[group].add_checked(v)?;
-                self.counts[group] = self.counts[group].add_checked(1)?;
+        if array.is_empty() {
+            return Ok(());
+        }
+
+        if array.null_count() == 0 {
+            let vals = array.values();
+            if total_groups == 1 {
+                let mut acc = self.sums[0];
+                for &v in vals {
+                    acc = acc.add_checked(v)?;
+                }
+                self.counts[0] = self.counts[0].add_checked(vals.len() as u64)?;
+                self.sums[0] = acc;
+            } else {
+                for (&v, &group) in vals.iter().zip(group_indices) {
+                    self.sums[group] = self.sums[group].add_checked(v)?;
+                    self.counts[group] = self.counts[group].add_checked(1)?;
+                }
+            }
+        } else {
+            for (value, &group) in array.iter().zip(group_indices) {
+                if let Some(v) = value {
+                    self.sums[group] = self.sums[group].add_checked(v)?;
+                    self.counts[group] = self.counts[group].add_checked(1)?;
+                }
             }
         }
 
