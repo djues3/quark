@@ -22,7 +22,10 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = quark_coordinator::config::load_config();
-    let _guard = quark_core::tracing::init_tracing_subscriber("quark-coordinator");
+    let _guard = quark_core::tracing::init_tracing_subscriber(
+        "quark-coordinator",
+        config.trace_sample_ratio,
+    );
 
     let addr = config.listen_addr.parse()?;
 

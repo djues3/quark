@@ -17,6 +17,8 @@ pub struct WorkerConfig {
     pub gc_threshold_secs: Duration,
     pub gc_interval_secs: Duration,
     pub compute_threads: usize,
+    /// Root span trace sampling probability in `0.0..=1.0`.
+    pub trace_sample_ratio: f64,
 }
 
 /// The default bound on concurrent CPU-bound compute hops per worker: one per
@@ -37,6 +39,7 @@ impl Default for WorkerConfig {
             gc_threshold_secs: Duration::from_hours(24),
             gc_interval_secs: Duration::from_hours(1),
             compute_threads: default_compute_threads(),
+            trace_sample_ratio: 1.0,
         }
     }
 }
@@ -77,16 +80,27 @@ pub struct CliArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_threads: Option<usize>,
+
+    /// Root span trace sampling probability in `0.0..=1.0`
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_sample_ratio: Option<f64>,
 }
 
 #[must_use]
 pub fn load_config() -> WorkerConfig {
     let args = CliArgs::parse();
 
-    Figment::from(Serialized::defaults(WorkerConfig::default()))
+    let config: WorkerConfig = Figment::from(Serialized::defaults(WorkerConfig::default()))
         .merge(Toml::file(args.config.as_deref().unwrap_or("worker.toml")))
         .merge(Env::prefixed("QUARK_WORKER_"))
         .merge(Serialized::globals(&args))
         .extract()
-        .expect("Failed to load worker configuration")
+        .expect("Failed to load worker configuration");
+    assert!(
+        config.trace_sample_ratio.is_finite() && (0.0..=1.0).contains(&config.trace_sample_ratio),
+        "trace_sample_ratio must be a finite number in 0.0..=1.0, got {}",
+        config.trace_sample_ratio
+    );
+    config
 }

@@ -19,6 +19,8 @@ pub struct CoordinatorConfig {
     /// coordinator fails it (and the job) when its assigned worker has no live
     /// stream. Guards against tasks whose terminal report can never arrive.
     pub analysis_task_timeout_secs: u64,
+    /// Root span trace sampling probability in `0.0..=1.0`.
+    pub trace_sample_ratio: f64,
 }
 
 impl CoordinatorConfig {
@@ -47,6 +49,7 @@ impl Default for CoordinatorConfig {
             safe_mode_threshold: 0.9,
             wal_path: None,
             analysis_task_timeout_secs: 60,
+            trace_sample_ratio: 1.0,
         }
     }
 }
@@ -72,18 +75,30 @@ pub struct CliArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wal_path: Option<String>,
+
+    /// Root span trace sampling probability in `0.0..=1.0`
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_sample_ratio: Option<f64>,
 }
 
 #[must_use]
 pub fn load_config() -> CoordinatorConfig {
     let args = CliArgs::parse();
 
-    Figment::from(Serialized::defaults(CoordinatorConfig::default()))
-        .merge(Toml::file(
-            args.config.as_deref().unwrap_or("coordinator.toml"),
-        ))
-        .merge(Env::prefixed("QUARK_COORD_"))
-        .merge(Serialized::globals(&args))
-        .extract()
-        .expect("Failed to load coordinator configuration")
+    let config: CoordinatorConfig =
+        Figment::from(Serialized::defaults(CoordinatorConfig::default()))
+            .merge(Toml::file(
+                args.config.as_deref().unwrap_or("coordinator.toml"),
+            ))
+            .merge(Env::prefixed("QUARK_COORD_"))
+            .merge(Serialized::globals(&args))
+            .extract()
+            .expect("Failed to load coordinator configuration");
+    assert!(
+        config.trace_sample_ratio.is_finite() && (0.0..=1.0).contains(&config.trace_sample_ratio),
+        "trace_sample_ratio must be a finite number in 0.0..=1.0, got {}",
+        config.trace_sample_ratio
+    );
+    config
 }

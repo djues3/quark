@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
         config.log_name.clone()
     };
 
-    let _guard = quark_core::tracing::init_tracing_subscriber(&log_name);
+    let _guard = quark_core::tracing::init_tracing_subscriber(&log_name, config.trace_sample_ratio);
 
     let operator = setup_storage(&config, &hostname).await?;
 
