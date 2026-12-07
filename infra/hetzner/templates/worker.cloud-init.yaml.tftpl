@@ -1,0 +1,57 @@
+#cloud-config
+package_update: true
+packages:
+  - rsync
+  - curl
+  - jq
+  - zstd
+  - gzip
+  - ca-certificates
+
+write_files:
+  - path: /etc/quark/worker.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      RUST_LOG=${rust_log}%{ if otlp_endpoint != "" }
+      OTEL_EXPORTER_OTLP_ENDPOINT=${otlp_endpoint}%{ endif }
+
+  - path: /etc/systemd/system/quark-worker.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Quark Worker ${worker_index}
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/opt/quark/bin/quark-worker
+
+      [Service]
+      Type=simple
+      User=quark
+      Group=quark
+      EnvironmentFile=/etc/quark/worker.env
+      ExecStart=/opt/quark/bin/quark-worker \
+        --listen-addr ${worker_private_ip}:50051 \
+        --advertise-addr http://${worker_private_ip}:50051 \
+        --coordinator-addr http://${coordinator_private_ip}:50000 \
+        --data-dir /var/lib/quark/blocks \
+        --log-name quark-worker-${worker_index} \
+        --trace-sample-ratio ${trace_sample_ratio}%{ if compute_threads > 0 } --compute-threads ${compute_threads}%{ endif }
+      Restart=on-failure
+      RestartSec=2
+      StartLimitIntervalSec=0
+      LimitNOFILE=65536
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [bash, -c, "swapoff -a || true"]
+  - [bash, -c, "sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab"]
+  - [bash, -c, "id -u quark >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin quark"]
+  - [mkdir, -p, /opt/quark/bin, /etc/quark, /var/lib/quark/blocks]
+  - [chown, -R, "quark:quark", /var/lib/quark]
+  - [systemctl, daemon-reload]

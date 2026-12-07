@@ -1,0 +1,25 @@
+#cloud-config
+package_update: true
+packages:
+  - rsync
+  - curl
+  - jq
+  - zstd
+  - gzip
+  - ca-certificates
+
+write_files:
+  - path: /etc/profile.d/quark.sh
+    owner: root:root
+    permissions: "0644"
+    content: |
+      export QUARK_COORDINATOR="http://${coordinator_private_ip}:50000"
+      case ":$PATH:" in
+        *:/opt/quark/bin:*) ;;
+        *) export PATH="/opt/quark/bin:$PATH" ;;
+      esac
+
+runcmd:
+  - [bash, -c, "swapoff -a || true"]
+  - [bash, -c, "sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab"]
+  - [mkdir, -p, /opt/quark/bin, /etc/quark, /var/lib/quark/datasets]

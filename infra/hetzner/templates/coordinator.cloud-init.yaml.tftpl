@@ -1,0 +1,55 @@
+#cloud-config
+package_update: true
+packages:
+  - rsync
+  - curl
+  - jq
+  - zstd
+  - gzip
+  - ca-certificates
+
+write_files:
+  - path: /etc/quark/coordinator.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      RUST_LOG=${rust_log}%{ if otlp_endpoint != "" }
+      OTEL_EXPORTER_OTLP_ENDPOINT=${otlp_endpoint}%{ endif }
+
+  - path: /etc/systemd/system/quark-coordinator.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Quark Coordinator
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/opt/quark/bin/quark-coordinator
+
+      [Service]
+      Type=simple
+      User=quark
+      Group=quark
+      EnvironmentFile=/etc/quark/coordinator.env
+      ExecStart=/opt/quark/bin/quark-coordinator \
+        --listen-addr ${coordinator_private_ip}:50000 \
+        --default-replication-factor ${default_replication_factor} \
+        --wal-path /var/lib/quark/wal \
+        --trace-sample-ratio ${trace_sample_ratio}
+      Restart=on-failure
+      RestartSec=2
+      StartLimitIntervalSec=0
+      LimitNOFILE=65536
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [bash, -c, "swapoff -a || true"]
+  - [bash, -c, "sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab"]
+  - [bash, -c, "id -u quark >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin quark"]
+  - [mkdir, -p, /opt/quark/bin, /etc/quark, /var/lib/quark/wal]
+  - [chown, -R, "quark:quark", /var/lib/quark]
+  - [systemctl, daemon-reload]

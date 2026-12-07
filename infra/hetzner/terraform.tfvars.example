@@ -1,0 +1,43 @@
+# Copy this file to terraform.tfvars and adjust for your Hetzner Cloud project.
+# Provide HCLOUD_TOKEN via environment variable:
+#   export HCLOUD_TOKEN="..."
+
+# Location and private network (10.42.0.0/16 avoids colliding with existing 10.0.0.0/16 networks)
+location     = "hel1"
+network_zone = "eu-central"
+network_cidr = "10.42.0.0/16"
+subnet_cidr  = "10.42.1.0/24"
+
+# Existing SSH key name(s) in Hetzner Cloud (Console -> Security -> SSH Keys)
+ssh_key_names = ["my-hetzner-ssh-key"]
+
+# Or upload a local public key instead of (or in addition to) ssh_key_names:
+# ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+
+# Strongly recommended: restrict SSH to your public IP(s)
+# ssh_allowed_cidrs = ["203.0.113.42/32"]
+
+# 6-node cluster sizing (1 coordinator + 4 workers + 1 client/loader)
+coordinator_type = "cpx22"
+worker_count     = 4
+worker_type      = "cpx32" # Shared vCPU; switch to "ccx23" for dedicated vCPU benchmarks
+client_type      = "cpx32"
+
+# Optional: attach an existing Hetzner server running Jaeger to Quark's private network
+# at 10.42.1.50 (auto-sets OTEL_EXPORTER_OTLP_ENDPOINT=http://10.42.1.50:4317).
+# `terraform destroy` only detaches this network link; the Jaeger server is not destroyed.
+# jaeger_server_name = "jaeger"
+
+# Optional: override OTLP endpoint explicitly instead of deriving from jaeger_server_name
+# otlp_endpoint = "http://10.42.1.50:4317"
+
+# Root span trace sampling ratio in [0.0, 1.0]:
+#   1.0  -> sample all root traces (good for debugging / Jaeger inspection)
+#   0.05 -> 5% head-based sampling (low overhead with visibility)
+#   0.0  -> disable trace sampling (cleanest numbers for throughput benchmarks)
+trace_sample_ratio = 0.05
+
+# Coordinator / worker runtime tuning
+default_replication_factor = 3
+rust_log                   = "info"
+# worker_compute_threads   = 0 # 0 = Quark default (1 thread per available core)
