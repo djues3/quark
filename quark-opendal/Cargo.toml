@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bytes = { workspace = true }
 opendal-core = { version = "0.59" }
 quark-client = { workspace = true }
 quark-core = { workspace = true }
@@ -11,6 +12,8 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 quark-test-support = { workspace = true }

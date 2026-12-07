@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub struct QuarkConfig {
     pub coordinator_url: String,
     pub root: String,
+    pub block_size: Option<usize>,
+    pub chunk_size: Option<usize>,
+    pub replication_factor: Option<u32>,
 }
 
 impl opendal_core::Configurator for QuarkConfig {

@@ -56,12 +56,14 @@ pub(crate) fn inode_to_metadata(inode: &proto::INode) -> Metadata {
             );
         }
         Some(proto::i_node::Info::DirectoryInfo(info)) => {
-            metadata_builder.last_modified(
+            metadata_builder.set_dir().last_modified(
                 Timestamp::from_millisecond(info.modified_at_ms as i64).unwrap_or_default(),
             );
         }
         None => {
-            todo!("")
+            if inode.is_directory {
+                metadata_builder.set_dir();
+            }
         }
     }
     metadata_builder.build()

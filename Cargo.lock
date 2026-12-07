@@ -2372,6 +2372,7 @@ dependencies = [
 name = "quark-opendal"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "opendal-core",
  "quark-client",
  "quark-core",
@@ -2381,6 +2382,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

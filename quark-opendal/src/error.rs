@@ -21,6 +21,7 @@ impl From<QuarkError> for opendal_core::Error {
         use tonic::Code;
 
         let kind = match &error {
+            QuarkError::OpendalError(err) => err.kind(),
             QuarkError::QuarkClientError(ClientError::NotFound(_)) => ErrorKind::NotFound,
             QuarkError::QuarkClientError(ClientError::Rpc(status)) => match status.code() {
                 Code::NotFound => ErrorKind::NotFound,
