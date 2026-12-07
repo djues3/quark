@@ -122,6 +122,7 @@ mod tests {
                 .unwrap(),
                 group_exprs: vec![],
                 aggr_exprs: vec![crate::avg(crate::col("x")).alias("avg")],
+                having: None,
                 inputs: vec![],
                 sink: Sink::Save {
                     path: "unused".into(),
@@ -262,6 +263,7 @@ mod tests {
                 aggregate_input_schema: line_schema(),
                 group_exprs: vec![col("line")],
                 aggr_exprs: vec![crate::count().alias("count")],
+                having: Some(col("count").gt(lit(10_i64))),
                 order_by: vec![crate::desc(col("count"))],
                 limit: 15,
                 inputs: vec![],
@@ -272,6 +274,7 @@ mod tests {
                 order_by: vec![crate::desc(col("line"))],
                 limit: 10,
                 offset: 5,
+                project: Some(vec![col("line")]),
                 inputs: vec![],
                 sink: Sink::Save {
                     path: "/out".into(),

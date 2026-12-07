@@ -1,11 +1,16 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::{
-    array::{Array, ArrayRef, AsArray, RecordBatch, TimestampMicrosecondArray},
+    array::{
+        Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, StringBuilder,
+        TimestampMicrosecondArray,
+    },
     compute::kernels::temporal::{self, DatePart as ArrowDatePart},
     datatypes::{DataType, Int64Type, TimestampMicrosecondType},
 };
 use quark_plan::{DatePartUnit, ScalarFunction};
+use regex::Regex;
 
 use crate::{
     Result,
@@ -20,15 +25,47 @@ const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
 const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
 const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub struct ScalarFunc {
     func: ScalarFunction,
     args: Vec<Arc<PhysicalExpr>>,
+    /// Precompiled regex & normalized replacement when `RegexpReplace` has constant pattern/replacement.
+    compiled_regex: Option<(Regex, Option<String>)>,
+}
+
+impl PartialEq for ScalarFunc {
+    fn eq(&self, other: &Self) -> bool {
+        self.func == other.func && self.args == other.args
+    }
 }
 
 impl ScalarFunc {
     pub fn new(func: ScalarFunction, args: Vec<Arc<PhysicalExpr>>) -> Self {
-        Self { func, args }
+        let compiled_regex = if func == ScalarFunction::RegexpReplace && args.len() == 3 {
+            match args[1].as_ref() {
+                PhysicalExpr::Literal(lit) => match lit.value() {
+                    ScalarValue::Utf8(Some(pattern)) => Regex::new(pattern).ok().map(|re| {
+                        let repl = match args[2].as_ref() {
+                            PhysicalExpr::Literal(rlit) => match rlit.value() {
+                                ScalarValue::Utf8(Some(r)) => Some(normalize_replacement(r)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        (re, repl)
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Self {
+            func,
+            args,
+            compiled_regex,
+        }
     }
 
     pub fn func(&self) -> ScalarFunction {
@@ -59,6 +96,10 @@ impl PhysicalExpression for ScalarFunc {
             (ScalarFunction::DateTrunc(_), [dt]) if *dt == TIMESTAMP_DATA_TYPE => {
                 Ok(TIMESTAMP_DATA_TYPE)
             }
+            (ScalarFunction::OctetLength, [DataType::Utf8]) => Ok(DataType::Int64),
+            (ScalarFunction::RegexpReplace, [DataType::Utf8, DataType::Utf8, DataType::Utf8]) => {
+                Ok(DataType::Utf8)
+            }
             _ => Err(ComputeError::PlanError(format!(
                 "Invalid arguments for scalar function {:?}: {:?}",
                 self.func, arg_types
@@ -77,6 +118,10 @@ impl PhysicalExpression for ScalarFunc {
             (ScalarFunction::ToTimestampSeconds, [arg]) => eval_to_timestamp_seconds(arg),
             (ScalarFunction::DatePart(unit), [arg]) => eval_date_part(unit, arg),
             (ScalarFunction::DateTrunc(unit), [arg]) => eval_date_trunc(unit, arg),
+            (ScalarFunction::OctetLength, [arg]) => eval_octet_length(arg),
+            (ScalarFunction::RegexpReplace, [input, pattern, replacement]) => {
+                eval_regexp_replace(input, pattern, replacement, self.compiled_regex.as_ref())
+            }
             _ => Err(ComputeError::PlanError(format!(
                 "Invalid argument count for scalar function {:?}: {}",
                 self.func,
@@ -225,6 +270,170 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146_097 + doe as i64 - 719_468
+}
+
+fn eval_octet_length(arg: &ColumnarValue) -> Result<ColumnarValue> {
+    match arg {
+        ColumnarValue::Scalar(scalar) => match scalar {
+            ScalarValue::Utf8(Some(s)) => Ok(ScalarValue::Int64(Some(s.len() as i64)).into()),
+            ScalarValue::Utf8(None) | ScalarValue::Null => Ok(ScalarValue::Int64(None).into()),
+            other => Err(ComputeError::UnsupportedDataType(other.data_type())),
+        },
+        ColumnarValue::Array(array) => {
+            if *array.data_type() != DataType::Utf8 {
+                return Err(ComputeError::UnsupportedDataType(array.data_type().clone()));
+            }
+            let strings = array.as_string::<i32>();
+            let offsets = strings.value_offsets();
+            let mut values = Vec::with_capacity(strings.len());
+            for window in offsets.windows(2) {
+                values.push(i64::from(window[1] - window[0]));
+            }
+            let out = Int64Array::new(values.into(), strings.nulls().cloned());
+            Ok(ColumnarValue::Array(Arc::new(out)))
+        }
+    }
+}
+
+/// Converts SQL/PostgreSQL-style `\1`..`\9` capture references to Rust `regex` `${1}`..`${9}`.
+fn normalize_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some(d) if d.is_ascii_digit() => {
+                    chars.next();
+                    out.push_str("${");
+                    out.push(d);
+                    out.push('}');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn eval_regexp_replace(
+    input: &ColumnarValue,
+    pattern: &ColumnarValue,
+    replacement: &ColumnarValue,
+    compiled: Option<&(Regex, Option<String>)>,
+) -> Result<ColumnarValue> {
+    // Fast path: scalar pattern and scalar replacement (including precompiled regex).
+    if let (ColumnarValue::Scalar(pat_scalar), ColumnarValue::Scalar(rep_scalar)) =
+        (pattern, replacement)
+    {
+        let (pat_str, rep_str) = match (pat_scalar, rep_scalar) {
+            (ScalarValue::Utf8(Some(p)), ScalarValue::Utf8(Some(r))) => (p.as_str(), r.as_str()),
+            (
+                ScalarValue::Utf8(None) | ScalarValue::Null,
+                ScalarValue::Utf8(_) | ScalarValue::Null,
+            )
+            | (ScalarValue::Utf8(Some(_)), ScalarValue::Utf8(None) | ScalarValue::Null) => {
+                return match input {
+                    ColumnarValue::Scalar(_) => Ok(ScalarValue::Utf8(None).into()),
+                    ColumnarValue::Array(arr) => {
+                        Ok(ScalarValue::Utf8(None).to_array_of_size(arr.len())?.into())
+                    }
+                };
+            }
+            _ => return Err(ComputeError::WrongDataType("Utf8")),
+        };
+
+        let owned_regex;
+        let regex = match compiled {
+            Some((re, _)) => re,
+            None => {
+                owned_regex = Regex::new(pat_str)
+                    .map_err(|err| ComputeError::PlanError(format!("Invalid regex: {err}")))?;
+                &owned_regex
+            }
+        };
+        let owned_repl;
+        let repl: &str = match compiled.and_then(|(_, r)| r.as_deref()) {
+            Some(r) => r,
+            None => {
+                owned_repl = normalize_replacement(rep_str);
+                &owned_repl
+            }
+        };
+
+        return match input {
+            ColumnarValue::Scalar(scalar) => match scalar {
+                ScalarValue::Utf8(Some(s)) => {
+                    let replaced = regex.replace(s, repl);
+                    Ok(ScalarValue::Utf8(Some(replaced.into_owned())).into())
+                }
+                ScalarValue::Utf8(None) | ScalarValue::Null => Ok(ScalarValue::Utf8(None).into()),
+                other => Err(ComputeError::UnsupportedDataType(other.data_type())),
+            },
+            ColumnarValue::Array(array) => {
+                if *array.data_type() != DataType::Utf8 {
+                    return Err(ComputeError::UnsupportedDataType(array.data_type().clone()));
+                }
+                let strings = array.as_string::<i32>();
+                let mut builder =
+                    StringBuilder::with_capacity(strings.len(), strings.value_data().len());
+                for i in 0..strings.len() {
+                    if strings.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let s = strings.value(i);
+                        match regex.replace(s, repl) {
+                            Cow::Borrowed(v) => builder.append_value(v),
+                            Cow::Owned(v) => builder.append_value(&v),
+                        }
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+            }
+        };
+    }
+
+    // General row-by-row path when pattern or replacement is an array.
+    let num_rows = match (input, pattern, replacement) {
+        (ColumnarValue::Array(a), _, _)
+        | (_, ColumnarValue::Array(a), _)
+        | (_, _, ColumnarValue::Array(a)) => a.len(),
+        _ => unreachable!("handled by scalar fast path"),
+    };
+    let in_arr = input.clone().try_into_array(num_rows)?;
+    let pat_arr = pattern.clone().try_into_array(num_rows)?;
+    let rep_arr = replacement.clone().try_into_array(num_rows)?;
+    let in_str = in_arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or(ComputeError::WrongDataType("Utf8"))?;
+    let pat_str = pat_arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or(ComputeError::WrongDataType("Utf8"))?;
+    let rep_str = rep_arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or(ComputeError::WrongDataType("Utf8"))?;
+
+    let mut builder = StringBuilder::with_capacity(num_rows, in_str.value_data().len());
+    for i in 0..num_rows {
+        if in_str.is_null(i) || pat_str.is_null(i) || rep_str.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let re = Regex::new(pat_str.value(i))
+            .map_err(|err| ComputeError::PlanError(format!("Invalid regex: {err}")))?;
+        let repl = normalize_replacement(rep_str.value(i));
+        let replaced = re.replace(in_str.value(i), repl.as_str());
+        builder.append_value(replaced.as_ref());
+    }
+    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
 }
 
 #[cfg(test)]
@@ -440,5 +649,74 @@ mod tests {
                 "date_trunc({unit:?})"
             );
         }
+    }
+
+    #[test]
+    fn octet_length_and_regexp_replace_handle_utf8_backrefs_nulls_and_scalars() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "referer",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("https://www.example.com/path/to/page"),
+                Some("http://sub.domain.org/foo"),
+                Some("привет"), // 12 UTF-8 bytes
+                None,
+            ]))],
+        )
+        .unwrap();
+
+        let col_ref = Arc::new(PhysicalExpr::Column(Column::new("referer", 0)));
+        let len_expr = ScalarFunc::new(ScalarFunction::OctetLength, vec![Arc::clone(&col_ref)]);
+        assert_eq!(len_expr.data_type(&schema).unwrap(), DataType::Int64);
+        let ColumnarValue::Array(lens) = len_expr.evaluate(&batch).unwrap() else {
+            panic!("expected array");
+        };
+        assert_eq!(
+            lens.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(36), Some(25), Some(12), None])
+        );
+
+        let re_expr = ScalarFunc::new(
+            ScalarFunction::RegexpReplace,
+            vec![
+                Arc::clone(&col_ref),
+                Arc::new(PhysicalExpr::Literal(Literal::new(ScalarValue::Utf8(
+                    Some(r"^https?://(?:www\.)?([^/]+)/.*$".into()),
+                )))),
+                Arc::new(PhysicalExpr::Literal(Literal::new(ScalarValue::Utf8(
+                    Some(r"\1".into()),
+                )))),
+            ],
+        );
+        assert!(re_expr.compiled_regex.is_some());
+        assert_eq!(re_expr.data_type(&schema).unwrap(), DataType::Utf8);
+        let ColumnarValue::Array(hosts) = re_expr.evaluate(&batch).unwrap() else {
+            panic!("expected array");
+        };
+        assert_eq!(
+            hosts.as_string::<i32>(),
+            &StringArray::from(vec![
+                Some("example.com"),
+                Some("sub.domain.org"),
+                Some("привет"),
+                None,
+            ])
+        );
+
+        // Scalar inputs stay scalar.
+        let scalar_len = ScalarFunc::new(
+            ScalarFunction::OctetLength,
+            vec![Arc::new(PhysicalExpr::Literal(Literal::new(
+                ScalarValue::Utf8(Some("привет".into())),
+            )))],
+        );
+        assert!(matches!(
+            scalar_len.evaluate(&batch).unwrap(),
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(12)))
+        ));
     }
 }

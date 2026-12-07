@@ -2,41 +2,103 @@ use std::sync::Arc;
 
 use arrow::{
     array::{
-        Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Float64Array,
-        PrimitiveArray, UInt64Array,
+        Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array,
+        Float64Array, PrimitiveArray, UInt64Array,
     },
-    datatypes::UInt64Type,
+    datatypes::{DataType, Decimal128Type, Float64Type, UInt64Type},
+    error::ArrowError,
 };
 
 use crate::{Result, aggregate::Accumulator, internal_err};
 
-/// Allows for converting `T::Native` into `f64`
+/// Canonical partial-sum type for `AVG(Int64)`: 128-bit exact integer sum.
+pub const INT64_AVG_SUM_TYPE: DataType = DataType::Decimal128(38, 0);
+
+/// Maps an input native type to its widened accumulator sum and Arrow partial state type.
 pub trait AvgNative: ArrowNativeTypeOp {
-    fn as_f64(self) -> f64;
+    type Sum: Copy + Default + Send + Sync + std::fmt::Debug;
+    type StateType: ArrowPrimitiveType<Native = Self::Sum>;
+
+    fn state_data_type() -> DataType;
+    fn widen(self) -> Self::Sum;
+    fn add_sum_checked(acc: Self::Sum, delta: Self::Sum) -> Result<Self::Sum>;
+    fn sum_as_f64(sum: Self::Sum) -> f64;
+    fn state_array(sums: Vec<Self::Sum>) -> Result<ArrayRef>;
 }
 
 impl AvgNative for i64 {
-    fn as_f64(self) -> f64 {
-        self as f64
+    type Sum = i128;
+    type StateType = Decimal128Type;
+
+    fn state_data_type() -> DataType {
+        INT64_AVG_SUM_TYPE
+    }
+
+    fn widen(self) -> i128 {
+        i128::from(self)
+    }
+
+    fn add_sum_checked(acc: i128, delta: i128) -> Result<i128> {
+        acc.checked_add(delta).ok_or_else(|| {
+            ArrowError::ArithmeticOverflow(format!("Overflow happened on: {acc} + {delta}")).into()
+        })
+    }
+
+    fn sum_as_f64(sum: i128) -> f64 {
+        sum as f64
+    }
+
+    fn state_array(sums: Vec<i128>) -> Result<ArrayRef> {
+        Ok(Arc::new(
+            Decimal128Array::new(sums.into(), None).with_precision_and_scale(38, 0)?,
+        ))
     }
 }
 
 impl AvgNative for f64 {
-    fn as_f64(self) -> f64 {
+    type Sum = f64;
+    type StateType = Float64Type;
+
+    fn state_data_type() -> DataType {
+        DataType::Float64
+    }
+
+    fn widen(self) -> f64 {
         self
+    }
+
+    fn add_sum_checked(acc: f64, delta: f64) -> Result<f64> {
+        Ok(acc.add_checked(delta)?)
+    }
+
+    fn sum_as_f64(sum: f64) -> f64 {
+        sum
+    }
+
+    fn state_array(sums: Vec<f64>) -> Result<ArrayRef> {
+        Ok(Arc::new(Float64Array::new(sums.into(), None)))
     }
 }
 
 /// Keeps an average for all groups.
-/// Internal state may be represented by either Float64 or Int64,
-/// but the output will always be Float64
+/// Integer inputs accumulate into an exact `i128` sum (`Decimal128(38, 0)` in partial state)
+/// so summing large 64-bit values (e.g. `AVG(UserID)`) never overflows `i64`.
+/// The evaluated output is always `Float64`.
 #[derive(Debug)]
-pub struct AvgAccumulator<T: ArrowPrimitiveType> {
-    sums: Vec<T::Native>,
+pub struct AvgAccumulator<T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: AvgNative,
+{
+    sums: Vec<<T::Native as AvgNative>::Sum>,
     counts: Vec<u64>,
 }
 
-impl<T: ArrowPrimitiveType> AvgAccumulator<T> {
+impl<T> AvgAccumulator<T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: AvgNative,
+{
     pub fn new() -> Self {
         Self {
             sums: Vec::new(),
@@ -51,14 +113,19 @@ impl<T: ArrowPrimitiveType> AvgAccumulator<T> {
             return internal_err!("Total groups less than number of counts");
         }
 
-        self.sums.resize(total_groups, T::Native::ZERO);
+        self.sums
+            .resize(total_groups, <T::Native as AvgNative>::Sum::default());
         self.counts.resize(total_groups, 0);
 
         Ok(())
     }
 }
 
-impl<T: ArrowPrimitiveType> Default for AvgAccumulator<T> {
+impl<T> Default for AvgAccumulator<T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: AvgNative,
+{
     fn default() -> Self {
         Self::new()
     }
@@ -97,20 +164,20 @@ where
             if total_groups == 1 {
                 let mut acc = self.sums[0];
                 for &v in vals {
-                    acc = acc.add_checked(v)?;
+                    acc = T::Native::add_sum_checked(acc, v.widen())?;
                 }
                 self.counts[0] = self.counts[0].add_checked(vals.len() as u64)?;
                 self.sums[0] = acc;
             } else {
                 for (&v, &group) in vals.iter().zip(group_indices) {
-                    self.sums[group] = self.sums[group].add_checked(v)?;
+                    self.sums[group] = T::Native::add_sum_checked(self.sums[group], v.widen())?;
                     self.counts[group] = self.counts[group].add_checked(1)?;
                 }
             }
         } else {
             for (value, &group) in array.iter().zip(group_indices) {
                 if let Some(v) = value {
-                    self.sums[group] = self.sums[group].add_checked(v)?;
+                    self.sums[group] = T::Native::add_sum_checked(self.sums[group], v.widen())?;
                     self.counts[group] = self.counts[group].add_checked(1)?;
                 }
             }
@@ -137,7 +204,15 @@ where
             return internal_err!("AVG sums and group indices have different lengths");
         }
 
-        let sums = match sums.as_primitive_opt::<T>() {
+        if *sums.data_type() != T::Native::state_data_type() {
+            return internal_err!(
+                "AVG sums expected {:?}, got {:?}",
+                T::Native::state_data_type(),
+                sums.data_type()
+            );
+        }
+
+        let sums = match sums.as_primitive_opt::<<T::Native as AvgNative>::StateType>() {
             Some(prim) => prim,
             None => return internal_err!("AVG sums expected to be PrimitiveArray"),
         };
@@ -152,7 +227,8 @@ where
         for ((sum, count), &group_index) in sums.iter().zip(counts).zip(group_indices) {
             match (sum, count) {
                 (Some(sum), Some(count)) => {
-                    self.sums[group_index] = self.sums[group_index].add_checked(sum)?;
+                    self.sums[group_index] =
+                        T::Native::add_sum_checked(self.sums[group_index], sum)?;
                     self.counts[group_index] = self.counts[group_index].add_checked(count)?;
                 }
                 _ => return internal_err!("Unexpected NULL in Sum or Count arrays"),
@@ -165,10 +241,7 @@ where
     /// The state will contain zeroes for unseen groups
     fn state(&self, groups: std::range::Range<usize>) -> Result<Vec<ArrayRef>> {
         Ok(vec![
-            Arc::new(PrimitiveArray::<T>::new(
-                self.sums[groups].to_vec().into(),
-                None,
-            )),
+            T::Native::state_array(self.sums[groups].to_vec())?,
             Arc::new(UInt64Array::from(self.counts[groups].to_vec())),
         ])
     }
@@ -181,7 +254,7 @@ where
                 if count == 0 {
                     None
                 } else {
-                    Some(sum.as_f64() / count as f64)
+                    Some(T::Native::sum_as_f64(sum) / count as f64)
                 }
             })
             .collect::<Float64Array>();
@@ -206,9 +279,13 @@ mod tests {
         );
     }
 
-    fn int_state(sums: Vec<i64>, counts: Vec<u64>) -> Vec<ArrayRef> {
+    fn int_state(sums: Vec<i128>, counts: Vec<u64>) -> Vec<ArrayRef> {
         vec![
-            Arc::new(Int64Array::from(sums)),
+            Arc::new(
+                Decimal128Array::new(sums.into(), None)
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ),
             Arc::new(UInt64Array::from(counts)),
         ]
     }
@@ -240,8 +317,10 @@ mod tests {
         let state = accumulator.state((1..4).into())?;
         assert_eq!(state.len(), 2);
         assert_eq!(
-            state[0].as_any().downcast_ref::<Int64Array>().unwrap(),
-            &Int64Array::from(vec![0, 0, -3])
+            state[0].as_any().downcast_ref::<Decimal128Array>().unwrap(),
+            &Decimal128Array::from(vec![0_i128, 0, -3])
+                .with_precision_and_scale(38, 0)
+                .unwrap()
         );
         assert_eq!(
             state[1].as_any().downcast_ref::<UInt64Array>().unwrap(),
@@ -257,7 +336,7 @@ mod tests {
         assert_eq!(
             state[0]
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Decimal128Array>()
                 .unwrap()
                 .value(2),
             -3
@@ -345,8 +424,10 @@ mod tests {
         accumulator.update_batch(&[values], &[0, 1], 2)?;
         let state = accumulator.state((0..2).into())?;
         assert_eq!(
-            state[0].as_any().downcast_ref::<Int64Array>().unwrap(),
-            &Int64Array::from(vec![0, 0])
+            state[0].as_any().downcast_ref::<Decimal128Array>().unwrap(),
+            &Decimal128Array::from(vec![0_i128, 0])
+                .with_precision_and_scale(38, 0)
+                .unwrap()
         );
         assert_eq!(
             state[1].as_any().downcast_ref::<UInt64Array>().unwrap(),
@@ -405,9 +486,13 @@ mod tests {
             Arc::new(Int64Array::from(vec![2])),
             Arc::new(Int64Array::from(vec![1])),
         ]);
-        for (sum, count) in [(None, Some(1)), (Some(2), None), (None, None)] {
+        for (sum, count) in [(None, Some(1)), (Some(2_i128), None), (None, None)] {
             invalid.push(vec![
-                Arc::new(Int64Array::from(vec![sum])),
+                Arc::new(
+                    Decimal128Array::from(vec![sum])
+                        .with_precision_and_scale(38, 0)
+                        .unwrap(),
+                ),
                 Arc::new(UInt64Array::from(vec![count])),
             ]);
         }
@@ -418,13 +503,26 @@ mod tests {
     }
 
     #[test]
+    fn avg_widens_i64_sums_beyond_i64_max_without_overflow() -> Result<()> {
+        let mut accumulator = AvgAccumulator::<Int64Type>::new();
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX, i64::MAX]));
+        accumulator.update_batch(&[values], &[0, 0, 0], 1)?;
+        let state = accumulator.state((0..1).into())?;
+        let mut merged = AvgAccumulator::<Int64Type>::new();
+        merged.merge_batch(&state, &[0], 1)?;
+        merged.merge_batch(&state, &[0], 1)?;
+        assert_averages(&merged.evaluate((0..1).into())?, &[Some(i64::MAX as f64)]);
+        Ok(())
+    }
+
+    #[test]
     fn avg_reports_sum_and_count_overflow_on_update_and_merge() -> Result<()> {
-        for (initial, delta) in [(i64::MAX, 1), (i64::MIN, -1)] {
+        for (initial, delta) in [(i128::MAX, 1_i64), (i128::MIN, -1_i64)] {
             for merge in [false, true] {
                 let mut accumulator = AvgAccumulator::<Int64Type>::new();
                 accumulator.merge_batch(&int_state(vec![initial], vec![1]), &[0], 1)?;
                 let result = if merge {
-                    accumulator.merge_batch(&int_state(vec![delta], vec![1]), &[0], 1)
+                    accumulator.merge_batch(&int_state(vec![i128::from(delta)], vec![1]), &[0], 1)
                 } else {
                     let values: ArrayRef = Arc::new(Int64Array::from(vec![delta]));
                     accumulator.update_batch(&[values], &[0], 1)

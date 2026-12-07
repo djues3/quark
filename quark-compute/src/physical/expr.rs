@@ -4,7 +4,7 @@ use arrow::datatypes::DataType;
 use quark_plan::Expr;
 
 use crate::physical_expr::{
-    BinaryOp, PhysicalExpr, PhysicalExpression, UnaryOp, binary::Binary, cast::Cast,
+    BinaryOp, PhysicalExpr, PhysicalExpression, UnaryOp, binary::Binary, case::Case, cast::Cast,
     column::Column, literal::Literal, scalar_function::ScalarFunc, unary::Unary,
 };
 use crate::{
@@ -173,6 +173,44 @@ pub(super) fn lower_expr(expr: &Expr, schema: &Schema) -> Result<PhysicalExpr> {
             let func_expr = ScalarFunc::new(*func, lowered_args);
             func_expr.data_type(schema)?;
             PhysicalExpr::ScalarFunction(func_expr)
+        }
+        Expr::Case {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let cond = Arc::new(lower_expr(condition, schema)?);
+            if cond.data_type(schema)? != DataType::Boolean {
+                return Err(plan_error("CASE WHEN condition requires Boolean"));
+            }
+            let then_is_null =
+                matches!(then_expr.as_ref(), Expr::Literal(quark_plan::Literal::Null));
+            let else_is_null =
+                matches!(else_expr.as_ref(), Expr::Literal(quark_plan::Literal::Null));
+            let mut then_phys = Arc::new(lower_expr(then_expr, schema)?);
+            let mut else_phys = Arc::new(lower_expr(else_expr, schema)?);
+            let tt = then_phys.data_type(schema)?;
+            let et = else_phys.data_type(schema)?;
+            let target = if then_is_null && !else_is_null {
+                et.clone()
+            } else if (else_is_null && !then_is_null) || tt == et {
+                tt.clone()
+            } else if matches!(tt, DataType::Int64 | DataType::Float64)
+                && matches!(et, DataType::Int64 | DataType::Float64)
+            {
+                DataType::Float64
+            } else {
+                return Err(plan_error(format!(
+                    "Incompatible CASE branch types {tt:?} and {et:?}"
+                )));
+            };
+            if tt != target {
+                then_phys = Arc::new(PhysicalExpr::Cast(Cast::new(then_phys, target.clone())));
+            }
+            if et != target {
+                else_phys = Arc::new(PhysicalExpr::Cast(Cast::new(else_phys, target)));
+            }
+            PhysicalExpr::Case(Case::new(cond, then_phys, else_phys))
         }
     })
 }

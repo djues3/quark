@@ -1172,3 +1172,118 @@ async fn distributed_timestamp_csv_jsonl_temporal_functions_aggregates_and_top_k
         vec!["epoch,ts", "1373834345,2013-07-14T20:39:05"]
     );
 }
+
+#[tokio::test]
+async fn distributed_avg_i64_no_overflow_and_post_topk_project() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+    let schema = Schema::new([
+        Field::new("phrase", DataType::Utf8, true),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("big", DataType::Int64, false),
+    ])
+    .unwrap();
+    let max = i64::MAX;
+    let csv = format!(
+        "phrase,ts,big\ncharlie,30,{max}\nalpha,10,{max}\ndelta,40,{max}\nbravo,20,{max}\n"
+    );
+    upload(&cluster, "big_topk", csv.as_bytes(), 40).await;
+
+    let ctx = context(&cluster).await;
+    // AVG over four i64::MAX values must not overflow i64 during distributed partial/final merge.
+    let avg_job = ctx
+        .csv("/events/big_topk", schema.clone())
+        .aggregate([], [avg(col("big")).alias("avg_big")])
+        .unwrap()
+        .save("/out/big_topk", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &avg_job.job_id).await;
+    let avg_rows = ordered_output(&cluster, "big_topk").await;
+    assert_eq!(avg_rows.len(), 1);
+    let actual: f64 = avg_rows[0]
+        .strip_prefix(r#"{"avg_big":"#)
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((actual - (i64::MAX as f64)).abs() <= (i64::MAX as f64) * 1e-12);
+
+    // Post-TopK Project: ORDER BY ts ASC LIMIT 2, returning only phrase (Q25/Q27 pattern).
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(123))
+        .await
+        .unwrap();
+    client.create_directory("/out/post_proj").await.unwrap();
+    let proj_job = ctx
+        .csv("/events/big_topk", schema)
+        .select([col("phrase"), col("ts")])
+        .unwrap()
+        .top_k([asc(col("ts"))], 2)
+        .unwrap()
+        .select([col("phrase")])
+        .unwrap()
+        .save("/out/post_proj", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &proj_job.job_id).await;
+    assert_eq!(
+        ordered_output(&cluster, "post_proj").await,
+        vec![r#"{"phrase":"alpha"}"#, r#"{"phrase":"bravo"}"#]
+    );
+}
+
+#[tokio::test]
+async fn distributed_case_when_string_functions_and_having_top_k() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+    let schema = Schema::new([
+        Field::new("se", DataType::Int64, false),
+        Field::new("referer", DataType::Utf8, true),
+    ])
+    .unwrap();
+    let csv = concat!(
+        "se,referer\n",
+        "0,https://www.alpha.example/a\n",
+        "0,http://alpha.example/longer-path\n",
+        "0,https://beta.example/x\n",
+        "1,https://gamma.example/ignored\n",
+        "0,https://www.alpha.example/bb\n",
+    );
+    upload(&cluster, "having_case", csv.as_bytes(), 45).await;
+
+    let ctx = context(&cluster).await;
+    let domain = regexp_replace(
+        case_when(col("se").eq(0_i64), col("referer"), lit("")),
+        lit(r"^https?://(?:www\.)?([^/]+)/.*$"),
+        lit(r"\1"),
+    )
+    .alias("domain");
+
+    let job = ctx
+        .csv("/events/having_case", schema)
+        .aggregate(
+            [domain],
+            [
+                avg(octet_length(col("referer"))).alias("avg_len"),
+                count().alias("cnt"),
+            ],
+        )
+        .unwrap()
+        .filter(col("cnt").gt(1_i64))
+        .unwrap()
+        .top_k([desc(col("avg_len"))], 5)
+        .unwrap()
+        .save("/out/having_case", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job.job_id).await;
+
+    // Only alpha.example has cnt > 1 (3 rows: lengths 27, 32, 28 -> avg 29.0).
+    assert_eq!(
+        ordered_output(&cluster, "having_case").await,
+        vec![r#"{"domain":"alpha.example","avg_len":29.0,"cnt":3}"#]
+    );
+}

@@ -13,7 +13,7 @@ use crate::storage::inode::INodeKind;
 use crate::storage::manager::FsManager;
 use crate::{BlockId, WorkerId};
 
-use super::validation::{source_path, validate_supported_plan};
+use super::validation::{CorePlan, decompose_plan, source_path, validate_supported_plan};
 use super::{
     AnalysisError, AnalysisJobManager, DEFAULT_SHUFFLE_PARTITIONS, PreparedJob, StageState,
     TaskKind, TaskState, stage_task_id,
@@ -46,33 +46,21 @@ impl AnalysisJobManager {
             )));
         };
 
-        match &plan.input {
-            LogicalPlan::Aggregate { group_exprs, .. } => {
+        let decomposed = decompose_plan(&plan.input)?;
+        match (&decomposed.core, &decomposed.limit) {
+            (CorePlan::Aggregate { group_exprs, .. }, None) => {
                 ensure_shuffle_directories(fs, job_id, 0, aggregate_partition_count(group_exprs))
                     .await?;
             }
-            LogicalPlan::Limit { input, .. } => {
-                let inner = match input.as_ref() {
-                    LogicalPlan::Sort { input, .. } => input.as_ref(),
-                    other => other,
-                };
-                match inner {
-                    LogicalPlan::Aggregate { group_exprs, .. } => {
-                        ensure_shuffle_directories(
-                            fs,
-                            job_id,
-                            0,
-                            aggregate_partition_count(group_exprs),
-                        )
-                        .await?;
-                        ensure_shuffle_directories(fs, job_id, 1, 1).await?;
-                    }
-                    _ => {
-                        ensure_shuffle_directories(fs, job_id, 0, 1).await?;
-                    }
-                }
+            (CorePlan::Aggregate { group_exprs, .. }, Some(_)) => {
+                ensure_shuffle_directories(fs, job_id, 0, aggregate_partition_count(group_exprs))
+                    .await?;
+                ensure_shuffle_directories(fs, job_id, 1, 1).await?;
             }
-            _ => {}
+            (CorePlan::Scan(_), Some(_)) => {
+                ensure_shuffle_directories(fs, job_id, 0, 1).await?;
+            }
+            (CorePlan::Scan(_), None) => {}
         }
 
         // Filesystem preparation is async; placement is synchronous. Serialize
@@ -177,68 +165,69 @@ fn plan_physical_tasks(
     cluster: &Registry,
     loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<PreparedJob, AnalysisError> {
-    match &plan.input {
-        LogicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            let (inner, order_by) = match input.as_ref() {
-                LogicalPlan::Sort { input, exprs } => (input.as_ref(), exprs.as_slice()),
-                other => (other, &[][..]),
-            };
-            match inner {
-                LogicalPlan::Aggregate {
-                    input: scan_input,
-                    group_exprs,
-                    aggr_exprs,
-                } => plan_aggregate_limit_tasks(
-                    job_id,
-                    plan,
-                    scan_input,
-                    group_exprs,
-                    aggr_exprs,
-                    order_by,
-                    *limit,
-                    *offset,
-                    source_path,
-                    source_blocks,
-                    blocks,
-                    cluster,
-                    loads,
-                ),
-                scan_input => plan_scan_limit_tasks(
-                    job_id,
-                    plan,
-                    scan_input,
-                    order_by,
-                    *limit,
-                    *offset,
-                    source_path,
-                    source_blocks,
-                    blocks,
-                    cluster,
-                    loads,
-                ),
-            }
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_exprs,
-            aggr_exprs,
-        } => plan_aggregate_tasks(
+    let decomposed = decompose_plan(&plan.input)?;
+    match (decomposed.core, decomposed.limit) {
+        (
+            CorePlan::Aggregate {
+                input: scan_input,
+                group_exprs,
+                aggr_exprs,
+                having,
+            },
+            Some(limit),
+        ) => plan_aggregate_limit_tasks(
             job_id,
             plan,
-            input,
+            scan_input,
             group_exprs,
             aggr_exprs,
+            having,
+            limit.order_by,
+            limit.limit,
+            limit.offset,
+            decomposed.post_project,
             source_path,
             source_blocks,
             blocks,
             cluster,
             loads,
         ),
-        _ => plan_scan_write_tasks(
+        (CorePlan::Scan(scan_input), Some(limit)) => plan_scan_limit_tasks(
+            job_id,
+            plan,
+            scan_input,
+            limit.order_by,
+            limit.limit,
+            limit.offset,
+            decomposed.post_project,
+            source_path,
+            source_blocks,
+            blocks,
+            cluster,
+            loads,
+        ),
+        (
+            CorePlan::Aggregate {
+                input,
+                group_exprs,
+                aggr_exprs,
+                having,
+            },
+            None,
+        ) => plan_aggregate_tasks(
+            job_id,
+            plan,
+            input,
+            group_exprs,
+            aggr_exprs,
+            having,
+            source_path,
+            source_blocks,
+            blocks,
+            cluster,
+            loads,
+        ),
+        (CorePlan::Scan(_), None) => plan_scan_write_tasks(
             job_id,
             plan,
             source_path,
@@ -327,6 +316,7 @@ fn plan_aggregate_tasks(
     input: &LogicalPlan,
     group_exprs: &[quark_plan::Expr],
     aggr_exprs: &[quark_plan::AggregateExpr],
+    having: Option<quark_plan::Expr>,
     source_path: &str,
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
@@ -407,6 +397,7 @@ fn plan_aggregate_tasks(
                 aggregate_input_schema: aggregate_input_schema.clone(),
                 group_exprs: group_exprs.to_vec(),
                 aggr_exprs: aggr_exprs.to_vec(),
+                having: having.clone(),
                 inputs: Vec::new(),
                 sink: plan.sink.clone(),
             },
@@ -470,6 +461,7 @@ fn plan_scan_limit_tasks(
     order_by: &[quark_plan::SortExpr],
     limit: usize,
     offset: usize,
+    post_project: Option<&[quark_plan::Expr]>,
     source_path: &str,
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
@@ -552,6 +544,7 @@ fn plan_scan_limit_tasks(
             order_by: order_by.to_vec(),
             limit,
             offset,
+            project: post_project.map(|exprs| exprs.to_vec()),
             inputs: Vec::new(),
             sink: plan.sink.clone(),
         },
@@ -610,9 +603,11 @@ fn plan_aggregate_limit_tasks(
     input: &LogicalPlan,
     group_exprs: &[quark_plan::Expr],
     aggr_exprs: &[quark_plan::AggregateExpr],
+    having: Option<quark_plan::Expr>,
     order_by: &[quark_plan::SortExpr],
     limit: usize,
     offset: usize,
+    post_project: Option<&[quark_plan::Expr]>,
     source_path: &str,
     source_blocks: Vec<BlockId>,
     blocks: &BlockManager,
@@ -703,6 +698,7 @@ fn plan_aggregate_limit_tasks(
                 aggregate_input_schema: aggregate_input_schema.clone(),
                 group_exprs: group_exprs.to_vec(),
                 aggr_exprs: aggr_exprs.to_vec(),
+                having: having.clone(),
                 order_by: order_by.to_vec(),
                 limit: fetch,
                 inputs: Vec::new(),
@@ -750,6 +746,7 @@ fn plan_aggregate_limit_tasks(
             order_by: order_by.to_vec(),
             limit,
             offset,
+            project: post_project.map(|exprs| exprs.to_vec()),
             inputs: Vec::new(),
             sink: plan.sink.clone(),
         },

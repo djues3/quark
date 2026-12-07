@@ -29,6 +29,8 @@ pub enum PhysicalTaskKind {
         aggregate_input_schema: crate::Schema,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<AggregateExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        having: Option<Expr>,
         inputs: Vec<ShuffleInput>,
         sink: Sink,
     },
@@ -44,6 +46,8 @@ pub enum PhysicalTaskKind {
         aggregate_input_schema: crate::Schema,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<AggregateExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        having: Option<Expr>,
         order_by: Vec<SortExpr>,
         limit: usize,
         inputs: Vec<ShuffleInput>,
@@ -53,7 +57,10 @@ pub enum PhysicalTaskKind {
         input_schema: crate::Schema,
         order_by: Vec<SortExpr>,
         limit: usize,
+        #[serde(default)]
         offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Vec<Expr>>,
         inputs: Vec<ShuffleInput>,
         sink: Sink,
     },

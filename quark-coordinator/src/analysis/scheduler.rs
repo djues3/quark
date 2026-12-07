@@ -360,6 +360,7 @@ impl AnalysisJobManager {
         let mut destinations = std::collections::BTreeSet::new();
         let mut prepared = Vec::new();
         let mut aggregate_contract = None;
+        let mut having_contract = None;
         for task_id in task_ids {
             let task = self.tasks.get(task_id).ok_or("Missing final task")?;
             let mut physical_plan = decode_physical_task_plan(&task.command.execution_plan)
@@ -368,31 +369,46 @@ impl AnalysisJobManager {
             if task.job_id != job_id || task.kind != expected_kind {
                 return Err(format!("Invalid final task {task_id}"));
             }
-            let (inputs, group_exprs, aggr_exprs, aggregate_input_schema) = match &mut physical_plan
-                .kind
-            {
-                PhysicalTaskKind::FinalAggregate {
-                    inputs,
-                    group_exprs,
-                    aggr_exprs,
-                    aggregate_input_schema,
-                    ..
-                } => (inputs, group_exprs, aggr_exprs, aggregate_input_schema),
-                PhysicalTaskKind::FinalAggregateLimit {
-                    inputs,
-                    group_exprs,
-                    aggr_exprs,
-                    aggregate_input_schema,
-                    shuffle,
-                    ..
-                } => {
-                    if shuffle.partition_count != 1 {
-                        return Err("FinalAggregateLimit must target 1 shuffle partition".into());
+            let (inputs, group_exprs, aggr_exprs, aggregate_input_schema, having) =
+                match &mut physical_plan.kind {
+                    PhysicalTaskKind::FinalAggregate {
+                        inputs,
+                        group_exprs,
+                        aggr_exprs,
+                        aggregate_input_schema,
+                        having,
+                        ..
+                    } => (
+                        inputs,
+                        group_exprs,
+                        aggr_exprs,
+                        aggregate_input_schema,
+                        having,
+                    ),
+                    PhysicalTaskKind::FinalAggregateLimit {
+                        inputs,
+                        group_exprs,
+                        aggr_exprs,
+                        aggregate_input_schema,
+                        having,
+                        shuffle,
+                        ..
+                    } => {
+                        if shuffle.partition_count != 1 {
+                            return Err(
+                                "FinalAggregateLimit must target 1 shuffle partition".into()
+                            );
+                        }
+                        (
+                            inputs,
+                            group_exprs,
+                            aggr_exprs,
+                            aggregate_input_schema,
+                            having,
+                        )
                     }
-                    (inputs, group_exprs, aggr_exprs, aggregate_input_schema)
-                }
-                _ => return Err("Expected FinalAggregate or FinalAggregateLimit task".into()),
-            };
+                    _ => return Err("Expected FinalAggregate or FinalAggregateLimit task".into()),
+                };
             let contract = (
                 aggregate_input_schema.clone(),
                 group_exprs.clone(),
@@ -404,7 +420,14 @@ impl AnalysisJobManager {
             {
                 return Err("Final aggregate contracts differ".into());
             }
+            if having_contract
+                .as_ref()
+                .is_some_and(|expected| expected != having)
+            {
+                return Err("Final aggregate HAVING contracts differ".into());
+            }
             aggregate_contract = Some(contract);
+            having_contract = Some(having.clone());
             if !destinations.insert(task.partition_index)
                 || (group_exprs.is_empty() && (task_ids.len() != 1 || task.partition_index != 0))
             {

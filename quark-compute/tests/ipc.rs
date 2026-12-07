@@ -326,6 +326,7 @@ fn final_description(
         aggregate_input_schema: raw_schema(),
         group_exprs: groups,
         aggr_exprs: aggregates,
+        having: None,
         inputs: vec![],
         sink: plan::Sink::Save {
             path: "unused".into(),

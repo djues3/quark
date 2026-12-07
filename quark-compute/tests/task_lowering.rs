@@ -109,6 +109,7 @@ fn final_task(
         aggregate_input_schema: schema,
         group_exprs: groups,
         aggr_exprs: aggregates,
+        having: None,
         inputs: vec![],
         sink: sink(),
     })
@@ -150,7 +151,10 @@ fn independently_lowered_partial_final_preserve_native_avg_and_computed_keys() -
             states.extend(task.root.execute()?.collect::<Result<Vec<_>>>()?);
         }
         let layout = producer_layout.unwrap();
-        assert_eq!(layout.schema().field(1).data_type(), &DataType::Int64);
+        assert_eq!(
+            layout.schema().field(1).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
         assert_eq!(layout.schema().field(2).data_type(), &DataType::UInt64);
         // Renaming intermediate fields does not affect positional binding.
         let renamed = Arc::new(ArrowSchema::new(

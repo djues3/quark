@@ -93,6 +93,11 @@ pub fn infer_expr_type(schema: &Schema, expr: &Expr) -> Result<DataType> {
         Expr::Unary { op, expr } => infer_unary_type(schema, *op, expr),
         Expr::Binary { op, left, right } => infer_binary_type(schema, *op, left, right),
         Expr::ScalarFunction { func, args } => infer_scalar_function_type(schema, *func, args),
+        Expr::Case {
+            condition,
+            then_expr,
+            else_expr,
+        } => infer_case_type(schema, condition, then_expr, else_expr),
     }
 }
 
@@ -201,11 +206,45 @@ fn infer_scalar_function_type(
         ) => Ok(DataType::Timestamp),
         (ScalarFunction::DatePart(_), [DataType::Timestamp]) => Ok(DataType::Int64),
         (ScalarFunction::DateTrunc(_), [DataType::Timestamp]) => Ok(DataType::Timestamp),
+        (ScalarFunction::OctetLength, [DataType::Utf8]) => Ok(DataType::Int64),
+        (ScalarFunction::RegexpReplace, [DataType::Utf8, DataType::Utf8, DataType::Utf8]) => {
+            Ok(DataType::Utf8)
+        }
         _ => Err(PlanError::InvalidScalarFunction {
             func,
             actual: arg_types,
         }),
     }
+}
+
+fn infer_case_type(
+    schema: &Schema,
+    condition: &Expr,
+    then_expr: &Expr,
+    else_expr: &Expr,
+) -> Result<DataType> {
+    validate_predicate(schema, condition)?;
+    let then_is_null = matches!(then_expr, Expr::Literal(Literal::Null));
+    let else_is_null = matches!(else_expr, Expr::Literal(Literal::Null));
+    let then_type = infer_expr_type(schema, then_expr)?;
+    let else_type = infer_expr_type(schema, else_expr)?;
+
+    if then_is_null && !else_is_null {
+        return Ok(else_type);
+    }
+    if else_is_null && !then_is_null {
+        return Ok(then_type);
+    }
+    if then_type == else_type {
+        return Ok(then_type);
+    }
+    if is_numeric(&then_type) && is_numeric(&else_type) {
+        return Ok(numeric_result_type(&then_type, &else_type));
+    }
+    Err(PlanError::TypeMismatch {
+        expected: then_type,
+        actual: else_type,
+    })
 }
 
 fn infer_binary_type(schema: &Schema, op: BinaryOp, left: &Expr, right: &Expr) -> Result<DataType> {
@@ -674,5 +713,78 @@ mod tests {
         assert_eq!(agg.field("max_ts").unwrap().data_type, DataType::Timestamp);
         assert!(aggregate_schema(&schema, &[], &[crate::sum(col("ts")).alias("s")]).is_err());
         assert!(aggregate_schema(&schema, &[], &[crate::avg(col("ts")).alias("a")]).is_err());
+    }
+
+    #[test]
+    fn case_when_octet_length_and_regexp_replace_validation() {
+        let schema = test_schema();
+
+        // CASE WHEN: same type, numeric promotion, null branch coercion
+        assert_eq!(
+            infer_expr_type(&schema, &crate::case_when(col("ok"), col("line"), lit(""))).unwrap(),
+            DataType::Utf8
+        );
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::case_when(col("ok"), col("status"), col("ratio"))
+            )
+            .unwrap(),
+            DataType::Float64
+        );
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::case_when(col("ok"), lit(Literal::Null), col("status"))
+            )
+            .unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::case_when(col("ok"), col("line"), lit(Literal::Null))
+            )
+            .unwrap(),
+            DataType::Utf8
+        );
+
+        // Non-boolean condition and mismatched branches rejected
+        assert!(
+            infer_expr_type(
+                &schema,
+                &crate::case_when(col("status"), col("line"), lit(""))
+            )
+            .is_err()
+        );
+        assert!(
+            infer_expr_type(
+                &schema,
+                &crate::case_when(col("ok"), col("line"), col("status"))
+            )
+            .is_err()
+        );
+
+        // octet_length and regexp_replace
+        assert_eq!(
+            infer_expr_type(&schema, &crate::octet_length(col("line"))).unwrap(),
+            DataType::Int64
+        );
+        assert!(infer_expr_type(&schema, &crate::octet_length(col("status"))).is_err());
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::regexp_replace(col("line"), lit("^https?://([^/]+).*$"), lit("\\1"))
+            )
+            .unwrap(),
+            DataType::Utf8
+        );
+        assert!(
+            infer_expr_type(
+                &schema,
+                &crate::regexp_replace(col("status"), lit("a"), lit("b"))
+            )
+            .is_err()
+        );
     }
 }

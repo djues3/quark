@@ -32,6 +32,8 @@ impl fmt::Display for PhysicalExpr {
                     ScalarFunction::DateTrunc(unit) => {
                         format!("date_trunc({})", fmt_date_part_unit(unit))
                     }
+                    ScalarFunction::OctetLength => "octet_length".to_string(),
+                    ScalarFunction::RegexpReplace => "regexp_replace".to_string(),
                 };
                 write!(f, "{name}(")?;
                 for (index, arg) in func.args().iter().enumerate() {
@@ -42,6 +44,13 @@ impl fmt::Display for PhysicalExpr {
                 }
                 f.write_str(")")
             }
+            Self::Case(case) => write!(
+                f,
+                "CASE WHEN {} THEN {} ELSE {} END",
+                case.condition(),
+                case.then_expr(),
+                case.else_expr()
+            ),
         }
     }
 }

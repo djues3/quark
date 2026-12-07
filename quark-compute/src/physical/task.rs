@@ -112,13 +112,23 @@ pub fn lower_task(
                 order_by,
                 limit,
                 offset,
+                project,
                 sink,
                 ..
             },
             TaskInput::PartialStates(source),
         ) => {
             let input: Arc<dyn ExecutionPlan> = Arc::new(source_node(source, input_schema)?);
-            let root = lower_limit_node(input, order_by, *limit, *offset, batch_size)?;
+            let mut root = lower_limit_node(input, order_by, *limit, *offset, batch_size)?;
+            if let Some(exprs) = project {
+                let child: Arc<dyn ExecutionPlan> = Arc::new(root);
+                let schema = child.schema();
+                let named = exprs
+                    .iter()
+                    .map(|expr| named_expr(expr, &schema))
+                    .collect::<Result<Vec<_>>>()?;
+                root = projection(named, child)?;
+            }
             (root, TaskOutput::Sink(sink.clone()))
         }
         _ => {
@@ -143,6 +153,7 @@ pub(crate) fn lower_final_task(
         aggregate_input_schema,
         group_exprs,
         aggr_exprs,
+        having,
         sink,
         ..
     } = &task.kind
@@ -156,14 +167,15 @@ pub(crate) fn lower_final_task(
         input,
         batch_size,
     )?;
+    let root = apply_optional_having(exec, having.as_ref())?;
     Ok(ExecutionTask {
-        root: ExecNode::Aggregate(exec),
+        root,
         output: TaskOutput::Sink(sink.clone()),
     })
 }
 
 /// Resolves the aggregate layout once, supplies its schema to the local input driver,
-/// and wraps the final hash aggregate in a local TopK or Limit operator.
+/// and wraps the final hash aggregate in optional HAVING + local TopK or Limit.
 pub(crate) fn lower_final_aggregate_limit_task(
     task: &PhysicalTaskPlan,
     input: impl FnOnce(Schema) -> Result<Box<dyn BatchSource>>,
@@ -176,6 +188,7 @@ pub(crate) fn lower_final_aggregate_limit_task(
         aggregate_input_schema,
         group_exprs,
         aggr_exprs,
+        having,
         order_by,
         limit,
         shuffle,
@@ -191,11 +204,27 @@ pub(crate) fn lower_final_aggregate_limit_task(
         input,
         batch_size,
     )?;
-    let root = lower_limit_node(Arc::new(agg_exec), order_by, *limit, 0, batch_size)?;
+    let post_agg: Arc<dyn ExecutionPlan> =
+        Arc::new(apply_optional_having(agg_exec, having.as_ref())?);
+    let root = lower_limit_node(post_agg, order_by, *limit, 0, batch_size)?;
     Ok(ExecutionTask {
         root,
         output: TaskOutput::Shuffle(shuffle.clone()),
     })
+}
+
+fn apply_optional_having(exec: HashAggregateExec, having: Option<&Expr>) -> Result<ExecNode> {
+    if let Some(predicate) = having {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(exec);
+        let schema = input.schema();
+        Ok(ExecNode::Filter(FilterExec::try_new(
+            Arc::new(lower_expr(predicate, &schema)?),
+            &schema,
+            input,
+        )?))
+    } else {
+        Ok(ExecNode::Aggregate(exec))
+    }
 }
 
 fn lower_final_aggregate_exec(

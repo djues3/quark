@@ -1,6 +1,7 @@
 use arrow::array::RecordBatch;
 
 use self::binary::Binary;
+use self::case::Case;
 use self::cast::Cast;
 use self::column::Column;
 use self::literal::Literal;
@@ -11,6 +12,7 @@ use crate::columnar_value::ColumnarValue;
 use crate::schema::Schema;
 
 pub mod binary;
+pub mod case;
 pub mod cast;
 pub mod column;
 mod display;
@@ -28,6 +30,7 @@ pub enum PhysicalExpr {
     Unary(Unary),
     Binary(Binary),
     ScalarFunction(ScalarFunc),
+    Case(Case),
 }
 
 pub trait PhysicalExpression {
@@ -44,6 +47,7 @@ impl PhysicalExpression for PhysicalExpr {
             PhysicalExpr::Unary(unary) => unary.data_type(schema),
             PhysicalExpr::Binary(binary) => binary.data_type(schema),
             PhysicalExpr::ScalarFunction(func) => func.data_type(schema),
+            PhysicalExpr::Case(case) => case.data_type(schema),
         }
     }
 
@@ -55,6 +59,7 @@ impl PhysicalExpression for PhysicalExpr {
             PhysicalExpr::Unary(unary) => unary.evaluate(batch),
             PhysicalExpr::Binary(binary) => binary.evaluate(batch),
             PhysicalExpr::ScalarFunction(func) => func.evaluate(batch),
+            PhysicalExpr::Case(case) => case.evaluate(batch),
         }
     }
 }

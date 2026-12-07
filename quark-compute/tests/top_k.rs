@@ -646,6 +646,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
             order_by: vec![desc(col("v"))],
             limit: 2,
             offset: 1,
+            project: None,
             inputs: vec![],
             sink: Sink::Save {
                 path: "/out".into(),
@@ -736,6 +737,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
                     aggregate_input_schema: plan_schema.clone(),
                     group_exprs: vec![col("k")],
                     aggr_exprs: vec![count().alias("cnt")],
+                    having: None,
                     order_by: vec![desc(col("cnt"))],
                     limit: 2,
                     inputs: vec![],
@@ -761,6 +763,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
                 order_by: vec![desc(col("cnt"))],
                 limit: 2,
                 offset: 0,
+                project: None,
                 inputs: vec![],
                 sink: Sink::Save {
                     path: "/out".into(),
@@ -855,6 +858,7 @@ fn prepare_scan_prunes_csv_under_partial_limit_and_skips_reducer_tasks() {
             aggregate_input_schema: full_schema.clone(),
             group_exprs: vec![col("phrase")],
             aggr_exprs: vec![count().alias("cnt")],
+            having: None,
             order_by: vec![desc(col("cnt"))],
             limit: 10,
             inputs: vec![],
@@ -872,6 +876,7 @@ fn prepare_scan_prunes_csv_under_partial_limit_and_skips_reducer_tasks() {
             order_by: vec![asc(col("phrase"))],
             limit: 10,
             offset: 0,
+            project: None,
             inputs: vec![],
             sink: Sink::Save {
                 path: "/out".into(),
@@ -880,4 +885,131 @@ fn prepare_scan_prunes_csv_under_partial_limit_and_skips_reducer_tasks() {
         },
     };
     assert!(prepare_scan(&mut merge).unwrap().is_none());
+}
+
+#[test]
+fn final_aggregate_limit_applies_having_and_merge_limit_applies_post_project() {
+    let plan_schema = PlanSchema::new([
+        PlanField::new("k", PlanDataType::Utf8, false),
+        PlanField::new("v", PlanDataType::Int64, false),
+    ])
+    .unwrap();
+    let arrow_schema = quark_compute::schema::to_arrow_schema(&plan_schema);
+    let scan_plan = LogicalPlan::Csv {
+        path: "/data.csv".into(),
+        schema: plan_schema.clone(),
+        options: CsvOptions::default(),
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "b", "c", "a", "b", "c", "c"])),
+            Arc::new(Int64Array::from(vec![10, 50, 1, 20, 60, 2, 3])),
+        ],
+    )
+    .unwrap();
+
+    let stage0_shuffle = ShuffleSpec {
+        partition_count: 1,
+        base_path: "/_quark/analysis/job/shuffle/stage-0".into(),
+    };
+    let stage1_shuffle = ShuffleSpec {
+        partition_count: 1,
+        base_path: "/_quark/analysis/job/shuffle/stage-1".into(),
+    };
+    let partial = run_partial(
+        &PhysicalTaskPlan {
+            job_id: "job".into(),
+            stage_id: 0,
+            task_id: "pa-0".into(),
+            kind: PhysicalTaskKind::PartialAggregate {
+                input: scan_plan,
+                group_exprs: vec![col("k")],
+                aggr_exprs: vec![
+                    count().alias("cnt"),
+                    quark_plan::avg(col("v")).alias("avg_v"),
+                ],
+                source: SourcePartition {
+                    partition_index: 0,
+                    source_path: "/data.csv".into(),
+                    block_id: "b-0".into(),
+                    is_last_block: true,
+                },
+                shuffle: stage0_shuffle,
+            },
+        },
+        Box::new(VecSource::new(arrow_schema, vec![batch])),
+        16,
+    )
+    .unwrap();
+
+    // Counts: a=2 (avg 15), b=2 (avg 55), c=3 (avg 2).
+    // HAVING cnt >= 2 AND avg_v > 10 keeps only a and b; ORDER BY avg_v DESC LIMIT 1 -> b.
+    // Post-TopK Project keeps only k.
+    let fal = run_final_aggregate_limit(
+        &PhysicalTaskPlan {
+            job_id: "job".into(),
+            stage_id: 1,
+            task_id: "fal-0".into(),
+            kind: PhysicalTaskKind::FinalAggregateLimit {
+                aggregate_input_schema: plan_schema.clone(),
+                group_exprs: vec![col("k")],
+                aggr_exprs: vec![
+                    count().alias("cnt"),
+                    quark_plan::avg(col("v")).alias("avg_v"),
+                ],
+                having: Some(
+                    col("cnt")
+                        .gt_eq(quark_plan::lit(2_i64))
+                        .and(col("avg_v").gt(quark_plan::lit(10.0_f64))),
+                ),
+                order_by: vec![desc(col("avg_v"))],
+                limit: 1,
+                inputs: vec![],
+                shuffle: stage1_shuffle,
+            },
+        },
+        partial.into_iter().map(|a| a.bytes).collect(),
+        16,
+    )
+    .unwrap();
+
+    let agg_schema = quark_plan::aggregate_schema(
+        &plan_schema,
+        &[col("k")],
+        &[
+            count().alias("cnt"),
+            quark_plan::avg(col("v")).alias("avg_v"),
+        ],
+    )
+    .unwrap();
+    let merged = run_merge_limit(
+        &PhysicalTaskPlan {
+            job_id: "job".into(),
+            stage_id: 2,
+            task_id: "merge".into(),
+            kind: PhysicalTaskKind::MergeLimit {
+                input_schema: agg_schema,
+                order_by: vec![desc(col("avg_v"))],
+                limit: 1,
+                offset: 0,
+                project: Some(vec![col("k")]),
+                inputs: vec![],
+                sink: Sink::Save {
+                    path: "/out".into(),
+                    format: OutputFormat::JsonLines,
+                },
+            },
+        },
+        fal.into_iter().map(|a| a.bytes).collect(),
+        16,
+    )
+    .unwrap();
+
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&merged.bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows, vec![serde_json::json!({ "k": "b" })]);
 }

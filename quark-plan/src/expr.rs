@@ -44,6 +44,8 @@ pub enum ScalarFunction {
     ToTimestampSeconds,
     DatePart(DatePartUnit),
     DateTrunc(DatePartUnit),
+    OctetLength,
+    RegexpReplace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -94,6 +96,11 @@ pub enum Expr {
     ScalarFunction {
         func: ScalarFunction,
         args: Vec<Expr>,
+    },
+    Case {
+        condition: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
     },
 }
 
@@ -168,6 +175,39 @@ pub fn date_trunc(unit: DatePartUnit, expr: impl Into<Expr>) -> Expr {
     Expr::ScalarFunction {
         func: ScalarFunction::DateTrunc(unit),
         args: vec![expr.into()],
+    }
+}
+
+#[must_use]
+pub fn octet_length(expr: impl Into<Expr>) -> Expr {
+    Expr::ScalarFunction {
+        func: ScalarFunction::OctetLength,
+        args: vec![expr.into()],
+    }
+}
+
+#[must_use]
+pub fn regexp_replace(
+    expr: impl Into<Expr>,
+    pattern: impl Into<Expr>,
+    replacement: impl Into<Expr>,
+) -> Expr {
+    Expr::ScalarFunction {
+        func: ScalarFunction::RegexpReplace,
+        args: vec![expr.into(), pattern.into(), replacement.into()],
+    }
+}
+
+#[must_use]
+pub fn case_when(
+    condition: impl Into<Expr>,
+    then_expr: impl Into<Expr>,
+    else_expr: impl Into<Expr>,
+) -> Expr {
+    Expr::Case {
+        condition: Box::new(condition.into()),
+        then_expr: Box::new(then_expr.into()),
+        else_expr: Box::new(else_expr.into()),
     }
 }
 

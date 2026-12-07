@@ -60,6 +60,15 @@ fn references(expr: &Expr, columns: &mut HashSet<String>) {
                 references(arg, columns);
             }
         }
+        Expr::Case {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            references(condition, columns);
+            references(then_expr, columns);
+            references(else_expr, columns);
+        }
     }
 }
 

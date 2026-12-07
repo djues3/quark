@@ -428,6 +428,7 @@ mod tests {
                     aggregate_input_schema: schema.clone(),
                     group_exprs: vec![],
                     aggr_exprs: vec![quark_plan::count().alias("count")],
+                    having: None,
                     inputs: vec![ShuffleInput {
                         format: format.into(),
                         row_count: 1,

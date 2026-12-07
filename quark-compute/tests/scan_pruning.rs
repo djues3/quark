@@ -194,6 +194,7 @@ fn json_sources_and_final_tasks_are_unchanged() -> Result<()> {
             aggregate_input_schema: schema(),
             group_exprs: vec![],
             aggr_exprs: vec![plan::sum(col("x")).alias("sum")],
+            having: None,
             inputs: vec![],
             sink: plan::Sink::Save {
                 path: "/out".into(),

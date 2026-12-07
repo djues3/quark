@@ -1985,4 +1985,108 @@ mod tests {
             proto::AnalysisJobStatus::Succeeded
         );
     }
+
+    #[tokio::test]
+    async fn having_and_post_topk_project_plan_and_validate() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+
+        // 1. Project(Limit(Sort(Filter(Filter(Aggregate)))))
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Lines {
+                input: Box::new(LogicalPlan::TextFile {
+                    path: source_path.clone(),
+                }),
+            }),
+            group_exprs: vec![col("line")],
+            aggr_exprs: vec![quark_plan::count().alias("cnt")],
+        };
+        let plan = job_plan(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(LogicalPlan::Filter {
+                        input: Box::new(LogicalPlan::Filter {
+                            input: Box::new(agg),
+                            predicate: col("cnt").gt(quark_plan::lit(10_i64)),
+                        }),
+                        predicate: col("cnt").lt(quark_plan::lit(100_i64)),
+                    }),
+                    exprs: vec![quark_plan::desc(col("cnt"))],
+                }),
+                limit: 5,
+                offset: 0,
+            }),
+            exprs: vec![col("line")],
+        });
+        let state = manager
+            .submit_job(Vec::new(), plan, &fs, &blocks, &cluster)
+            .await;
+        assert_ne!(state.status, proto::AnalysisJobStatus::Failed);
+        assert_eq!(state.stages.len(), 3);
+
+        // Check FinalAggregateLimit received combined HAVING predicate.
+        let stage1_task = manager.tasks.get(&state.stages[1].task_ids[0]).unwrap();
+        let stage1_plan = decode_physical_task_plan(&stage1_task.command.execution_plan).unwrap();
+        let PhysicalTaskKind::FinalAggregateLimit { having, .. } = stage1_plan.kind else {
+            panic!("expected FinalAggregateLimit");
+        };
+        assert_eq!(
+            having,
+            Some(
+                col("cnt")
+                    .gt(quark_plan::lit(10_i64))
+                    .and(col("cnt").lt(quark_plan::lit(100_i64)))
+            )
+        );
+
+        // Check MergeLimit received post-TopK project.
+        let stage2_task = manager.tasks.get(&state.stages[2].task_ids[0]).unwrap();
+        let stage2_plan = decode_physical_task_plan(&stage2_task.command.execution_plan).unwrap();
+        let PhysicalTaskKind::MergeLimit { project, .. } = stage2_plan.kind else {
+            panic!("expected MergeLimit");
+        };
+        assert_eq!(project, Some(vec![col("line")]));
+
+        // 2. Invalid HAVING column and invalid post-TopK Project column are rejected.
+        let bad_having = job_plan(LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Aggregate {
+                input: Box::new(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile {
+                        path: source_path.clone(),
+                    }),
+                }),
+                group_exprs: vec![col("line")],
+                aggr_exprs: vec![quark_plan::count().alias("cnt")],
+            }),
+            predicate: col("missing").gt(quark_plan::lit(1_i64)),
+        });
+        assert_eq!(
+            manager
+                .submit_job(Vec::new(), bad_having, &fs, &blocks, &cluster)
+                .await
+                .status,
+            proto::AnalysisJobStatus::Failed
+        );
+
+        let bad_project = job_plan(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(LogicalPlan::Lines {
+                        input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                    }),
+                    exprs: vec![quark_plan::asc(col("line"))],
+                }),
+                limit: 5,
+                offset: 0,
+            }),
+            exprs: vec![col("missing")],
+        });
+        assert_eq!(
+            manager
+                .submit_job(Vec::new(), bad_project, &fs, &blocks, &cluster)
+                .await
+                .status,
+            proto::AnalysisJobStatus::Failed
+        );
+    }
 }

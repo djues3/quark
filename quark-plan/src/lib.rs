@@ -11,8 +11,8 @@ pub use codec::{
 };
 pub use expr::{
     AggregateExpr, AggregateFunction, BinaryOp, DatePartUnit, Expr, Literal, ScalarFunction,
-    SortExpr, UnaryOp, asc, avg, col, count, count_if, date_part, date_trunc, desc, extract, lit,
-    max, min, sum, to_timestamp_seconds,
+    SortExpr, UnaryOp, asc, avg, case_when, col, count, count_if, date_part, date_trunc, desc,
+    extract, lit, max, min, octet_length, regexp_replace, sum, to_timestamp_seconds,
 };
 pub use logical::{CsvOptions, JobPlan, LogicalPlan, OutputFormat, Sink, SourceFormat};
 pub use physical::{

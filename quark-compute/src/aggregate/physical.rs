@@ -7,7 +7,7 @@ use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema as ArrowS
 use quark_plan::AggregateFunction;
 
 use super::Accumulator;
-use super::avg::AvgAccumulator;
+use super::avg::{AvgAccumulator, INT64_AVG_SUM_TYPE};
 use super::count::{CountAccumulator, CountIfAccumulator};
 use super::min_max::{MaxAccumulator, MinAccumulator, TimestampMicros};
 use super::sum::SumAccumulator;
@@ -113,15 +113,22 @@ impl PhysicalAggregateExpr {
                 )
             }
             (Avg, Some(data_type @ (DataType::Int64 | DataType::Float64))) => {
-                let factory: AccumulatorFactory = if *data_type == DataType::Int64 {
-                    Arc::new(|| Box::new(AvgAccumulator::<Int64Type>::new()))
-                } else {
-                    Arc::new(|| Box::new(AvgAccumulator::<Float64Type>::new()))
-                };
+                let (factory, sum_type): (AccumulatorFactory, DataType) =
+                    if *data_type == DataType::Int64 {
+                        (
+                            Arc::new(|| Box::new(AvgAccumulator::<Int64Type>::new())),
+                            INT64_AVG_SUM_TYPE,
+                        )
+                    } else {
+                        (
+                            Arc::new(|| Box::new(AvgAccumulator::<Float64Type>::new())),
+                            DataType::Float64,
+                        )
+                    };
                 (
                     factory,
                     vec![
-                        Field::new("avg_sum", data_type.clone(), false),
+                        Field::new("avg_sum", sum_type, false),
                         Field::new("avg_count", DataType::UInt64, false),
                     ],
                     DataType::Float64,
@@ -445,7 +452,12 @@ mod tests {
                 assert!(output[0].is_null(1));
             }
             if function == Avg {
-                assert_eq!(state[0].data_type(), &data_type);
+                let expected_sum_type = if data_type == DataType::Int64 {
+                    INT64_AVG_SUM_TYPE
+                } else {
+                    data_type.clone()
+                };
+                assert_eq!(state[0].data_type(), &expected_sum_type);
                 assert_eq!(state[1].data_type(), &DataType::UInt64);
                 assert_eq!(output[0].data_type(), &DataType::Float64);
             }
@@ -603,7 +615,11 @@ mod tests {
         let mut accumulator = bound[1].expr.create_accumulator();
         accumulator.merge_batch(
             &[
-                Arc::new(Int64Array::from(vec![10])),
+                Arc::new(
+                    arrow::array::Decimal128Array::from(vec![10_i128])
+                        .with_precision_and_scale(38, 0)
+                        .unwrap(),
+                ),
                 Arc::new(UInt64Array::from(vec![4])),
             ],
             &[0],
