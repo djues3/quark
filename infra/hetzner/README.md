@@ -18,15 +18,15 @@ All gRPC (`50000`, `50051`) and OTLP (`4317`) traffic stays strictly on the priv
    export HCLOUD_TOKEN="your-hetzner-api-token"
    ```
 3. **SSH key in Hetzner Cloud**: note its name under *Security -> SSH Keys* (or set `ssh_public_key_path` to upload a local `.pub` key).
-4. **glibc compatibility (Ubuntu 24.04 = glibc 2.39)**:
-   - If your local build machine has a **newer** glibc than Ubuntu 24.04 (e.g. Arch Linux, Fedora 41+, Debian sid), dynamically linked `cargo build --release` binaries will fail to start on Ubuntu 24.04 with `GLIBC_2.40 not found`.
+4. **glibc compatibility (Debian 13 = glibc 2.41)**:
+   - If your local build machine has a **newer** glibc than Debian 13 (e.g. rolling distros with glibc 2.42+), dynamically linked `cargo build --release` binaries may fail to start on Debian 13 with a missing `GLIBC_2.42` symbol.
    - Fix by building a static musl binary:
      ```sh
      rustup target add x86_64-unknown-linux-musl
      # On Arch/Debian/etc., ensure musl-gcc or cargo-zigbuild/cross is installed if needed
      ./deploy.sh --target x86_64-unknown-linux-musl
      ```
-   - Alternatively, build on Ubuntu 24.04 (or inside an `ubuntu:24.04` container) and run `./deploy.sh --skip-build`.
+   - Alternatively, build on Debian 13 (or inside a `debian:13` container) and run `./deploy.sh --skip-build`.
 
 ## 1. Provision the Cluster
 
@@ -54,7 +54,7 @@ terraform apply -var worker_type=ccx23 -var trace_sample_ratio=0.0
 ```
 
 Useful flags:
-- `./deploy.sh --target x86_64-unknown-linux-musl` — cross-compile static musl binaries (recommended if local glibc > 2.39)
+- `./deploy.sh --target x86_64-unknown-linux-musl` — cross-compile static musl binaries (recommended if local glibc > 2.41)
 - `./deploy.sh --skip-build` — redeploy already-built binaries from `target/[<target>/]release/`
 - `./deploy.sh --ssh-key ~/.ssh/id_ed25519` — pass an explicit SSH identity
 

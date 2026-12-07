@@ -38,7 +38,7 @@ variable "subnet_cidr" {
 variable "server_image" {
   description = "OS image for all Quark servers."
   type        = string
-  default     = "ubuntu-24.04"
+  default     = "debian-13"
 }
 
 variable "coordinator_type" {
