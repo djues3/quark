@@ -1,7 +1,10 @@
 use std::{cmp::Ordering, range::Range, sync::Arc};
 
 use arrow::{
-    array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray},
+    array::{
+        Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray,
+        TimestampMicrosecondArray,
+    },
     buffer::NullBuffer,
 };
 
@@ -64,6 +67,41 @@ macro_rules! impl_numeric_value {
 impl_numeric_value!(i64, Int64Array, i64::cmp);
 // `total_cmp` defines a total ordering over floats
 impl_numeric_value!(f64, Float64Array, f64::total_cmp);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimestampMicros(pub i64);
+
+impl MinMaxValue for TimestampMicros {
+    type Array = TimestampMicrosecondArray;
+    type Input<'a> = i64;
+
+    fn downcast(array: &ArrayRef) -> Result<&Self::Array> {
+        match array.as_any().downcast_ref::<Self::Array>() {
+            Some(array) => Ok(array),
+            None => internal_err!("MIN/MAX expected TimestampMicrosecondArray"),
+        }
+    }
+
+    fn value<'a>(array: &'a Self::Array, row: usize) -> Self::Input<'a> {
+        array.value(row)
+    }
+
+    fn compare(value: Self::Input<'_>, current: &Self) -> Ordering {
+        value.cmp(&current.0)
+    }
+
+    fn replace(current: &mut Self, value: Self::Input<'_>) {
+        current.0 = value;
+    }
+
+    fn to_array(values: &[Self], validity: NullBuffer) -> Result<ArrayRef> {
+        let raw: Vec<i64> = values.iter().map(|v| v.0).collect();
+        Ok(Arc::new(TimestampMicrosecondArray::new(
+            raw.into(),
+            Some(validity),
+        )))
+    }
+}
 
 impl MinMaxValue for String {
     type Array = StringArray;

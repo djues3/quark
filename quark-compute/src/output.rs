@@ -3,7 +3,11 @@
 //! CSV headers are emitted once, only when there are output rows. Text is
 //! tab-delimited CSV without a header. CSV/text reject embedded record newlines.
 
-use crate::{Result, error::ComputeError, schema::Schema};
+use crate::{
+    Result,
+    error::ComputeError,
+    schema::{Schema, TIMESTAMP_DATA_TYPE},
+};
 use arrow::{
     array::{RecordBatch, StringArray},
     datatypes::DataType,
@@ -27,7 +31,8 @@ pub fn encode_batches(
         if !matches!(
             field.data_type(),
             DataType::Int64 | DataType::Float64 | DataType::Utf8 | DataType::Boolean
-        ) {
+        ) && *field.data_type() != TIMESTAMP_DATA_TYPE
+        {
             return Err(ComputeError::UnsupportedDataType(field.data_type().clone()));
         }
     }

@@ -82,8 +82,8 @@ impl Iterator for LimitIter {
         }
 
         loop {
-            match self.input.next()? {
-                Err(err) => return Some(Err(err)),
+            return match self.input.next()? {
+                Err(err) => Some(Err(err)),
                 Ok(batch) => {
                     let num_rows = batch.num_rows();
                     if num_rows == 0 {
@@ -99,11 +99,12 @@ impl Iterator for LimitIter {
                     let take = self.remaining.min(available);
                     self.remaining -= take;
                     if start == 0 && take == num_rows {
-                        return Some(Ok(batch));
+                        Some(Ok(batch))
+                    } else {
+                        Some(Ok(batch.slice(start, take)))
                     }
-                    return Some(Ok(batch.slice(start, take)));
                 }
-            }
+            };
         }
     }
 }

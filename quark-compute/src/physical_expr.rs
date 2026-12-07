@@ -4,6 +4,7 @@ use self::binary::Binary;
 use self::cast::Cast;
 use self::column::Column;
 use self::literal::Literal;
+use self::scalar_function::ScalarFunc;
 use self::unary::Unary;
 use crate::Result;
 use crate::columnar_value::ColumnarValue;
@@ -14,6 +15,7 @@ pub mod cast;
 pub mod column;
 mod display;
 pub mod literal;
+pub mod scalar_function;
 pub mod unary;
 
 pub(crate) use display::fmt_identifier;
@@ -25,6 +27,7 @@ pub enum PhysicalExpr {
     Cast(Cast),
     Unary(Unary),
     Binary(Binary),
+    ScalarFunction(ScalarFunc),
 }
 
 pub trait PhysicalExpression {
@@ -40,6 +43,7 @@ impl PhysicalExpression for PhysicalExpr {
             PhysicalExpr::Cast(cast) => cast.data_type(schema),
             PhysicalExpr::Unary(unary) => unary.data_type(schema),
             PhysicalExpr::Binary(binary) => binary.data_type(schema),
+            PhysicalExpr::ScalarFunction(func) => func.data_type(schema),
         }
     }
 
@@ -50,6 +54,7 @@ impl PhysicalExpression for PhysicalExpr {
             PhysicalExpr::Cast(cast) => cast.evaluate(batch),
             PhysicalExpr::Unary(unary) => unary.evaluate(batch),
             PhysicalExpr::Binary(binary) => binary.evaluate(batch),
+            PhysicalExpr::ScalarFunction(func) => func.evaluate(batch),
         }
     }
 }

@@ -9,12 +9,12 @@ use quark_plan::AggregateFunction;
 use super::Accumulator;
 use super::avg::AvgAccumulator;
 use super::count::{CountAccumulator, CountIfAccumulator};
-use super::min_max::{MaxAccumulator, MinAccumulator};
+use super::min_max::{MaxAccumulator, MinAccumulator, TimestampMicros};
 use super::sum::SumAccumulator;
 use crate::Result;
 use crate::error::ComputeError;
 use crate::physical_expr::{PhysicalExpr, PhysicalExpression, column::Column};
-use crate::schema::Schema;
+use crate::schema::{Schema, TIMESTAMP_DATA_TYPE};
 
 type AccumulatorFactory = Arc<dyn Fn() -> Box<dyn Accumulator> + Send + Sync>;
 
@@ -130,7 +130,12 @@ impl PhysicalAggregateExpr {
             }
             (
                 Min | Max,
-                Some(data_type @ (DataType::Int64 | DataType::Float64 | DataType::Utf8)),
+                Some(
+                    data_type @ (DataType::Int64
+                    | DataType::Float64
+                    | DataType::Utf8
+                    | DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None)),
+                ),
             ) => {
                 let factory: AccumulatorFactory = match (function, data_type) {
                     (Min, DataType::Int64) => Arc::new(|| Box::new(MinAccumulator::<i64>::new())),
@@ -139,6 +144,12 @@ impl PhysicalAggregateExpr {
                     (Max, DataType::Float64) => Arc::new(|| Box::new(MaxAccumulator::<f64>::new())),
                     (Min, DataType::Utf8) => Arc::new(|| Box::new(MinAccumulator::<String>::new())),
                     (Max, DataType::Utf8) => Arc::new(|| Box::new(MaxAccumulator::<String>::new())),
+                    (Min, dt) if *dt == TIMESTAMP_DATA_TYPE => {
+                        Arc::new(|| Box::new(MinAccumulator::<TimestampMicros>::new()))
+                    }
+                    (Max, dt) if *dt == TIMESTAMP_DATA_TYPE => {
+                        Arc::new(|| Box::new(MaxAccumulator::<TimestampMicros>::new()))
+                    }
                     _ => unreachable!(),
                 };
                 (

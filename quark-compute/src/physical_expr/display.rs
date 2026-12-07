@@ -1,5 +1,7 @@
 use std::fmt;
 
+use quark_plan::{DatePartUnit, ScalarFunction};
+
 use super::{BinaryOp, PhysicalExpr, UnaryOp};
 
 impl fmt::Display for PhysicalExpr {
@@ -18,10 +20,40 @@ impl fmt::Display for PhysicalExpr {
             }
             // Parentheses preserve expression grouping without depending on
             // SQL precedence rules, particularly for subtraction and division.
-            Self::Binary(binary) => {
+            PhysicalExpr::Binary(binary) => {
                 write!(f, "({} {} {})", binary.left(), binary.op(), binary.right())
             }
+            Self::ScalarFunction(func) => {
+                let name = match func.func() {
+                    ScalarFunction::ToTimestampSeconds => "to_timestamp_seconds".to_string(),
+                    ScalarFunction::DatePart(unit) => {
+                        format!("date_part({})", fmt_date_part_unit(unit))
+                    }
+                    ScalarFunction::DateTrunc(unit) => {
+                        format!("date_trunc({})", fmt_date_part_unit(unit))
+                    }
+                };
+                write!(f, "{name}(")?;
+                for (index, arg) in func.args().iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
+            }
         }
+    }
+}
+
+fn fmt_date_part_unit(unit: DatePartUnit) -> &'static str {
+    match unit {
+        DatePartUnit::Year => "year",
+        DatePartUnit::Month => "month",
+        DatePartUnit::Day => "day",
+        DatePartUnit::Hour => "hour",
+        DatePartUnit::Minute => "minute",
+        DatePartUnit::Second => "second",
     }
 }
 

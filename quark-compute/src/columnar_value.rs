@@ -3,13 +3,16 @@ use std::sync::Arc;
 use arrow::{
     array::{
         Array, ArrayData, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, Scalar,
-        StringArray, make_array,
+        StringArray, TimestampMicrosecondArray, make_array,
     },
     buffer::BooleanBuffer,
-    datatypes::{DataType, Float64Type, Int64Type},
+    datatypes::{DataType, Float64Type, Int64Type, TimestampMicrosecondType},
 };
 
-use crate::error::{ComputeError, Result};
+use crate::{
+    error::{ComputeError, Result},
+    schema::TIMESTAMP_DATA_TYPE,
+};
 
 /// The result of evaluating an expression.
 /// {`ColumnarValue::Scalar`] represents a single value repeated any number of times.
@@ -39,6 +42,8 @@ pub enum ScalarValue {
     Int64(Option<i64>),
     Float64(Option<f64>),
     Utf8(Option<String>),
+    /// UTC-naive timestamp in microseconds since the Unix epoch.
+    Timestamp(Option<i64>),
 }
 
 impl From<bool> for ScalarValue {
@@ -116,6 +121,10 @@ impl ScalarValue {
                 Some(v) => make_string_array(size, v),
                 None => make_null_array(&DataType::Utf8, size),
             },
+            ScalarValue::Timestamp(v) => match v {
+                Some(v) => make_timestamp_array(size, *v),
+                None => make_null_array(&TIMESTAMP_DATA_TYPE, size),
+            },
         })
     }
 
@@ -132,6 +141,7 @@ impl ScalarValue {
             ScalarValue::Int64(_) => DataType::Int64,
             ScalarValue::Float64(_) => DataType::Float64,
             ScalarValue::Utf8(_) => DataType::Utf8,
+            ScalarValue::Timestamp(_) => TIMESTAMP_DATA_TYPE,
         }
     }
 
@@ -154,6 +164,10 @@ impl ScalarValue {
                 let a = array.as_string::<i32>();
                 ScalarValue::Utf8(a.is_valid(index).then(|| a.value(index).to_owned()))
             }
+            dt if *dt == TIMESTAMP_DATA_TYPE => {
+                let a = array.as_primitive::<TimestampMicrosecondType>();
+                ScalarValue::Timestamp(a.is_valid(index).then(|| a.value(index)))
+            }
             other => return Err(ComputeError::UnsupportedDataType(other.clone())),
         })
     }
@@ -165,6 +179,7 @@ impl ScalarValue {
             ScalarValue::Int64(x) => x.is_none(),
             ScalarValue::Float64(x) => x.is_none(),
             ScalarValue::Utf8(x) => x.is_none(),
+            ScalarValue::Timestamp(x) => x.is_none(),
         }
     }
 
@@ -194,4 +209,8 @@ fn make_float64_array(size: usize, value: f64) -> ArrayRef {
 
 fn make_string_array(size: usize, value: &str) -> ArrayRef {
     Arc::new(StringArray::new_repeated(value, size))
+}
+
+fn make_timestamp_array(size: usize, value: i64) -> ArrayRef {
+    Arc::new(TimestampMicrosecondArray::from_value(value, size))
 }

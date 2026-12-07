@@ -55,6 +55,11 @@ fn references(expr: &Expr, columns: &mut HashSet<String>) {
             references(left, columns);
             references(right, columns);
         }
+        Expr::ScalarFunction { args, .. } => {
+            for arg in args {
+                references(arg, columns);
+            }
+        }
     }
 }
 

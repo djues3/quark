@@ -236,3 +236,20 @@ fn scan_write_preserves_all_outputs_unless_explicitly_projected() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn scalar_function_column_references_are_preserved_by_pruning() -> Result<()> {
+    let mut task = partial(
+        csv(),
+        vec![
+            plan::min(plan::date_trunc(
+                plan::DatePartUnit::Minute,
+                plan::to_timestamp_seconds(col("x")),
+            ))
+            .alias("min_bucket"),
+        ],
+    );
+    let projection = prepare_scan(&mut task)?.unwrap();
+    assert_eq!(projection.columns, vec![1]);
+    Ok(())
+}

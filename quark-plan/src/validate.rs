@@ -1,6 +1,6 @@
 use crate::{
-    AggregateExpr, AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, Schema, SortExpr,
-    UnaryOp,
+    AggregateExpr, AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, ScalarFunction,
+    Schema, SortExpr, UnaryOp,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -38,6 +38,12 @@ pub enum PlanError {
 
     #[error("sort requires at least one expression")]
     EmptySortExprs,
+
+    #[error("invalid arguments for scalar function {func:?}: {actual:?}")]
+    InvalidScalarFunction {
+        func: ScalarFunction,
+        actual: Vec<DataType>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, PlanError>;
@@ -86,6 +92,7 @@ pub fn infer_expr_type(schema: &Schema, expr: &Expr) -> Result<DataType> {
         }
         Expr::Unary { op, expr } => infer_unary_type(schema, *op, expr),
         Expr::Binary { op, left, right } => infer_binary_type(schema, *op, left, right),
+        Expr::ScalarFunction { func, args } => infer_scalar_function_type(schema, *func, args),
     }
 }
 
@@ -174,6 +181,30 @@ fn infer_unary_type(schema: &Schema, op: UnaryOp, expr: &Expr) -> Result<DataTyp
     match op {
         UnaryOp::Not => expect_type(DataType::Boolean, data_type).map(|()| DataType::Boolean),
         UnaryOp::IsNull | UnaryOp::IsNotNull => Ok(DataType::Boolean),
+    }
+}
+
+fn infer_scalar_function_type(
+    schema: &Schema,
+    func: ScalarFunction,
+    args: &[Expr],
+) -> Result<DataType> {
+    let arg_types = args
+        .iter()
+        .map(|arg| infer_expr_type(schema, arg))
+        .collect::<Result<Vec<_>>>()?;
+
+    match (func, arg_types.as_slice()) {
+        (
+            ScalarFunction::ToTimestampSeconds,
+            [DataType::Int64 | DataType::Utf8 | DataType::Timestamp],
+        ) => Ok(DataType::Timestamp),
+        (ScalarFunction::DatePart(_), [DataType::Timestamp]) => Ok(DataType::Int64),
+        (ScalarFunction::DateTrunc(_), [DataType::Timestamp]) => Ok(DataType::Timestamp),
+        _ => Err(PlanError::InvalidScalarFunction {
+            func,
+            actual: arg_types,
+        }),
     }
 }
 
@@ -291,6 +322,7 @@ fn literal_type(literal: &Literal) -> DataType {
         Literal::Int64(_) => DataType::Int64,
         Literal::Float64(_) => DataType::Float64,
         Literal::Boolean(_) => DataType::Boolean,
+        Literal::Timestamp(_) => DataType::Timestamp,
     }
 }
 
@@ -319,6 +351,8 @@ fn compatible_comparison(left: &DataType, right: &DataType) -> bool {
         || is_numeric(left) && is_numeric(right)
         || is_numeric(left) && *right == DataType::Utf8
         || *left == DataType::Utf8 && is_numeric(right)
+        || *left == DataType::Timestamp && *right == DataType::Utf8
+        || *left == DataType::Utf8 && *right == DataType::Timestamp
 }
 
 fn invalid_binary_op(op: BinaryOp, left: DataType, right: DataType) -> PlanError {
@@ -566,5 +600,79 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn timestamp_types_comparisons_aggregates_and_scalar_functions() {
+        let schema = Schema::new([
+            Field::new("epoch", DataType::Int64, false),
+            Field::new("iso", DataType::Utf8, true),
+            Field::new("ts", DataType::Timestamp, true),
+            Field::new("flag", DataType::Boolean, false),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            infer_expr_type(&schema, &crate::to_timestamp_seconds(col("epoch"))).unwrap(),
+            DataType::Timestamp
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &crate::to_timestamp_seconds(col("iso"))).unwrap(),
+            DataType::Timestamp
+        );
+        assert_eq!(
+            infer_expr_type(&schema, &crate::to_timestamp_seconds(col("ts"))).unwrap(),
+            DataType::Timestamp
+        );
+        assert!(infer_expr_type(&schema, &crate::to_timestamp_seconds(col("flag"))).is_err());
+
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::extract(crate::DatePartUnit::Minute, col("ts"))
+            )
+            .unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            infer_expr_type(
+                &schema,
+                &crate::date_trunc(crate::DatePartUnit::Minute, col("ts"))
+            )
+            .unwrap(),
+            DataType::Timestamp
+        );
+        assert!(
+            infer_expr_type(
+                &schema,
+                &crate::date_trunc(crate::DatePartUnit::Minute, col("epoch"))
+            )
+            .is_err()
+        );
+
+        // Timestamp comparisons accept Timestamp or Utf8 (coerced at lowering), but not Int64.
+        validate_predicate(&schema, &col("ts").gt_eq(lit("2013-07-14 00:00:00"))).unwrap();
+        validate_predicate(
+            &schema,
+            &col("ts").lt(lit(Literal::timestamp_seconds(1_373_834_327).unwrap())),
+        )
+        .unwrap();
+        assert!(validate_predicate(&schema, &col("ts").eq(lit(0_i64))).is_err());
+
+        // MIN/MAX accept Timestamp; SUM/AVG reject it.
+        let agg = aggregate_schema(
+            &schema,
+            &[crate::date_trunc(crate::DatePartUnit::Minute, col("ts")).alias("m")],
+            &[
+                crate::min(col("ts")).alias("min_ts"),
+                crate::max(col("ts")).alias("max_ts"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(agg.field("m").unwrap().data_type, DataType::Timestamp);
+        assert_eq!(agg.field("min_ts").unwrap().data_type, DataType::Timestamp);
+        assert_eq!(agg.field("max_ts").unwrap().data_type, DataType::Timestamp);
+        assert!(aggregate_schema(&schema, &[], &[crate::sum(col("ts")).alias("s")]).is_err());
+        assert!(aggregate_schema(&schema, &[], &[crate::avg(col("ts")).alias("a")]).is_err());
     }
 }

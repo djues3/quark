@@ -1091,3 +1091,84 @@ async fn distributed_bare_limit_over_scan_and_aggregate_and_bare_sort_rejected()
         "{state:?}"
     );
 }
+
+#[tokio::test]
+async fn distributed_timestamp_csv_jsonl_temporal_functions_aggregates_and_top_k() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+
+    let ts_schema = Schema::new([
+        Field::new("epoch", DataType::Int64, false),
+        Field::new("ts", DataType::Timestamp, true),
+    ])
+    .unwrap();
+
+    // 1373834327 = 2013-07-14T20:38:47Z
+    // 1373834300 = 2013-07-14T20:38:20Z
+    // 1373834345 = 2013-07-14T20:39:05Z
+    // 1373832000 = 2013-07-14T20:00:00Z (filtered out by > 2013-07-14 20:00:00)
+    let csv = concat!(
+        "epoch,ts\n",
+        "1373834327,2013-07-14 20:38:47\n",
+        "1373834300,2013-07-14 20:38:20\n",
+        "1373834345,2013-07-14 20:39:05\n",
+        "1373832000,2013-07-14 20:00:00\n",
+    );
+    upload(&cluster, "ts_csv", csv.as_bytes(), 40).await;
+
+    let ctx = context(&cluster).await;
+    let job = ctx
+        .csv("/events/ts_csv", ts_schema.clone())
+        .filter(col("ts").gt(lit("2013-07-14 20:00:00")))
+        .unwrap()
+        .aggregate(
+            [
+                date_trunc(DatePartUnit::Minute, to_timestamp_seconds(col("epoch")))
+                    .alias("bucket"),
+                extract(DatePartUnit::Minute, col("ts")).alias("minute"),
+            ],
+            [
+                count().alias("cnt"),
+                min(col("ts")).alias("min_ts"),
+                max(col("ts")).alias("max_ts"),
+            ],
+        )
+        .unwrap()
+        .top_k([asc(col("bucket"))], 10)
+        .unwrap()
+        .save("/out/ts_csv", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job.job_id).await;
+
+    assert_eq!(
+        ordered_output(&cluster, "ts_csv").await,
+        vec![
+            r#"{"bucket":"2013-07-14T20:38:00","minute":38,"cnt":2,"min_ts":"2013-07-14T20:38:20","max_ts":"2013-07-14T20:38:47"}"#,
+            r#"{"bucket":"2013-07-14T20:39:00","minute":39,"cnt":1,"min_ts":"2013-07-14T20:39:05","max_ts":"2013-07-14T20:39:05"}"#,
+        ]
+    );
+
+    // Also verify JSONL input + CSV output with Timestamp columns.
+    let jsonl = concat!(
+        r#"{"epoch":1373834327,"ts":"2013-07-14T20:38:47"}"#,
+        "\n",
+        r#"{"epoch":1373834345,"ts":"2013-07-14T20:39:05"}"#,
+        "\n",
+    );
+    upload(&cluster, "ts_jsonl", jsonl.as_bytes(), 60).await;
+    let jsonl_job = ctx
+        .json_lines("/events/ts_jsonl", ts_schema)
+        .top_k([desc(col("ts"))], 1)
+        .unwrap()
+        .save("/out/ts_jsonl", OutputFormat::Csv)
+        .await
+        .unwrap();
+    success(&cluster, &jsonl_job.job_id).await;
+
+    assert_eq!(
+        ordered_output(&cluster, "ts_jsonl").await,
+        vec!["epoch,ts", "1373834345,2013-07-14T20:39:05"]
+    );
+}

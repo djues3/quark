@@ -10,6 +10,8 @@ pub enum DataType {
     Int64,
     Float64,
     Boolean,
+    /// UTC-naive timestamp with microsecond precision (microseconds since Unix epoch).
+    Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

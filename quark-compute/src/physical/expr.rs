@@ -5,9 +5,14 @@ use quark_plan::Expr;
 
 use crate::physical_expr::{
     BinaryOp, PhysicalExpr, PhysicalExpression, UnaryOp, binary::Binary, cast::Cast,
-    column::Column, literal::Literal, unary::Unary,
+    column::Column, literal::Literal, scalar_function::ScalarFunc, unary::Unary,
 };
-use crate::{Result, columnar_value::ScalarValue, error::ComputeError, schema::Schema};
+use crate::{
+    Result,
+    columnar_value::ScalarValue,
+    error::ComputeError,
+    schema::{Schema, TIMESTAMP_DATA_TYPE},
+};
 
 pub(super) fn plan_error(message: impl Into<String>) -> ComputeError {
     ComputeError::PlanError(message.into())
@@ -22,7 +27,8 @@ pub(super) fn validate_schema(schema: &Schema) -> Result<()> {
         if !matches!(
             field.data_type(),
             DataType::Int64 | DataType::Float64 | DataType::Utf8 | DataType::Boolean
-        ) {
+        ) && *field.data_type() != TIMESTAMP_DATA_TYPE
+        {
             return Err(plan_error(format!(
                 "Unsupported raw type {:?}",
                 field.data_type()
@@ -65,6 +71,7 @@ pub(super) fn lower_expr(expr: &Expr, schema: &Schema) -> Result<PhysicalExpr> {
             quark_plan::Literal::Int64(v) => ScalarValue::Int64(Some(*v)),
             quark_plan::Literal::Float64(v) => ScalarValue::Float64(Some(*v)),
             quark_plan::Literal::Boolean(v) => ScalarValue::Boolean(Some(*v)),
+            quark_plan::Literal::Timestamp(v) => ScalarValue::Timestamp(Some(*v)),
         })),
         Expr::Alias { expr, .. } => lower_expr(expr, schema)?,
         Expr::Cast { expr, data_type } => {
@@ -74,6 +81,7 @@ pub(super) fn lower_expr(expr: &Expr, schema: &Schema) -> Result<PhysicalExpr> {
                 quark_plan::DataType::Float64 => DataType::Float64,
                 quark_plan::DataType::Utf8 => DataType::Utf8,
                 quark_plan::DataType::Boolean => DataType::Boolean,
+                quark_plan::DataType::Timestamp => TIMESTAMP_DATA_TYPE,
             };
             if !arrow::compute::can_cast_types(&child.data_type(schema)?, &target) {
                 return Err(plan_error("Unsupported cast"));
@@ -122,6 +130,12 @@ pub(super) fn lower_expr(expr: &Expr, schema: &Schema) -> Result<PhysicalExpr> {
                         DataType::Int64
                     }
                 }
+                _ if comparison
+                    && ((lt == TIMESTAMP_DATA_TYPE && rt == DataType::Utf8)
+                        || (lt == DataType::Utf8 && rt == TIMESTAMP_DATA_TYPE)) =>
+                {
+                    TIMESTAMP_DATA_TYPE
+                }
                 _ => {
                     return Err(plan_error(format!(
                         "Invalid {op:?} operands {lt:?}, {rt:?}"
@@ -150,6 +164,15 @@ pub(super) fn lower_expr(expr: &Expr, schema: &Schema) -> Result<PhysicalExpr> {
                 L::Divide => BinaryOp::Divide,
             };
             PhysicalExpr::Binary(Binary::new(op, left, right))
+        }
+        Expr::ScalarFunction { func, args } => {
+            let lowered_args = args
+                .iter()
+                .map(|arg| Ok(Arc::new(lower_expr(arg, schema)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let func_expr = ScalarFunc::new(*func, lowered_args);
+            func_expr.data_type(schema)?;
+            PhysicalExpr::ScalarFunction(func_expr)
         }
     })
 }

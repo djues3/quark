@@ -11,6 +11,39 @@ pub enum Literal {
     Int64(i64),
     Float64(f64),
     Boolean(bool),
+    /// UTC-naive timestamp in microseconds since the Unix epoch.
+    Timestamp(i64),
+}
+
+impl Literal {
+    #[must_use]
+    pub fn timestamp_micros(micros: i64) -> Self {
+        Self::Timestamp(micros)
+    }
+
+    /// Creates a `Timestamp` literal from whole seconds since the Unix epoch.
+    /// Returns `None` if multiplying by 1,000,000 overflows `i64`.
+    #[must_use]
+    pub fn timestamp_seconds(seconds: i64) -> Option<Self> {
+        seconds.checked_mul(1_000_000).map(Self::Timestamp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DatePartUnit {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ScalarFunction {
+    ToTimestampSeconds,
+    DatePart(DatePartUnit),
+    DateTrunc(DatePartUnit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,6 +91,10 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    ScalarFunction {
+        func: ScalarFunction,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -103,6 +140,35 @@ pub fn col(name: impl Into<String>) -> Expr {
 #[must_use]
 pub fn lit(value: impl Into<Literal>) -> Expr {
     Expr::Literal(value.into())
+}
+
+#[must_use]
+pub fn to_timestamp_seconds(expr: impl Into<Expr>) -> Expr {
+    Expr::ScalarFunction {
+        func: ScalarFunction::ToTimestampSeconds,
+        args: vec![expr.into()],
+    }
+}
+
+#[must_use]
+pub fn date_part(unit: DatePartUnit, expr: impl Into<Expr>) -> Expr {
+    Expr::ScalarFunction {
+        func: ScalarFunction::DatePart(unit),
+        args: vec![expr.into()],
+    }
+}
+
+#[must_use]
+pub fn extract(unit: DatePartUnit, expr: impl Into<Expr>) -> Expr {
+    date_part(unit, expr)
+}
+
+#[must_use]
+pub fn date_trunc(unit: DatePartUnit, expr: impl Into<Expr>) -> Expr {
+    Expr::ScalarFunction {
+        func: ScalarFunction::DateTrunc(unit),
+        args: vec![expr.into()],
+    }
 }
 
 #[must_use]

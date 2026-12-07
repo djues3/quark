@@ -4,6 +4,11 @@ use arrow::datatypes as arrow;
 
 pub type Schema = arrow::SchemaRef;
 
+/// Canonical Arrow representation for [`quark_plan::DataType::Timestamp`]:
+/// UTC-naive microseconds since the Unix epoch.
+pub const TIMESTAMP_DATA_TYPE: arrow::DataType =
+    arrow::DataType::Timestamp(arrow::TimeUnit::Microsecond, None);
+
 /// Converts a [`quark_plan::Schema`] into an [`arrow::datatypes::SchemaRef`]
 pub fn to_arrow_schema(schema: &quark_plan::Schema) -> arrow::SchemaRef {
     schema.to_arrow_schema()
@@ -50,6 +55,7 @@ impl DataTypeExt for quark_plan::DataType {
             quark_plan::DataType::Int64 => arrow::DataType::Int64,
             quark_plan::DataType::Float64 => arrow::DataType::Float64,
             quark_plan::DataType::Boolean => arrow::DataType::Boolean,
+            quark_plan::DataType::Timestamp => TIMESTAMP_DATA_TYPE,
         }
     }
 }

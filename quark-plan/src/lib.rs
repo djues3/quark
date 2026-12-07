@@ -10,8 +10,9 @@ pub use codec::{
     encode_physical_task_plan, encode_plan,
 };
 pub use expr::{
-    AggregateExpr, AggregateFunction, BinaryOp, Expr, Literal, SortExpr, UnaryOp, asc, avg, col,
-    count, count_if, desc, lit, max, min, sum,
+    AggregateExpr, AggregateFunction, BinaryOp, DatePartUnit, Expr, Literal, ScalarFunction,
+    SortExpr, UnaryOp, asc, avg, col, count, count_if, date_part, date_trunc, desc, extract, lit,
+    max, min, sum, to_timestamp_seconds,
 };
 pub use logical::{CsvOptions, JobPlan, LogicalPlan, OutputFormat, Sink, SourceFormat};
 pub use physical::{

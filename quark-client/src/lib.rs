@@ -26,8 +26,9 @@ pub use writer::{BlockWriter, BlockWriterConfig};
 pub mod prelude {
     pub use crate::{Dataset, JobSubmission, QuarkContext, Result};
     pub use quark_plan::{
-        AggregateExpr, AggregateFunction, CsvOptions, DataType, Expr, Field, JobPlan, Literal,
-        LogicalPlan, OutputFormat, Schema, Sink, SortExpr, asc, avg, col, count, count_if, desc,
-        lit, max, min, sum,
+        AggregateExpr, AggregateFunction, CsvOptions, DataType, DatePartUnit, Expr, Field, JobPlan,
+        Literal, LogicalPlan, OutputFormat, ScalarFunction, Schema, Sink, SortExpr, asc, avg, col,
+        count, count_if, date_part, date_trunc, desc, extract, lit, max, min, sum,
+        to_timestamp_seconds,
     };
 }

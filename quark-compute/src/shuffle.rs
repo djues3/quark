@@ -3,7 +3,7 @@
 //! Hash contract v2: SHA-256 from the workspace's sha2 crate, over
 //! `quark-shuffle-v2\0`, then the key count as little-endian
 //! u64, then keys in tuple order. Each key starts with a type tag (Int64=1,
-//! Float64=2, Utf8=3, Boolean=4) and a validity byte (null=0, present=1).
+//! Float64=2, Utf8=3, Boolean=4, Timestamp=5) and a validity byte (null=0, present=1).
 //! Present numbers use eight little-endian bytes, strings use a little-endian
 //! u64 byte length followed by UTF-8, and booleans use one byte (false=0/true=1).
 //! Floats preserve all bits, including signed zeros and NaN payloads, matching
@@ -25,14 +25,17 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
-    UInt64Array,
+    TimestampMicrosecondArray, UInt64Array,
 };
 use arrow::compute::{TakeOptions, take};
 use arrow::datatypes::DataType;
 use quark_plan::ShuffleSpec;
 use sha2::{Digest, Sha256};
 
-use crate::{Result, aggregate::physical::AggregateStateLayout, error::ComputeError};
+use crate::{
+    Result, aggregate::physical::AggregateStateLayout, error::ComputeError,
+    schema::TIMESTAMP_DATA_TYPE,
+};
 
 #[derive(Debug)]
 pub struct PartitionBatch {
@@ -52,7 +55,8 @@ impl ShufflePartitioner {
             if !matches!(
                 field.data_type(),
                 DataType::Int64 | DataType::Float64 | DataType::Utf8 | DataType::Boolean
-            ) {
+            ) && *field.data_type() != TIMESTAMP_DATA_TYPE
+            {
                 return Err(ComputeError::UnsupportedDataType(field.data_type().clone()));
             }
         }
@@ -156,6 +160,7 @@ enum KeyColumn<'a> {
     Float64(&'a Float64Array),
     Utf8(&'a StringArray),
     Boolean(&'a BooleanArray),
+    Timestamp(&'a TimestampMicrosecondArray),
 }
 
 impl<'a> KeyColumn<'a> {
@@ -173,6 +178,9 @@ impl<'a> KeyColumn<'a> {
         if let Some(array) = any.downcast_ref::<BooleanArray>() {
             return Ok(Self::Boolean(array));
         }
+        if let Some(array) = any.downcast_ref::<TimestampMicrosecondArray>() {
+            return Ok(Self::Timestamp(array));
+        }
         Err(ComputeError::UnsupportedDataType(array.data_type().clone()))
     }
 
@@ -182,6 +190,7 @@ impl<'a> KeyColumn<'a> {
             Self::Float64(a) => (2, *a),
             Self::Utf8(a) => (3, *a),
             Self::Boolean(a) => (4, *a),
+            Self::Timestamp(a) => (5, *a),
         };
         hash.update([tag, u8::from(!array.is_null(row))]);
         if array.is_null(row) {
@@ -196,6 +205,7 @@ impl<'a> KeyColumn<'a> {
                 hash.update(value);
             }
             Self::Boolean(a) => hash.update([u8::from(a.value(row))]),
+            Self::Timestamp(a) => hash.update(a.value(row).to_le_bytes()),
         }
     }
 }

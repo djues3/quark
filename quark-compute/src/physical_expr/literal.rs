@@ -26,6 +26,7 @@ impl std::fmt::Display for Literal {
             ScalarValue::Int64(Some(value)) => write!(f, "{value}"),
             ScalarValue::Float64(Some(value)) => write!(f, "{value}"),
             ScalarValue::Utf8(Some(value)) => write!(f, "{value:?}"),
+            ScalarValue::Timestamp(Some(value)) => write!(f, "TIMESTAMP({value}us)"),
             value => write!(f, "NULL::{}", value.data_type()),
         }
     }
