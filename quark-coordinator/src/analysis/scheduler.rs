@@ -291,11 +291,18 @@ impl AnalysisJobManager {
         for (stage_id, depends_on, task_ids) in ready_stages {
             info!(stage_id, tasks = task_ids.len(), depends_on = ?depends_on,
                 "Analysis stage ready for dispatch");
-            let is_final = task_ids
+            let is_consumer = task_ids
                 .first()
                 .and_then(|id| self.tasks.get(id))
-                .is_some_and(|task| task.kind == super::TaskKind::FinalAggregate);
-            if (is_final || !depends_on.is_empty())
+                .is_some_and(|task| {
+                    matches!(
+                        task.kind,
+                        super::TaskKind::FinalAggregate
+                            | super::TaskKind::FinalAggregateLimit
+                            | super::TaskKind::MergeLimit
+                    )
+                });
+            if (is_consumer || !depends_on.is_empty())
                 && let Err(error) = self.populate_final_stage_inputs(job_id, &depends_on, &task_ids)
             {
                 if let Some(task_id) = task_ids.first() {
@@ -324,9 +331,32 @@ impl AnalysisJobManager {
         depends_on: &[u32],
         task_ids: &[String],
     ) -> Result<(), String> {
+        let first_kind = task_ids
+            .first()
+            .and_then(|id| self.tasks.get(id))
+            .map(|task| task.kind)
+            .ok_or("Missing consumer task")?;
+        match first_kind {
+            super::TaskKind::FinalAggregate | super::TaskKind::FinalAggregateLimit => {
+                self.populate_aggregate_stage_inputs(job_id, depends_on, task_ids, first_kind)
+            }
+            super::TaskKind::MergeLimit => {
+                self.populate_merge_limit_inputs(job_id, depends_on, task_ids)
+            }
+            _ => Err("Unexpected consumer stage task kind".into()),
+        }
+    }
+
+    fn populate_aggregate_stage_inputs(
+        &self,
+        job_id: &str,
+        depends_on: &[u32],
+        task_ids: &[String],
+        expected_kind: super::TaskKind,
+    ) -> Result<(), String> {
         let artifacts = self.shuffle_artifacts_for(job_id, depends_on);
         debug!(%job_id, artifacts = artifacts.len(), reducers = task_ids.len(),
-            "Preparing analysis final stage inputs");
+            "Preparing analysis aggregate consumer stage inputs");
         let mut destinations = std::collections::BTreeSet::new();
         let mut prepared = Vec::new();
         let mut aggregate_contract = None;
@@ -335,18 +365,33 @@ impl AnalysisJobManager {
             let mut physical_plan = decode_physical_task_plan(&task.command.execution_plan)
                 .map_err(|error| error.to_string())?;
             validate_task_identity(&task, &physical_plan)?;
-            if task.job_id != job_id || task.kind != super::TaskKind::FinalAggregate {
+            if task.job_id != job_id || task.kind != expected_kind {
                 return Err(format!("Invalid final task {task_id}"));
             }
-            let PhysicalTaskKind::FinalAggregate {
-                inputs,
-                group_exprs,
-                aggr_exprs,
-                aggregate_input_schema,
-                ..
-            } = &mut physical_plan.kind
-            else {
-                return Err("Expected FinalAggregate task".into());
+            let (inputs, group_exprs, aggr_exprs, aggregate_input_schema) = match &mut physical_plan
+                .kind
+            {
+                PhysicalTaskKind::FinalAggregate {
+                    inputs,
+                    group_exprs,
+                    aggr_exprs,
+                    aggregate_input_schema,
+                    ..
+                } => (inputs, group_exprs, aggr_exprs, aggregate_input_schema),
+                PhysicalTaskKind::FinalAggregateLimit {
+                    inputs,
+                    group_exprs,
+                    aggr_exprs,
+                    aggregate_input_schema,
+                    shuffle,
+                    ..
+                } => {
+                    if shuffle.partition_count != 1 {
+                        return Err("FinalAggregateLimit must target 1 shuffle partition".into());
+                    }
+                    (inputs, group_exprs, aggr_exprs, aggregate_input_schema)
+                }
+                _ => return Err("Expected FinalAggregate or FinalAggregateLimit task".into()),
             };
             let contract = (
                 aggregate_input_schema.clone(),
@@ -428,12 +473,154 @@ impl AnalysisJobManager {
         Ok(())
     }
 
-    fn shuffle_artifacts_for(&self, job_id: &str, stage_ids: &[u32]) -> Vec<ShuffleInput> {
+    fn populate_merge_limit_inputs(
+        &self,
+        job_id: &str,
+        depends_on: &[u32],
+        task_ids: &[String],
+    ) -> Result<(), String> {
+        if task_ids.len() != 1 {
+            return Err("MergeLimit stage must have exactly one task".into());
+        }
+        let task_id = &task_ids[0];
+        let artifacts = self.shuffle_artifacts_for(job_id, depends_on);
+        debug!(%job_id, artifacts = artifacts.len(), "Preparing MergeLimit stage inputs");
+
+        let task = self.tasks.get(task_id).ok_or("Missing MergeLimit task")?;
+        let mut physical_plan = decode_physical_task_plan(&task.command.execution_plan)
+            .map_err(|error| error.to_string())?;
+        validate_task_identity(&task, &physical_plan)?;
+        if task.job_id != job_id
+            || task.kind != super::TaskKind::MergeLimit
+            || task.partition_index != 0
+        {
+            return Err(format!("Invalid MergeLimit task {task_id}"));
+        }
+        let PhysicalTaskKind::MergeLimit {
+            input_schema,
+            order_by,
+            limit,
+            offset,
+            inputs,
+            ..
+        } = &mut physical_plan.kind
+        else {
+            return Err("Expected MergeLimit task".into());
+        };
+        let expected_producer_limit = limit
+            .checked_add(*offset)
+            .ok_or("MergeLimit limit + offset overflow")?;
+        let expected_producer_limit = if *limit == 0 {
+            0
+        } else {
+            expected_producer_limit
+        };
+        if artifacts
+            .iter()
+            .any(|artifact| artifact.partition_index != 0)
+        {
+            return Err("MergeLimit shuffle artifact has invalid partition index".into());
+        }
+        let expected_schema = input_schema.clone();
+        let expected_order_by = order_by.clone();
+        *inputs = artifacts;
+        let encoded =
+            encode_physical_task_plan(&physical_plan).map_err(|error| error.to_string())?;
+        drop(task);
+
+        for producer in self
+            .tasks
+            .iter()
+            .filter(|task| task.job_id == job_id && depends_on.contains(&task.stage_id))
+        {
+            let plan = decode_physical_task_plan(&producer.command.execution_plan)
+                .map_err(|error| error.to_string())?;
+            validate_task_identity(&producer, &plan)?;
+            if producer.status != proto::AnalysisTaskStatus::Succeeded {
+                return Err(format!(
+                    "Dependency {} is not a successful limit producer task",
+                    producer.task_id
+                ));
+            }
+            match plan.kind {
+                PhysicalTaskKind::PartialLimit {
+                    input,
+                    order_by,
+                    limit,
+                    shuffle,
+                    ..
+                } => {
+                    if shuffle.partition_count != 1 {
+                        return Err("PartialLimit producer must have 1 shuffle partition".into());
+                    }
+                    let schema =
+                        quark_plan::scan_schema(&input).map_err(|error| error.to_string())?;
+                    if schema != expected_schema
+                        || order_by != expected_order_by
+                        || limit != expected_producer_limit
+                    {
+                        return Err("PartialLimit/MergeLimit contracts differ".into());
+                    }
+                }
+                PhysicalTaskKind::FinalAggregateLimit {
+                    aggregate_input_schema,
+                    group_exprs,
+                    aggr_exprs,
+                    order_by,
+                    limit,
+                    shuffle,
+                    ..
+                } => {
+                    if shuffle.partition_count != 1 {
+                        return Err(
+                            "FinalAggregateLimit producer must have 1 shuffle partition".into()
+                        );
+                    }
+                    let schema = quark_plan::aggregate_schema(
+                        &aggregate_input_schema,
+                        &group_exprs,
+                        &aggr_exprs,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if schema != expected_schema
+                        || order_by != expected_order_by
+                        || limit != expected_producer_limit
+                    {
+                        return Err("FinalAggregateLimit/MergeLimit contracts differ".into());
+                    }
+                }
+                _ => {
+                    return Err(
+                        "Expected PartialLimit or FinalAggregateLimit dependency for MergeLimit"
+                            .into(),
+                    );
+                }
+            }
+        }
+
         self.tasks
+            .get_mut(task_id)
+            .ok_or("Missing MergeLimit task")?
+            .command
+            .execution_plan = encoded;
+        Ok(())
+    }
+
+    fn shuffle_artifacts_for(&self, job_id: &str, stage_ids: &[u32]) -> Vec<ShuffleInput> {
+        let mut artifacts: Vec<ShuffleInput> = self
+            .tasks
             .iter()
             .filter(|task| task.job_id == job_id && stage_ids.contains(&task.stage_id))
             .flat_map(|task| task.shuffle_artifacts.clone())
-            .collect()
+            .collect();
+        artifacts.sort_by(|a, b| {
+            (a.stage_id, a.partition_index, a.path.as_str()).cmp(&(
+                b.stage_id,
+                b.partition_index,
+                b.path.as_str(),
+            ))
+        });
+        artifacts
     }
 
     fn stage_succeeded(&self, stage: &StageState) -> bool {
@@ -604,16 +791,28 @@ fn validate_artifacts(
     let plan = decode_physical_task_plan(&task.command.execution_plan)
         .map_err(|error| error.to_string())?;
     validate_task_identity(task, &plan)?;
-    if artifacts.is_empty() && matches!(plan.kind, PhysicalTaskKind::FinalAggregate { .. }) {
+    if artifacts.is_empty()
+        && matches!(
+            plan.kind,
+            PhysicalTaskKind::FinalAggregate { .. } | PhysicalTaskKind::MergeLimit { .. }
+        )
+    {
         return Ok(());
     }
-    let PhysicalTaskKind::PartialAggregate {
-        shuffle,
-        group_exprs,
-        ..
-    } = plan.kind
-    else {
-        return Err("Only partial tasks may report shuffle artifacts".into());
+    let (shuffle, single_partition) = match &plan.kind {
+        PhysicalTaskKind::PartialAggregate {
+            shuffle,
+            group_exprs,
+            ..
+        } => (shuffle, group_exprs.is_empty()),
+        PhysicalTaskKind::PartialLimit { shuffle, .. }
+        | PhysicalTaskKind::FinalAggregateLimit { shuffle, .. } => {
+            if shuffle.partition_count != 1 {
+                return Err("Limit shuffle producer must have partition_count == 1".into());
+            }
+            (shuffle, true)
+        }
+        _ => return Err("Only shuffle producer tasks may report shuffle artifacts".into()),
     };
     let mut partitions = std::collections::BTreeSet::new();
     for artifact in artifacts {
@@ -625,7 +824,7 @@ fn validate_artifacts(
         }
         if artifact.stage_id != task.stage_id
             || artifact.partition_index >= shuffle.partition_count
-            || (group_exprs.is_empty() && artifact.partition_index != 0)
+            || (single_partition && artifact.partition_index != 0)
             || !partitions.insert(artifact.partition_index)
         {
             return Err("Invalid shuffle artifact partition topology".into());
@@ -648,15 +847,22 @@ fn validate_artifacts(
     Ok(())
 }
 
+fn task_kind_for_plan(kind: &PhysicalTaskKind) -> super::TaskKind {
+    match kind {
+        PhysicalTaskKind::ScanWrite { .. } => super::TaskKind::ScanWrite,
+        PhysicalTaskKind::PartialAggregate { .. } => super::TaskKind::PartialAggregate,
+        PhysicalTaskKind::FinalAggregate { .. } => super::TaskKind::FinalAggregate,
+        PhysicalTaskKind::PartialLimit { .. } => super::TaskKind::PartialLimit,
+        PhysicalTaskKind::FinalAggregateLimit { .. } => super::TaskKind::FinalAggregateLimit,
+        PhysicalTaskKind::MergeLimit { .. } => super::TaskKind::MergeLimit,
+    }
+}
+
 fn validate_task_identity(
     task: &super::TaskState,
     plan: &quark_plan::PhysicalTaskPlan,
 ) -> Result<(), String> {
-    let kind = match plan.kind {
-        PhysicalTaskKind::ScanWrite { .. } => super::TaskKind::ScanWrite,
-        PhysicalTaskKind::PartialAggregate { .. } => super::TaskKind::PartialAggregate,
-        PhysicalTaskKind::FinalAggregate { .. } => super::TaskKind::FinalAggregate,
-    };
+    let kind = task_kind_for_plan(&plan.kind);
     if plan.job_id != task.job_id
         || plan.task_id != task.task_id
         || plan.stage_id != task.stage_id
@@ -672,7 +878,8 @@ fn validate_task_identity(
         ));
     }
     if let PhysicalTaskKind::ScanWrite { source, .. }
-    | PhysicalTaskKind::PartialAggregate { source, .. } = &plan.kind
+    | PhysicalTaskKind::PartialAggregate { source, .. }
+    | PhysicalTaskKind::PartialLimit { source, .. } = &plan.kind
         && (source.partition_index != task.partition_index
             || source.block_id != task.partition_path)
     {

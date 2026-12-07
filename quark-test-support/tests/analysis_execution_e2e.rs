@@ -861,3 +861,233 @@ async fn compute_and_upload_errors_report_failure_not_success() {
         "{state:?}"
     );
 }
+
+async fn ordered_output(cluster: &Cluster, name: &str) -> Vec<String> {
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(122))
+        .await
+        .unwrap();
+    let mut reader = BlockReader::new(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(456),
+    )
+    .await
+    .unwrap();
+    let mut entries = client
+        .list_directory(&format!("/out/{name}"))
+        .await
+        .unwrap();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut lines = Vec::new();
+    for entry in entries {
+        let bytes = reader
+            .read_to_bytes(&format!("/out/{name}/{}", entry.name))
+            .await
+            .unwrap();
+        lines.extend(String::from_utf8(bytes).unwrap().lines().map(str::to_owned));
+    }
+    lines
+}
+
+#[tokio::test]
+async fn distributed_scan_top_k_with_offset_and_null_order() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+    let csv = concat!(
+        "key,n,flag\n",
+        "e,50,true\n",
+        "b,20,false\n",
+        "z,,true\n",
+        "d,40,true\n",
+        "a,10,false\n",
+        "c,30,true\n",
+        "f,60,false\n",
+    );
+    // Small block size forces multi-block scan across workers
+    upload(&cluster, "scan_topk", csv.as_bytes(), 24).await;
+
+    let ctx = context(&cluster).await;
+    let job = ctx
+        .csv("/events/scan_topk", structured_schema())
+        .sort([desc(col("n"))])
+        .unwrap()
+        .limit_with_offset(3, 1)
+        .unwrap()
+        .save("/out/scan_topk", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job.job_id).await;
+
+    // n DESC NULLS LAST: 60, 50, 40, 30, 20, 10, null -> offset 1, limit 3 -> 50, 40, 30
+    assert_eq!(
+        ordered_output(&cluster, "scan_topk").await,
+        vec![
+            r#"{"key":"e","n":50,"flag":true}"#,
+            r#"{"key":"d","n":40,"flag":true}"#,
+            r#"{"key":"c","n":30,"flag":true}"#,
+        ]
+    );
+
+    // NULLS FIRST puts the null row at the front
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(122))
+        .await
+        .unwrap();
+    client.create_directory("/out/scan_topk_nf").await.unwrap();
+    let job_nf = ctx
+        .csv("/events/scan_topk", structured_schema())
+        .top_k([asc(col("n")).nulls_first()], 2)
+        .unwrap()
+        .save("/out/scan_topk_nf", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job_nf.job_id).await;
+    assert_eq!(
+        ordered_output(&cluster, "scan_topk_nf").await,
+        vec![
+            r#"{"key":"z","n":null,"flag":true}"#,
+            r#"{"key":"a","n":10,"flag":false}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn distributed_group_by_top_k_three_stage_execution() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+    let csv = concat!(
+        "key,n,flag\n",
+        "alpha,1,true\n",
+        "beta,2,true\n",
+        "alpha,3,true\n",
+        "gamma,4,true\n",
+        "alpha,5,true\n",
+        "beta,6,true\n",
+        "delta,7,true\n",
+        "alpha,8,true\n",
+        "gamma,9,true\n",
+        "gamma,10,true\n",
+    );
+    // Counts: alpha=4, gamma=3, beta=2, delta=1
+    upload(&cluster, "agg_topk", csv.as_bytes(), 24).await;
+
+    let ctx = context(&cluster).await;
+    let job = ctx
+        .csv("/events/agg_topk", structured_schema())
+        .aggregate(
+            [col("key")],
+            [count().alias("cnt"), sum(col("n")).alias("total")],
+        )
+        .unwrap()
+        .sort([desc(col("cnt"))])
+        .unwrap()
+        .limit_with_offset(2, 1)
+        .unwrap()
+        .save("/out/agg_topk", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &job.job_id).await;
+
+    // Ordered DESC by cnt: alpha(4), gamma(3), beta(2), delta(1) -> offset 1, limit 2 -> gamma(3), beta(2)
+    assert_eq!(
+        ordered_output(&cluster, "agg_topk").await,
+        vec![
+            r#"{"key":"gamma","cnt":3,"total":23}"#,
+            r#"{"key":"beta","cnt":2,"total":8}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn distributed_bare_limit_over_scan_and_aggregate_and_bare_sort_rejected() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+    let csv = concat!(
+        "key,n,flag\n",
+        "k1,1,true\n",
+        "k2,2,true\n",
+        "k3,3,true\n",
+        "k4,4,true\n",
+        "k5,5,true\n",
+        "k1,6,true\n",
+        "k2,7,true\n",
+    );
+    upload(&cluster, "bare_limit", csv.as_bytes(), 20).await;
+
+    let ctx = context(&cluster).await;
+
+    // Bare limit over scan
+    let scan_limit = ctx
+        .csv("/events/bare_limit", structured_schema())
+        .limit(3)
+        .unwrap()
+        .save("/out/bare_limit", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &scan_limit.job_id).await;
+    let rows = ordered_output(&cluster, "bare_limit").await;
+    assert_eq!(rows.len(), 3);
+
+    // Bare limit over GROUP BY aggregate
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(122))
+        .await
+        .unwrap();
+    client
+        .create_directory("/out/bare_limit_agg")
+        .await
+        .unwrap();
+    let agg_limit = ctx
+        .csv("/events/bare_limit", structured_schema())
+        .aggregate([col("key")], [count().alias("cnt")])
+        .unwrap()
+        .limit(2)
+        .unwrap()
+        .save("/out/bare_limit_agg", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &agg_limit.job_id).await;
+    let agg_rows = ordered_output(&cluster, "bare_limit_agg").await;
+    assert_eq!(agg_rows.len(), 2);
+
+    // Bare limit(0) emits 0 rows cleanly
+    client
+        .create_directory("/out/bare_limit_zero")
+        .await
+        .unwrap();
+    let zero_limit = ctx
+        .csv("/events/bare_limit", structured_schema())
+        .limit(0)
+        .unwrap()
+        .save("/out/bare_limit_zero", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    success(&cluster, &zero_limit.job_id).await;
+    let zero_rows = ordered_output(&cluster, "bare_limit_zero").await;
+    assert!(zero_rows.is_empty());
+
+    // Bare sort without limit fails cleanly
+    client.create_directory("/out/bare_sort").await.unwrap();
+    let bare_sort = ctx
+        .csv("/events/bare_limit", structured_schema())
+        .sort([asc(col("n"))])
+        .unwrap()
+        .save("/out/bare_sort", OutputFormat::JsonLines)
+        .await
+        .unwrap();
+    let state = wait_for_terminal_job(&cluster, &bare_sort.job_id)
+        .await
+        .unwrap();
+    assert_eq!(state.status, proto::AnalysisJobStatus::Failed as i32);
+    assert!(
+        state
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Unbounded sort is not yet supported; follow sort() with limit()"),
+        "{state:?}"
+    );
+}

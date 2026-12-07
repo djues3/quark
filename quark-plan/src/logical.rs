@@ -1,4 +1,4 @@
-use crate::{AggregateExpr, Expr, Schema};
+use crate::{AggregateExpr, Expr, Schema, SortExpr};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -69,6 +69,16 @@ pub enum LogicalPlan {
         input: Box<LogicalPlan>,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<AggregateExpr>,
+    },
+    Sort {
+        input: Box<LogicalPlan>,
+        exprs: Vec<SortExpr>,
+    },
+    Limit {
+        input: Box<LogicalPlan>,
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
     },
 }
 

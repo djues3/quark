@@ -10,8 +10,8 @@ pub use codec::{
     encode_physical_task_plan, encode_plan,
 };
 pub use expr::{
-    AggregateExpr, AggregateFunction, BinaryOp, Expr, Literal, UnaryOp, avg, col, count, count_if,
-    lit, max, min, sum,
+    AggregateExpr, AggregateFunction, BinaryOp, Expr, Literal, SortExpr, UnaryOp, asc, avg, col,
+    count, count_if, desc, lit, max, min, sum,
 };
 pub use logical::{CsvOptions, JobPlan, LogicalPlan, OutputFormat, Sink, SourceFormat};
 pub use physical::{
@@ -21,5 +21,5 @@ pub use physical::{
 pub use schema::{DataType, Field, Schema};
 pub use validate::{
     PlanError, Result, aggregate_schema, infer_expr_type, line_schema, project_schema, scan_schema,
-    validate_predicate, with_column_schema,
+    validate_predicate, validate_sort_exprs, with_column_schema,
 };

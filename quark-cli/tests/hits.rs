@@ -53,21 +53,59 @@ fn fixture() -> String {
 
 fn fixture_with_schema(schema: quark_client::prelude::Schema) -> String {
     let mut csv = String::new();
-    for row in 0..4 {
+    for row in 0..7 {
         let fields: Vec<String> = schema
             .fields
             .iter()
             .map(|field| match field.name.as_str() {
-                "EventDate" => ["2013-07-15", "2013-07-01", "2013-07-31", "2014-01-01"][row].into(),
-                "EventTime" | "ClientEventTime" | "LocalEventTime" => "2013-07-15 12:00:00".into(),
-                "UserID" => if row < 2 { "435090932899640449" } else { "7" }.into(),
-                "AdvEngineID" => ["0", "3", "5", "99"][row].into(),
+                "WatchID" => ["10", "20", "30", "10", "20", "10", "99"][row].into(),
+                "EventDate" => [
+                    "2013-07-15",
+                    "2013-07-01",
+                    "2013-07-31",
+                    "2013-07-10",
+                    "2013-07-20",
+                    "2013-07-25",
+                    "2014-01-01",
+                ][row]
+                    .into(),
+                "EventTime" | "ClientEventTime" | "LocalEventTime" => [
+                    "2013-07-15 12:00:00",
+                    "2013-07-01 08:00:00",
+                    "2013-07-31 18:00:00",
+                    "2013-07-10 09:00:00",
+                    "2013-07-20 14:00:00",
+                    "2013-07-25 16:00:00",
+                    "2014-01-01 00:00:00",
+                ][row]
+                    .into(),
+                "CounterID" => "62".into(),
+                "ClientIP" => ["100", "200", "300", "100", "200", "100", "999"][row].into(),
+                "UserID" => [
+                    "435090932899640449",
+                    "435090932899640449",
+                    "7",
+                    "435090932899640449",
+                    "7",
+                    "42",
+                    "999",
+                ][row]
+                    .into(),
+                "IsRefresh" => ["0", "0", "1", "0", "0", "1", "0"][row].into(),
+                "SearchEngineID" => ["1", "2", "3", "1", "2", "1", "9"][row].into(),
+                "SearchPhrase" => {
+                    ["rust", "quark", "", "rust", "quark", "rust", "ignored"][row].into()
+                }
+                "AdvEngineID" => ["0", "3", "5", "0", "2", "10", "99"][row].into(),
                 "ResolutionWidth" => ((row + 1) * 100).to_string(),
                 "Title" => "\"a comma, and \"\"quotes\"\"\"".into(),
                 "URL" => [
                     "https://google.example",
                     "https://Google.example",
                     "",
+                    "https://google.example",
+                    "https://google.example",
+                    "https://Google.example",
                     "google",
                 ][row]
                     .into(),
@@ -112,7 +150,7 @@ async fn pruned_input_matches_full_input_for_every_query() {
                     "--dataset",
                     dataset.to_str().unwrap(),
                     "--rows",
-                    "3",
+                    "6",
                 ],
             )
             .await,
@@ -129,7 +167,10 @@ async fn pruned_input_matches_full_input_for_every_query() {
             "--cleanup",
         ];
         if pruned {
+            // Omitting --queries with --pruned defaults to PRUNED_SUPPORTED (9 queries).
             args.push("--pruned");
+        } else {
+            args.extend(["--queries", "1,2,3,7,15,20,21,30,33"]);
         }
         let analyzed = successful(invoke(&cluster, &args).await);
         assert_eq!(
@@ -137,14 +178,14 @@ async fn pruned_input_matches_full_input_for_every_query() {
                 .lines()
                 .filter(|line| line.starts_with("Warmup query "))
                 .count(),
-            7
+            9
         );
         let measurements: Vec<serde_json::Value> = analyzed
             .lines()
             .filter_map(|line| line.strip_prefix("Measurement: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(measurements.len(), 14);
+        assert_eq!(measurements.len(), 18);
         results.push(
             measurements
                 .iter()
@@ -182,13 +223,13 @@ async fn supported_queries_sampling_repetitions_and_owned_cleanup() {
                 "--dataset",
                 dataset.to_str().unwrap(),
                 "--rows",
-                "3",
+                "6",
             ],
         )
         .await,
     );
     let input = value_after(&uploaded, "Uploaded input: ");
-    assert!(uploaded.contains("Selected 3 data rows"));
+    assert!(uploaded.contains("Selected 6 data rows"));
     assert!(uploaded.contains("MiB/s average"));
     assert!(uploaded.contains("Waiting for workers to publish source block sizes"));
     assert!(!uploaded.contains("Analysis job "));
@@ -200,7 +241,7 @@ async fn supported_queries_sampling_repetitions_and_owned_cleanup() {
         .unwrap();
     let prefix = csv
         .lines()
-        .take(3)
+        .take(6)
         .map(|line| format!("{line}\n"))
         .collect::<String>();
     assert_eq!(
@@ -255,39 +296,172 @@ async fn supported_queries_sampling_repetitions_and_owned_cleanup() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(measurements.len(), 7);
+    assert_eq!(measurements.len(), 19);
     for measurement in &measurements {
         assert!(measurement["query_seconds"].as_f64().unwrap() >= 0.0);
         assert!(measurement["download_seconds"].as_f64().unwrap() >= 0.0);
         assert_eq!(measurement["run"], 1);
         let rows = measurement["results"].as_array().unwrap();
         match measurement["query"].as_u64().unwrap() {
-            1 => assert_eq!(rows[0]["count"], 3),
-            2 => assert_eq!(rows[0]["count"], 2),
+            1 => assert_eq!(rows[0]["count"], 6),
+            2 => assert_eq!(rows[0]["count"], 4),
             3 => {
-                assert_eq!(rows[0]["count"], 3);
-                assert_eq!(rows[0]["sum_adv_engine_id"], 8);
-                assert_eq!(rows[0]["avg_resolution_width"], 200.0);
+                assert_eq!(rows[0]["count"], 6);
+                assert_eq!(rows[0]["sum_adv_engine_id"], 20);
+                assert_eq!(rows[0]["avg_resolution_width"], 350.0);
             }
             7 => {
                 assert_eq!(rows[0]["min_event_date"], "2013-07-01");
                 assert_eq!(rows[0]["max_event_date"], "2013-07-31");
             }
-            20 => {
+            12 => {
                 assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["SearchPhrase"], "rust");
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[1]["SearchPhrase"], "quark");
+                assert_eq!(rows[1]["count"], 2);
+            }
+            14 => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["SearchEngineID"], 1);
+                assert_eq!(rows[0]["SearchPhrase"], "rust");
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[1]["SearchEngineID"], 2);
+                assert_eq!(rows[1]["SearchPhrase"], "quark");
+                assert_eq!(rows[1]["count"], 2);
+            }
+            15 => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0]["UserID"], 435090932899640449_i64);
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[1]["UserID"], 7);
+                assert_eq!(rows[1]["count"], 2);
+                assert_eq!(rows[2]["UserID"], 42);
+                assert_eq!(rows[2]["count"], 1);
+            }
+            16 => {
+                assert_eq!(rows.len(), 5);
+                assert_eq!(rows[0]["UserID"], 435090932899640449_i64);
+                assert_eq!(rows[0]["SearchPhrase"], "rust");
+                assert_eq!(rows[0]["count"], 2);
+                let mut rest: Vec<(i64, Option<String>, i64)> = rows[1..]
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["UserID"].as_i64().unwrap(),
+                            r["SearchPhrase"].as_str().map(str::to_owned),
+                            r["count"].as_i64().unwrap(),
+                        )
+                    })
+                    .collect();
+                rest.sort();
+                assert_eq!(
+                    rest,
+                    vec![
+                        (7, None, 1),
+                        (7, Some("quark".into()), 1),
+                        (42, Some("rust".into()), 1),
+                        (435090932899640449, Some("quark".into()), 1),
+                    ]
+                );
+            }
+            20 => {
+                assert_eq!(rows.len(), 3);
                 for row in rows {
                     assert_eq!(row["UserID"], 435090932899640449_i64);
                 }
             }
-            21 => assert_eq!(rows[0]["count"], 1),
+            21 => assert_eq!(rows[0]["count"], 3),
+            22 => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["SearchPhrase"], "rust");
+                assert_eq!(rows[0]["min_url"], "https://google.example");
+                assert_eq!(rows[0]["count"], 2);
+                assert_eq!(rows[1]["SearchPhrase"], "quark");
+                assert_eq!(rows[1]["min_url"], "https://google.example");
+                assert_eq!(rows[1]["count"], 1);
+            }
+            24 => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].as_object().unwrap().len(), 105);
+                assert_eq!(rows[0]["EventTime"], "2013-07-10 09:00:00");
+                assert_eq!(rows[1]["EventTime"], "2013-07-15 12:00:00");
+                assert_eq!(rows[2]["EventTime"], "2013-07-20 14:00:00");
+            }
+            26 => {
+                assert_eq!(rows.len(), 5);
+                let phrases: Vec<&str> = rows
+                    .iter()
+                    .map(|r| r["SearchPhrase"].as_str().unwrap())
+                    .collect();
+                assert_eq!(phrases, vec!["quark", "quark", "rust", "rust", "rust"]);
+            }
             30 => {
                 assert_eq!(rows[0].as_object().unwrap().len(), 90);
                 for offset in 0..90 {
                     assert_eq!(
                         rows[0][format!("sum_resolution_width_plus_{offset}")],
-                        600 + 3 * offset
+                        2100 + 6 * offset
                     );
                 }
+            }
+            31 => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["SearchEngineID"], 1);
+                assert_eq!(rows[0]["ClientIP"], 100);
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[0]["sum_is_refresh"], 1);
+                assert!(
+                    (rows[0]["avg_resolution_width"].as_f64().unwrap() - 1100.0 / 3.0).abs() < 1e-9
+                );
+                assert_eq!(rows[1]["SearchEngineID"], 2);
+                assert_eq!(rows[1]["ClientIP"], 200);
+                assert_eq!(rows[1]["count"], 2);
+                assert_eq!(rows[1]["sum_is_refresh"], 0);
+                assert_eq!(rows[1]["avg_resolution_width"], 350.0);
+            }
+            32 => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["WatchID"], 10);
+                assert_eq!(rows[0]["ClientIP"], 100);
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[0]["sum_is_refresh"], 1);
+                assert!(
+                    (rows[0]["avg_resolution_width"].as_f64().unwrap() - 1100.0 / 3.0).abs() < 1e-9
+                );
+                assert_eq!(rows[1]["WatchID"], 20);
+                assert_eq!(rows[1]["ClientIP"], 200);
+                assert_eq!(rows[1]["count"], 2);
+                assert_eq!(rows[1]["sum_is_refresh"], 0);
+                assert_eq!(rows[1]["avg_resolution_width"], 350.0);
+            }
+            33 => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0]["URL"], "https://google.example");
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[1]["URL"], "https://Google.example");
+                assert_eq!(rows[1]["count"], 2);
+                assert!(rows[2]["URL"].is_null());
+                assert_eq!(rows[2]["count"], 1);
+            }
+            35 => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0]["ClientIP"], 100);
+                assert_eq!(rows[0]["client_ip_minus_1"], 99);
+                assert_eq!(rows[0]["client_ip_minus_2"], 98);
+                assert_eq!(rows[0]["client_ip_minus_3"], 97);
+                assert_eq!(rows[0]["count"], 3);
+                assert_eq!(rows[1]["ClientIP"], 200);
+                assert_eq!(rows[1]["count"], 2);
+                assert_eq!(rows[2]["ClientIP"], 300);
+                assert_eq!(rows[2]["count"], 1);
+            }
+            36 => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["URL"], "https://google.example");
+                assert_eq!(rows[0]["page_views"], 3);
+                assert_eq!(rows[1]["URL"], "https://Google.example");
+                assert_eq!(rows[1]["page_views"], 1);
             }
             query => panic!("unexpected query {query}"),
         }
@@ -435,6 +609,25 @@ fn unsupported_queries_are_rejected_before_connecting() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("invalid value"));
     }
+
+    // Full-width-only query with --pruned is rejected before connecting.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hits"))
+        .args([
+            "analyze",
+            "--input",
+            "/unused",
+            "--pruned",
+            "--queries",
+            "12",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not supported with --pruned"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]

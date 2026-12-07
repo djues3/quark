@@ -29,7 +29,9 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
         LogicalPlan::Lines { input }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
-        | LogicalPlan::WithColumn { input, .. } => source_plan(input),
+        | LogicalPlan::WithColumn { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => source_plan(input),
         _ => anyhow::bail!("Unsupported scan source"),
     }
 }
@@ -178,7 +180,8 @@ pub(super) async fn scan(
 ) -> anyhow::Result<Box<dyn BatchSource>> {
     let (logical, source) = match &task.kind {
         PhysicalTaskKind::ScanWrite { input, source, .. }
-        | PhysicalTaskKind::PartialAggregate { input, source, .. } => (input, source),
+        | PhysicalTaskKind::PartialAggregate { input, source, .. }
+        | PhysicalTaskKind::PartialLimit { input, source, .. } => (input, source),
         _ => anyhow::bail!("Expected a scan task"),
     };
     tracing::Span::current().record("block_id", &source.block_id);

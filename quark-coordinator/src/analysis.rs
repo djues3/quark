@@ -101,6 +101,9 @@ pub enum TaskKind {
     ScanWrite,
     PartialAggregate,
     FinalAggregate,
+    PartialLimit,
+    FinalAggregateLimit,
+    MergeLimit,
 }
 
 #[derive(Clone, Debug)]
@@ -1634,5 +1637,352 @@ mod tests {
             });
             validate_supported_plan(&plan).unwrap();
         }
+    }
+
+    #[test]
+    fn sort_and_limit_validation_accepts_top_level_shapes_and_rejects_invalid_ones() {
+        let scan = LogicalPlan::Lines {
+            input: Box::new(LogicalPlan::TextFile {
+                path: "/events/lines".into(),
+            }),
+        };
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(scan.clone()),
+            group_exprs: vec![col("line")],
+            aggr_exprs: vec![quark_plan::count().alias("count")],
+        };
+
+        // Valid shapes
+        for logical in [
+            LogicalPlan::Limit {
+                input: Box::new(scan.clone()),
+                limit: 5,
+                offset: 2,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(scan.clone()),
+                    exprs: vec![quark_plan::asc(col("line"))],
+                }),
+                limit: 5,
+                offset: 2,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(agg.clone()),
+                limit: 10,
+                offset: 0,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(agg.clone()),
+                    exprs: vec![quark_plan::desc(col("count"))],
+                }),
+                limit: 10,
+                offset: 1,
+            },
+        ] {
+            assert_eq!(source_path(&logical).unwrap(), "/events/lines");
+            validate_supported_plan(&job_plan(logical)).unwrap();
+        }
+
+        // Bare Sort rejected with exact message
+        let bare_sort_err = validate_supported_plan(&job_plan(LogicalPlan::Sort {
+            input: Box::new(scan.clone()),
+            exprs: vec![quark_plan::asc(col("line"))],
+        }))
+        .unwrap_err();
+        assert!(
+            bare_sort_err
+                .to_string()
+                .contains("Unbounded sort is not yet supported; follow sort() with limit()"),
+            "unexpected error: {bare_sort_err}"
+        );
+
+        // Nested Limit, nested Sort, empty Sort, unknown sort column, overflow all rejected
+        for invalid in [
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Limit {
+                    input: Box::new(scan.clone()),
+                    limit: 5,
+                    offset: 0,
+                }),
+                limit: 2,
+                offset: 0,
+            },
+            LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::Limit {
+                    input: Box::new(scan.clone()),
+                    limit: 5,
+                    offset: 0,
+                }),
+                predicate: col("line").is_not_null(),
+            },
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(LogicalPlan::Sort {
+                        input: Box::new(scan.clone()),
+                        exprs: vec![quark_plan::asc(col("line"))],
+                    }),
+                    exprs: vec![quark_plan::desc(col("line"))],
+                }),
+                limit: 5,
+                offset: 0,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(scan.clone()),
+                    exprs: vec![],
+                }),
+                limit: 5,
+                offset: 0,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(scan.clone()),
+                    exprs: vec![quark_plan::asc(col("nonexistent"))],
+                }),
+                limit: 5,
+                offset: 0,
+            },
+            LogicalPlan::Limit {
+                input: Box::new(scan),
+                limit: usize::MAX,
+                offset: 1,
+            },
+        ] {
+            assert!(validate_supported_plan(&job_plan(invalid)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn plans_and_schedules_two_stage_scan_top_k_job() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Sort {
+                        input: Box::new(LogicalPlan::Lines {
+                            input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                        }),
+                        exprs: vec![quark_plan::desc(col("line"))],
+                    }),
+                    limit: 5,
+                    offset: 2,
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+        assert_ne!(state.status, proto::AnalysisJobStatus::Failed);
+        assert_eq!(state.stages.len(), 2);
+        assert_eq!(state.stages[0].task_ids.len(), 2);
+        assert_eq!(state.stages[1].task_ids.len(), 1);
+        assert_eq!(state.stages[1].depends_on, vec![0]);
+
+        // Shuffle dir for stage-0/partition-0 exists
+        fs.stat(&format!(
+            "/_quark/analysis/{}/shuffle/stage-0/partition-0",
+            state.job_id
+        ))
+        .await
+        .unwrap();
+
+        let commands = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(commands.len(), 2);
+        for cmd in &commands {
+            let plan = decode_physical_task_plan(&cmd.execution_plan).unwrap();
+            let PhysicalTaskKind::PartialLimit {
+                order_by,
+                limit,
+                shuffle,
+                ..
+            } = plan.kind
+            else {
+                panic!("expected PartialLimit");
+            };
+            assert_eq!(limit, 7); // 5 + 2
+            assert_eq!(order_by, vec![quark_plan::desc(col("line"))]);
+            assert_eq!(shuffle.partition_count, 1);
+
+            manager
+                .handle_task_result(proto::TaskResult {
+                    task_id: cmd.task_id.clone(),
+                    result_data: vec![],
+                    result_size_bytes: 16,
+                    shuffle_artifacts: vec![proto::ShuffleArtifact {
+                        stage_id: 0,
+                        partition_index: 0,
+                        path: format!(
+                            "{}/partition-0/part-{}.arrow",
+                            shuffle.base_path, cmd.task_id
+                        ),
+                        size_bytes: 16,
+                        format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+                        row_count: 3,
+                        inline_data: vec![],
+                    }],
+                })
+                .await;
+        }
+
+        let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(all.len(), 3);
+        let merge_plan = decode_physical_task_plan(&all[2].execution_plan).unwrap();
+        let PhysicalTaskKind::MergeLimit {
+            order_by,
+            limit,
+            offset,
+            inputs,
+            ..
+        } = merge_plan.kind
+        else {
+            panic!("expected MergeLimit");
+        };
+        assert_eq!(limit, 5);
+        assert_eq!(offset, 2);
+        assert_eq!(order_by, vec![quark_plan::desc(col("line"))]);
+        assert_eq!(inputs.len(), 2);
+
+        manager
+            .handle_task_result(empty_task_result(all[2].task_id.clone()))
+            .await;
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn plans_and_schedules_three_stage_aggregate_top_k_job() {
+        let (fs, blocks, cluster, source_path) = fixture_with_file(2).await;
+        let manager = AnalysisJobManager::new();
+        let state = manager
+            .submit_job(
+                Vec::new(),
+                job_plan(LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Sort {
+                        input: Box::new(LogicalPlan::Aggregate {
+                            input: Box::new(LogicalPlan::Lines {
+                                input: Box::new(LogicalPlan::TextFile { path: source_path }),
+                            }),
+                            group_exprs: vec![col("line")],
+                            aggr_exprs: vec![quark_plan::count().alias("count")],
+                        }),
+                        exprs: vec![quark_plan::desc(col("count"))],
+                    }),
+                    limit: 10,
+                    offset: 3,
+                }),
+                &fs,
+                &blocks,
+                &cluster,
+            )
+            .await;
+        assert_ne!(state.status, proto::AnalysisJobStatus::Failed);
+        assert_eq!(state.stages.len(), 3);
+        assert_eq!(state.stages[0].task_ids.len(), 2);
+        assert_eq!(
+            state.stages[1].task_ids.len(),
+            DEFAULT_SHUFFLE_PARTITIONS as usize
+        );
+        assert_eq!(state.stages[1].depends_on, vec![0]);
+        assert_eq!(state.stages[2].task_ids.len(), 1);
+        assert_eq!(state.stages[2].depends_on, vec![1]);
+
+        // Both stage-0 and stage-1 shuffle dirs exist
+        fs.stat(&format!(
+            "/_quark/analysis/{}/shuffle/stage-0/partition-0",
+            state.job_id
+        ))
+        .await
+        .unwrap();
+        fs.stat(&format!(
+            "/_quark/analysis/{}/shuffle/stage-1/partition-0",
+            state.job_id
+        ))
+        .await
+        .unwrap();
+
+        // Complete Stage 0 (PartialAggregate)
+        let stage0_cmds = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(stage0_cmds.len(), 2);
+        for cmd in &stage0_cmds {
+            manager
+                .handle_task_result(partial_result(cmd, &[0, 1]))
+                .await;
+        }
+
+        // Stage 1 (FinalAggregateLimit) should now be dispatched
+        let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(all.len(), 2 + DEFAULT_SHUFFLE_PARTITIONS as usize);
+        for cmd in &all[2..] {
+            let plan = decode_physical_task_plan(&cmd.execution_plan).unwrap();
+            let PhysicalTaskKind::FinalAggregateLimit {
+                limit,
+                order_by,
+                shuffle,
+                ..
+            } = plan.kind
+            else {
+                panic!("expected FinalAggregateLimit");
+            };
+            assert_eq!(limit, 13); // 10 + 3
+            assert_eq!(order_by, vec![quark_plan::desc(col("count"))]);
+            assert_eq!(shuffle.partition_count, 1);
+
+            let shuffle_artifacts = if cmd.partition_index < 2 {
+                vec![proto::ShuffleArtifact {
+                    stage_id: 1,
+                    partition_index: 0,
+                    path: format!(
+                        "{}/partition-0/part-{}.arrow",
+                        shuffle.base_path, cmd.task_id
+                    ),
+                    size_bytes: 24,
+                    format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+                    row_count: 2,
+                    inline_data: vec![],
+                }]
+            } else {
+                vec![]
+            };
+            manager
+                .handle_task_result(proto::TaskResult {
+                    task_id: cmd.task_id.clone(),
+                    result_data: vec![],
+                    result_size_bytes: if shuffle_artifacts.is_empty() { 0 } else { 24 },
+                    shuffle_artifacts,
+                })
+                .await;
+        }
+
+        // Stage 2 (MergeLimit) should now be dispatched with the 2 non-empty stage-1 artifacts
+        let all = execute_commands(&manager.pending_messages(WorkerId(0)));
+        assert_eq!(all.len(), 2 + DEFAULT_SHUFFLE_PARTITIONS as usize + 1);
+        let merge_cmd = all.last().unwrap();
+        let merge_plan = decode_physical_task_plan(&merge_cmd.execution_plan).unwrap();
+        let PhysicalTaskKind::MergeLimit {
+            limit,
+            offset,
+            inputs,
+            ..
+        } = merge_plan.kind
+        else {
+            panic!("expected MergeLimit");
+        };
+        assert_eq!(limit, 10);
+        assert_eq!(offset, 3);
+        assert_eq!(inputs.len(), 2);
+
+        manager
+            .handle_task_result(empty_task_result(merge_cmd.task_id.clone()))
+            .await;
+        assert_eq!(
+            manager.get_job(&state.job_id).unwrap().status,
+            proto::AnalysisJobStatus::Succeeded
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::Field;
-use quark_plan::{AggregateExpr, Expr, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan};
+use quark_plan::{AggregateExpr, Expr, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, SortExpr};
 
 use super::expr::{lower_expr, named_expr, plan_error, validate_schema};
 use crate::aggregate::physical::{AggregateStateLayout, PhysicalAggregateExpr};
@@ -9,8 +9,10 @@ use crate::exec::{
     ExecNode, ExecutionPlan,
     aggregate::{AggregateMode, HashAggregateExec},
     filter::FilterExec,
+    limit::LimitExec,
     projection::ProjectionExec,
     source::{BatchSource, SourceExec},
+    top_k::{PhysicalSortExpr, TopKExec},
 };
 use crate::{
     Result,
@@ -55,9 +57,10 @@ pub fn lower_task(
         return Err(plan_error("Batch size must be nonzero"));
     }
     let (root, output) = match (&task.kind, input) {
-        (PhysicalTaskKind::ScanWrite { input, sink, .. }, TaskInput::Scan(source)) => {
-            (lower_scan(input, source)?, TaskOutput::Sink(sink.clone()))
-        }
+        (PhysicalTaskKind::ScanWrite { input, sink, .. }, TaskInput::Scan(source)) => (
+            lower_scan(input, source, batch_size)?,
+            TaskOutput::Sink(sink.clone()),
+        ),
         (
             PhysicalTaskKind::PartialAggregate {
                 input,
@@ -68,7 +71,7 @@ pub fn lower_task(
             },
             TaskInput::Scan(source),
         ) => {
-            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan(input, source)?);
+            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan(input, source, batch_size)?);
             let (groups, aggregates) =
                 resolve_aggregates(group_exprs, aggr_exprs, &input.schema())?;
             let exec = HashAggregateExec::try_new(
@@ -85,6 +88,38 @@ pub fn lower_task(
         }
         (PhysicalTaskKind::FinalAggregate { .. }, TaskInput::PartialStates(source)) => {
             return lower_final_task(task, |_| Ok(source), batch_size);
+        }
+        (
+            PhysicalTaskKind::PartialLimit {
+                input,
+                order_by,
+                limit,
+                shuffle,
+                ..
+            },
+            TaskInput::Scan(source),
+        ) => {
+            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan(input, source, batch_size)?);
+            let root = lower_limit_node(input, order_by, *limit, 0, batch_size)?;
+            (root, TaskOutput::Shuffle(shuffle.clone()))
+        }
+        (PhysicalTaskKind::FinalAggregateLimit { .. }, TaskInput::PartialStates(source)) => {
+            return lower_final_aggregate_limit_task(task, |_| Ok(source), batch_size);
+        }
+        (
+            PhysicalTaskKind::MergeLimit {
+                input_schema,
+                order_by,
+                limit,
+                offset,
+                sink,
+                ..
+            },
+            TaskInput::PartialStates(source),
+        ) => {
+            let input: Arc<dyn ExecutionPlan> = Arc::new(source_node(source, input_schema)?);
+            let root = lower_limit_node(input, order_by, *limit, *offset, batch_size)?;
+            (root, TaskOutput::Sink(sink.clone()))
         }
         _ => {
             return Err(plan_error(
@@ -114,6 +149,62 @@ pub(crate) fn lower_final_task(
     else {
         return Err(plan_error("Expected a FinalAggregate task"));
     };
+    let exec = lower_final_aggregate_exec(
+        aggregate_input_schema,
+        group_exprs,
+        aggr_exprs,
+        input,
+        batch_size,
+    )?;
+    Ok(ExecutionTask {
+        root: ExecNode::Aggregate(exec),
+        output: TaskOutput::Sink(sink.clone()),
+    })
+}
+
+/// Resolves the aggregate layout once, supplies its schema to the local input driver,
+/// and wraps the final hash aggregate in a local TopK or Limit operator.
+pub(crate) fn lower_final_aggregate_limit_task(
+    task: &PhysicalTaskPlan,
+    input: impl FnOnce(Schema) -> Result<Box<dyn BatchSource>>,
+    batch_size: usize,
+) -> Result<ExecutionTask> {
+    if batch_size == 0 {
+        return Err(plan_error("Batch size must be nonzero"));
+    }
+    let PhysicalTaskKind::FinalAggregateLimit {
+        aggregate_input_schema,
+        group_exprs,
+        aggr_exprs,
+        order_by,
+        limit,
+        shuffle,
+        ..
+    } = &task.kind
+    else {
+        return Err(plan_error("Expected a FinalAggregateLimit task"));
+    };
+    let agg_exec = lower_final_aggregate_exec(
+        aggregate_input_schema,
+        group_exprs,
+        aggr_exprs,
+        input,
+        batch_size,
+    )?;
+    let root = lower_limit_node(Arc::new(agg_exec), order_by, *limit, 0, batch_size)?;
+    Ok(ExecutionTask {
+        root,
+        output: TaskOutput::Shuffle(shuffle.clone()),
+    })
+}
+
+fn lower_final_aggregate_exec(
+    aggregate_input_schema: &quark_plan::Schema,
+    group_exprs: &[Expr],
+    aggr_exprs: &[AggregateExpr],
+    input: impl FnOnce(Schema) -> Result<Box<dyn BatchSource>>,
+    batch_size: usize,
+) -> Result<HashAggregateExec> {
     let schema = crate::schema::to_arrow_schema(aggregate_input_schema);
     let (groups, aggregates) = resolve_aggregates(group_exprs, aggr_exprs, &schema)?;
     let fields = groups
@@ -122,12 +213,38 @@ pub(crate) fn lower_final_task(
         .collect::<Result<Vec<_>>>()?;
     let layout = Arc::new(AggregateStateLayout::new(fields, aggregates));
     let source = input(layout.schema())?;
-    let exec =
-        HashAggregateExec::try_new_final(layout, Arc::new(SourceExec::new(source)), batch_size)?;
-    Ok(ExecutionTask {
-        root: ExecNode::Aggregate(exec),
-        output: TaskOutput::Sink(sink.clone()),
-    })
+    HashAggregateExec::try_new_final(layout, Arc::new(SourceExec::new(source)), batch_size)
+}
+
+fn lower_limit_node(
+    input: Arc<dyn ExecutionPlan>,
+    order_by: &[SortExpr],
+    limit: usize,
+    offset: usize,
+    batch_size: usize,
+) -> Result<ExecNode> {
+    if limit.checked_add(offset).is_none() {
+        return Err(plan_error("Limit + offset overflow"));
+    }
+    let schema = input.schema();
+    if order_by.is_empty() {
+        return Ok(ExecNode::Limit(LimitExec::new_with_offset(
+            limit, offset, &schema, input,
+        )));
+    }
+    let sort_exprs = order_by
+        .iter()
+        .map(|sort| {
+            Ok(PhysicalSortExpr {
+                expr: Arc::new(lower_expr(&sort.expr, &schema)?),
+                ascending: sort.ascending,
+                nulls_first: sort.nulls_first,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ExecNode::TopK(TopKExec::try_new(
+        sort_exprs, limit, offset, batch_size, &schema, input,
+    )?))
 }
 
 type NamedExpr = (Arc<PhysicalExpr>, String);
@@ -176,12 +293,20 @@ fn resolve_aggregates(
     Ok((groups, aggregates))
 }
 
-fn lower_scan(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<ExecNode> {
+fn lower_scan(
+    plan: &LogicalPlan,
+    source: Box<dyn BatchSource>,
+    batch_size: usize,
+) -> Result<ExecNode> {
     validate_schema(&source.schema())?;
-    lower_scan_node(plan, source)
+    lower_scan_node(plan, source, batch_size)
 }
 
-fn lower_scan_node(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<ExecNode> {
+fn lower_scan_node(
+    plan: &LogicalPlan,
+    source: Box<dyn BatchSource>,
+    batch_size: usize,
+) -> Result<ExecNode> {
     Ok(match plan {
         LogicalPlan::Lines { input } if matches!(input.as_ref(), LogicalPlan::TextFile { .. }) => {
             source_node(source, &quark_plan::line_schema())?
@@ -190,7 +315,8 @@ fn lower_scan_node(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<E
             source_node(source, schema)?
         }
         LogicalPlan::Filter { input, predicate } => {
-            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan_node(input, source)?);
+            let input: Arc<dyn ExecutionPlan> =
+                Arc::new(lower_scan_node(input, source, batch_size)?);
             let schema = input.schema();
             ExecNode::Filter(FilterExec::try_new(
                 Arc::new(lower_expr(predicate, &schema)?),
@@ -199,7 +325,8 @@ fn lower_scan_node(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<E
             )?)
         }
         LogicalPlan::Project { input, exprs } => {
-            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan_node(input, source)?);
+            let input: Arc<dyn ExecutionPlan> =
+                Arc::new(lower_scan_node(input, source, batch_size)?);
             let schema = input.schema();
             let exprs = exprs
                 .iter()
@@ -208,7 +335,8 @@ fn lower_scan_node(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<E
             projection(exprs, input)?
         }
         LogicalPlan::WithColumn { input, name, expr } => {
-            let input: Arc<dyn ExecutionPlan> = Arc::new(lower_scan_node(input, source)?);
+            let input: Arc<dyn ExecutionPlan> =
+                Arc::new(lower_scan_node(input, source, batch_size)?);
             let schema = input.schema();
             let new_expr = Arc::new(lower_expr(expr, &schema)?);
             let mut exprs = schema
@@ -228,6 +356,33 @@ fn lower_scan_node(plan: &LogicalPlan, source: Box<dyn BatchSource>) -> Result<E
                 exprs.push((new_expr, name.clone()));
             }
             projection(exprs, input)?
+        }
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => match input.as_ref() {
+            LogicalPlan::Sort {
+                input: inner,
+                exprs,
+            } => {
+                if exprs.is_empty() {
+                    return Err(plan_error("Sort requires at least one expression"));
+                }
+                let child: Arc<dyn ExecutionPlan> =
+                    Arc::new(lower_scan_node(inner, source, batch_size)?);
+                lower_limit_node(child, exprs, *limit, *offset, batch_size)?
+            }
+            _ => {
+                let child: Arc<dyn ExecutionPlan> =
+                    Arc::new(lower_scan_node(input, source, batch_size)?);
+                lower_limit_node(child, &[], *limit, *offset, batch_size)?
+            }
+        },
+        LogicalPlan::Sort { .. } => {
+            return Err(plan_error(
+                "Unbounded sort is not yet supported; follow sort() with limit()",
+            ));
         }
         _ => {
             return Err(plan_error(

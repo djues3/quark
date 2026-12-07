@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AggregateExpr, Expr, LogicalPlan, Sink};
+use crate::{AggregateExpr, Expr, LogicalPlan, Sink, SortExpr};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct PhysicalTaskPlan {
@@ -29,6 +29,31 @@ pub enum PhysicalTaskKind {
         aggregate_input_schema: crate::Schema,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<AggregateExpr>,
+        inputs: Vec<ShuffleInput>,
+        sink: Sink,
+    },
+    PartialLimit {
+        input: LogicalPlan,
+        order_by: Vec<SortExpr>,
+        limit: usize,
+        source: SourcePartition,
+        shuffle: ShuffleSpec,
+    },
+    FinalAggregateLimit {
+        /// Schema immediately before Partial aggregation (after scan transforms).
+        aggregate_input_schema: crate::Schema,
+        group_exprs: Vec<Expr>,
+        aggr_exprs: Vec<AggregateExpr>,
+        order_by: Vec<SortExpr>,
+        limit: usize,
+        inputs: Vec<ShuffleInput>,
+        shuffle: ShuffleSpec,
+    },
+    MergeLimit {
+        input_schema: crate::Schema,
+        order_by: Vec<SortExpr>,
+        limit: usize,
+        offset: usize,
         inputs: Vec<ShuffleInput>,
         sink: Sink,
     },

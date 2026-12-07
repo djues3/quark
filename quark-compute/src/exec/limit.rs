@@ -9,14 +9,25 @@ use crate::schema::Schema;
 
 pub struct LimitExec {
     target: usize,
+    offset: usize,
     input_schema: Schema,
     input: Arc<dyn ExecutionPlan>,
 }
 
 impl LimitExec {
     pub fn new(target: usize, input_schema: &Schema, input: Arc<dyn ExecutionPlan>) -> Self {
+        Self::new_with_offset(target, 0, input_schema, input)
+    }
+
+    pub fn new_with_offset(
+        target: usize,
+        offset: usize,
+        input_schema: &Schema,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Self {
         Self {
             target,
+            offset,
             input_schema: input_schema.clone(),
             input,
         }
@@ -29,7 +40,15 @@ impl ExecutionPlan for LimitExec {
     }
 
     fn fmt_node(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "LimitExec: limit={}", self.target)
+        if self.offset == 0 {
+            write!(f, "LimitExec: limit={}", self.target)
+        } else {
+            write!(
+                f,
+                "LimitExec: limit={}, offset={}",
+                self.target, self.offset
+            )
+        }
     }
 
     fn schema(&self) -> Schema {
@@ -40,6 +59,7 @@ impl ExecutionPlan for LimitExec {
         let input = self.input.execute()?;
         Ok(Box::new(LimitIter {
             remaining: self.target,
+            skip: self.offset,
             schema: self.input_schema.clone(),
             input,
         }))
@@ -48,6 +68,7 @@ impl ExecutionPlan for LimitExec {
 
 pub struct LimitIter {
     remaining: usize,
+    skip: usize,
     schema: Schema,
     input: BatchIter,
 }
@@ -60,15 +81,27 @@ impl Iterator for LimitIter {
             return None;
         }
 
-        match self.input.next()? {
-            Err(err) => Some(Err(err)),
-            Ok(batch) => {
-                let take = self.remaining.min(batch.num_rows());
-                self.remaining -= take;
-                if take == batch.num_rows() {
-                    Some(Ok(batch))
-                } else {
-                    Some(Ok(batch.slice(0, take)))
+        loop {
+            match self.input.next()? {
+                Err(err) => return Some(Err(err)),
+                Ok(batch) => {
+                    let num_rows = batch.num_rows();
+                    if num_rows == 0 {
+                        continue;
+                    }
+                    if self.skip >= num_rows {
+                        self.skip -= num_rows;
+                        continue;
+                    }
+                    let start = self.skip;
+                    self.skip = 0;
+                    let available = num_rows - start;
+                    let take = self.remaining.min(available);
+                    self.remaining -= take;
+                    if start == 0 && take == num_rows {
+                        return Some(Ok(batch));
+                    }
+                    return Some(Ok(batch.slice(start, take)));
                 }
             }
         }

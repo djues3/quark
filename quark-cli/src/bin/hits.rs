@@ -63,9 +63,10 @@ struct AnalyzeArgs {
     /// Read five-column CSV: EventDate, UserID, URL, ResolutionWidth, AdvEngineID
     #[arg(long)]
     pruned: bool,
-    /// One-based query numbers in the supplied ClickBench list
-    #[arg(long, value_delimiter = ',', default_value = "1,2,3,7,20,21,30", value_parser = hits::queries::parse_query)]
-    queries: Vec<u8>,
+    /// One-based query numbers in the supplied ClickBench list.
+    /// Defaults to all pruned-supported queries with `--pruned`, or all supported queries otherwise.
+    #[arg(long, value_delimiter = ',', value_parser = hits::queries::parse_query)]
+    queries: Option<Vec<u8>>,
     #[arg(long, default_value = "1")]
     repetitions: NonZeroUsize,
     /// Untimed/reported-separately runs before measured runs of each query
@@ -189,6 +190,22 @@ async fn upload(args: &Args, options: &UploadArgs) -> Result<()> {
 }
 
 async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
+    let queries = match &options.queries {
+        Some(queries) => {
+            if options.pruned {
+                for &query in queries {
+                    ensure!(
+                        hits::queries::PRUNED_SUPPORTED.contains(&query),
+                        "query {query} requires full-width Hits CSV and is not supported with --pruned (pruned queries: {:?})",
+                        hits::queries::PRUNED_SUPPORTED
+                    );
+                }
+            }
+            queries.clone()
+        }
+        None if options.pruned => hits::queries::PRUNED_SUPPORTED.to_vec(),
+        None => hits::queries::SUPPORTED.to_vec(),
+    };
     let mut local = if let Some(path) = &options.output {
         Some(
             tokio::fs::OpenOptions::new()
@@ -218,7 +235,7 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
     let ctx = QuarkContext::connect_with_identity(&args.coordinator, identity).await?;
     let mut reader = BlockReader::new(args.coordinator.clone(), identity).await?;
     let mut artifacts = Vec::new();
-    for (selection, &query) in options.queries.iter().enumerate() {
+    for (selection, &query) in queries.iter().enumerate() {
         for (warmup, runs) in [(true, options.warmups), (false, options.repetitions.get())] {
             for run in 1..=runs {
                 let output = format!(

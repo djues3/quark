@@ -180,6 +180,55 @@ async fn rejects_non_boolean_filter_predicate_before_coordinator_call() {
     assert_invalid_argument_contains(error, "predicate must be Boolean");
 }
 
+#[tokio::test]
+async fn builds_sort_limit_and_top_k_plans_and_validates_inputs() {
+    let ctx = local_context();
+
+    let top_k = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .top_k([desc(col("status")), asc(col("path")).nulls_first()], 10)
+        .unwrap();
+    assert!(matches!(
+        top_k.plan(),
+        LogicalPlan::Limit {
+            limit: 10,
+            offset: 0,
+            ..
+        }
+    ));
+
+    let offset_limit = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .limit_with_offset(5, 3)
+        .unwrap();
+    assert!(matches!(
+        offset_limit.plan(),
+        LogicalPlan::Limit {
+            limit: 5,
+            offset: 3,
+            ..
+        }
+    ));
+
+    let empty_err = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .sort([])
+        .unwrap_err();
+    assert_invalid_argument_contains(empty_err, "sort requires at least one expression");
+
+    let missing_err = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .sort([asc(col("missing"))])
+        .unwrap_err();
+    assert_invalid_argument_contains(missing_err, "unknown column `missing`");
+
+    let overflow_err = ctx
+        .csv("qfs://events/requests.csv", structured_schema())
+        .limit_with_offset(usize::MAX, 1)
+        .unwrap_err();
+    assert_invalid_argument_contains(overflow_err, "overflow");
+}
+
 fn assert_invalid_argument_contains(error: ClientError, expected: &str) {
     match error {
         ClientError::InvalidArgument(message) => assert!(

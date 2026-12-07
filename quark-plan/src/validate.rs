@@ -1,5 +1,6 @@
 use crate::{
-    AggregateExpr, AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, Schema, UnaryOp,
+    AggregateExpr, AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, Schema, SortExpr,
+    UnaryOp,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -34,6 +35,9 @@ pub enum PlanError {
         left: DataType,
         right: DataType,
     },
+
+    #[error("sort requires at least one expression")]
+    EmptySortExprs,
 }
 
 pub type Result<T> = std::result::Result<T, PlanError>;
@@ -94,6 +98,16 @@ pub fn validate_predicate(schema: &Schema, predicate: &Expr) -> Result<()> {
     }
 }
 
+pub fn validate_sort_exprs(schema: &Schema, exprs: &[SortExpr]) -> Result<()> {
+    if exprs.is_empty() {
+        return Err(PlanError::EmptySortExprs);
+    }
+    for sort in exprs {
+        infer_expr_type(schema, &sort.expr)?;
+    }
+    Ok(())
+}
+
 pub fn project_schema(input_schema: &Schema, exprs: &[Expr]) -> Result<Schema> {
     exprs
         .iter()
@@ -108,7 +122,11 @@ pub fn project_schema(input_schema: &Schema, exprs: &[Expr]) -> Result<Schema> {
 
 pub fn with_column_schema(input_schema: &Schema, name: &str, expr: &Expr) -> Result<Schema> {
     let data_type = infer_expr_type(input_schema, expr)?;
-    let mut fields = input_schema.fields().to_vec();
+    let mut fields: Vec<Field> = input_schema
+        .fields()
+        .iter()
+        .map(|field| Field::new(field.name.clone(), field.data_type.clone(), true))
+        .collect();
     let field = Field::new(name, data_type, true);
 
     if let Some(existing) = fields.iter_mut().find(|field| field.name == name) {
@@ -136,10 +154,14 @@ pub fn aggregate_schema(
 
     for aggr_expr in aggr_exprs {
         validate_aggregate_expr(input_schema, aggr_expr)?;
+        let nullable = !matches!(
+            aggr_expr.function,
+            AggregateFunction::Count | AggregateFunction::CountIf
+        );
         fields.push(Field::new(
             aggregate_name(aggr_expr)?,
             aggregate_type(input_schema, aggr_expr)?,
-            true,
+            nullable,
         ));
     }
 
@@ -520,6 +542,29 @@ mod tests {
 
         assert_eq!(schema.field("line").unwrap().data_type, DataType::Utf8);
         assert_eq!(schema.field("rows").unwrap().data_type, DataType::Int64);
+        assert!(!schema.field("rows").unwrap().nullable);
         assert_eq!(schema.field("ok_rows").unwrap().data_type, DataType::Int64);
+        assert!(!schema.field("ok_rows").unwrap().nullable);
+    }
+
+    #[test]
+    fn validate_sort_exprs_checks_non_empty_and_expressions() {
+        let schema = test_schema();
+        assert_eq!(
+            validate_sort_exprs(&schema, &[]),
+            Err(PlanError::EmptySortExprs)
+        );
+        assert_eq!(
+            validate_sort_exprs(&schema, &[crate::asc(col("missing"))]),
+            Err(PlanError::UnknownColumn("missing".into()))
+        );
+        validate_sort_exprs(
+            &schema,
+            &[
+                crate::desc(col("status")),
+                crate::asc(col("ratio") + lit(1.0_f64)).nulls_first(),
+            ],
+        )
+        .unwrap();
     }
 }

@@ -18,7 +18,8 @@ pub struct CsvScanProjection {
 /// decoding is pruned; this is not filter pushdown or dead-expression removal.
 pub fn prepare_scan(task: &mut PhysicalTaskPlan) -> Result<Option<CsvScanProjection>> {
     let (input, required) = match &mut task.kind {
-        PhysicalTaskKind::ScanWrite { input, .. } => (input, None),
+        PhysicalTaskKind::ScanWrite { input, .. }
+        | PhysicalTaskKind::PartialLimit { input, .. } => (input, None),
         PhysicalTaskKind::PartialAggregate {
             input,
             group_exprs,
@@ -34,7 +35,9 @@ pub fn prepare_scan(task: &mut PhysicalTaskPlan) -> Result<Option<CsvScanProject
             }
             (input, Some(columns))
         }
-        PhysicalTaskKind::FinalAggregate { .. } => return Ok(None),
+        PhysicalTaskKind::FinalAggregate { .. }
+        | PhysicalTaskKind::FinalAggregateLimit { .. }
+        | PhysicalTaskKind::MergeLimit { .. } => return Ok(None),
     };
     prune_source(input, required)
 }
@@ -107,6 +110,15 @@ fn prune_source(
             }
             prune_source(input, required)
         }
+        LogicalPlan::Sort { input, exprs } => {
+            if let Some(columns) = &mut required {
+                for sort in exprs {
+                    references(&sort.expr, columns);
+                }
+            }
+            prune_source(input, required)
+        }
+        LogicalPlan::Limit { input, .. } => prune_source(input, required),
         // Text and JSON sources are intentionally unchanged for now.
         _ => Ok(None),
     }

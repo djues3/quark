@@ -6,7 +6,7 @@ use arrow::array::RecordBatch;
 use crate::Result;
 use crate::exec::{
     aggregate::HashAggregateExec, filter::FilterExec, limit::LimitExec, projection::ProjectionExec,
-    source::SourceExec,
+    source::SourceExec, top_k::TopKExec,
 };
 use crate::schema::Schema;
 
@@ -15,6 +15,7 @@ pub mod filter;
 pub mod limit;
 pub mod projection;
 pub mod source;
+pub mod top_k;
 
 pub trait RecordBatchIterator: Iterator<Item = Result<RecordBatch>> + Send + Sync {
     fn schema(&self) -> Schema;
@@ -46,6 +47,7 @@ pub enum ExecNode {
     Filter(FilterExec),
     Project(ProjectionExec),
     Limit(LimitExec),
+    TopK(TopKExec),
     Aggregate(HashAggregateExec),
 }
 
@@ -56,6 +58,7 @@ impl ExecutionPlan for ExecNode {
             Self::Filter(exec) => exec.children(),
             Self::Project(exec) => exec.children(),
             Self::Limit(exec) => exec.children(),
+            Self::TopK(exec) => exec.children(),
             Self::Aggregate(exec) => exec.children(),
         }
     }
@@ -66,6 +69,7 @@ impl ExecutionPlan for ExecNode {
             Self::Filter(exec) => exec.fmt_node(f),
             Self::Project(exec) => exec.fmt_node(f),
             Self::Limit(exec) => exec.fmt_node(f),
+            Self::TopK(exec) => exec.fmt_node(f),
             Self::Aggregate(exec) => exec.fmt_node(f),
         }
     }
@@ -76,6 +80,7 @@ impl ExecutionPlan for ExecNode {
             ExecNode::Filter(exec) => exec.schema(),
             ExecNode::Project(exec) => exec.schema(),
             ExecNode::Limit(exec) => exec.schema(),
+            ExecNode::TopK(exec) => exec.schema(),
             ExecNode::Aggregate(exec) => exec.schema(),
         }
     }
@@ -86,6 +91,7 @@ impl ExecutionPlan for ExecNode {
             ExecNode::Filter(filter_exec) => filter_exec.execute(),
             ExecNode::Project(projection_exec) => projection_exec.execute(),
             ExecNode::Limit(limit_exec) => limit_exec.execute(),
+            ExecNode::TopK(top_k_exec) => top_k_exec.execute(),
             ExecNode::Aggregate(exec) => exec.execute(),
         }
     }

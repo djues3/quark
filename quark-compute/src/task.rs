@@ -11,7 +11,9 @@ use crate::{
     input::concat::ConcatSource,
     ipc::{IpcBatchSource, encode_stream},
     output::encode_batches,
-    physical::{TaskInput, TaskOutput, lower_final_task, lower_task},
+    physical::{
+        TaskInput, TaskOutput, lower_final_aggregate_limit_task, lower_final_task, lower_task,
+    },
     shuffle::{ShufflePartitioner, partition_path},
 };
 use arrow::array::RecordBatch;
@@ -150,6 +152,102 @@ pub fn run_scan(
         return Err(ComputeError::PlanError("Expected a ScanWrite task".into()));
     }
     encode_task_sink(task, lower_task(task, TaskInput::Scan(source), batch_size)?)
+}
+
+/// Runs a Stage 0 PartialLimit task (scan + local TopK or Limit), emitting 0 or 1
+/// Arrow IPC shuffle artifact on partition 0.
+pub fn run_partial_limit(
+    task: &PhysicalTaskPlan,
+    source: Box<dyn BatchSource>,
+    batch_size: usize,
+) -> Result<Vec<TaskArtifact>> {
+    if !matches!(task.kind, PhysicalTaskKind::PartialLimit { .. }) {
+        return Err(ComputeError::PlanError(
+            "Expected a PartialLimit task".into(),
+        ));
+    }
+    let compiled = lower_task(task, TaskInput::Scan(source), batch_size)?;
+    encode_single_partition_shuffle(task, compiled)
+}
+
+/// Runs a Stage 1 FinalAggregateLimit task (final hash aggregate + local TopK or Limit),
+/// emitting 0 or 1 Arrow IPC shuffle artifact on partition 0.
+pub fn run_final_aggregate_limit(
+    task: &PhysicalTaskPlan,
+    artifacts: Vec<Bytes>,
+    batch_size: usize,
+) -> Result<Vec<TaskArtifact>> {
+    let compiled = lower_final_aggregate_limit_task(
+        task,
+        |schema| {
+            let sources = artifacts
+                .into_iter()
+                .map(|bytes| Ok(Box::new(IpcBatchSource::try_new(bytes)?) as Box<dyn BatchSource>))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Box::new(ConcatSource::try_new(schema, sources)?) as Box<dyn BatchSource>)
+        },
+        batch_size,
+    )?;
+    encode_single_partition_shuffle(task, compiled)
+}
+
+/// Runs a final single-partition MergeLimit task consuming Arrow IPC shuffle artifacts
+/// and writing the final sink.
+pub fn run_merge_limit(
+    task: &PhysicalTaskPlan,
+    artifacts: Vec<Bytes>,
+    batch_size: usize,
+) -> Result<TaskArtifact> {
+    let PhysicalTaskKind::MergeLimit { input_schema, .. } = &task.kind else {
+        return Err(ComputeError::PlanError("Expected a MergeLimit task".into()));
+    };
+    let schema = crate::schema::to_arrow_schema(input_schema);
+    let sources = artifacts
+        .into_iter()
+        .map(|bytes| Ok(Box::new(IpcBatchSource::try_new(bytes)?) as Box<dyn BatchSource>))
+        .collect::<Result<Vec<_>>>()?;
+    let concat = ConcatSource::try_new(schema, sources)?;
+    let compiled = lower_task(task, TaskInput::PartialStates(Box::new(concat)), batch_size)?;
+    encode_task_sink(task, compiled)
+}
+
+fn encode_single_partition_shuffle(
+    task: &PhysicalTaskPlan,
+    compiled: crate::physical::ExecutionTask,
+) -> Result<Vec<TaskArtifact>> {
+    let TaskOutput::Shuffle(shuffle) = &compiled.output else {
+        return Err(ComputeError::PlanError("Expected a shuffle task".into()));
+    };
+    if shuffle.partition_count != 1 {
+        return Err(ComputeError::PlanError(
+            "Single-partition shuffle requires partition_count == 1".into(),
+        ));
+    }
+    let path = partition_path(shuffle, 0, &task.task_id)?;
+    let schema = compiled.root.schema();
+    let mut batches = Vec::new();
+    let mut row_count = 0usize;
+    for batch in compiled.root.execute()? {
+        let batch = batch?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        row_count = row_count
+            .checked_add(batch.num_rows())
+            .ok_or_else(|| ComputeError::PlanError("Shuffle row count overflow".into()))?;
+        batches.push(batch);
+    }
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = encode_stream(schema, batches.into_iter().map(Ok))?;
+    Ok(vec![TaskArtifact::new(
+        path,
+        ArtifactFormat::ArrowIpc,
+        bytes,
+        row_count,
+        Some(0),
+    )])
 }
 
 fn encode_task_sink(

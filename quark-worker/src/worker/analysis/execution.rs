@@ -2,7 +2,9 @@
 use super::{artifacts, input, reporting, storage::SharedStorage, stream::SharedOutbound};
 use anyhow::{Context, ensure};
 use opendal::Operator;
-use quark_compute::task::{run_final, run_partial, run_scan};
+use quark_compute::task::{
+    run_final, run_final_aggregate_limit, run_merge_limit, run_partial, run_partial_limit, run_scan,
+};
 use quark_core::proto;
 use quark_plan::{PhysicalTaskKind, decode_physical_task_plan};
 use std::sync::Arc;
@@ -98,16 +100,30 @@ async fn execute_inner(
         PhysicalTaskKind::ScanWrite { .. } => "scan_write",
         PhysicalTaskKind::PartialAggregate { .. } => "partial_aggregate",
         PhysicalTaskKind::FinalAggregate { .. } => "final_aggregate",
+        PhysicalTaskKind::PartialLimit { .. } => "partial_limit",
+        PhysicalTaskKind::FinalAggregateLimit { .. } => "final_aggregate_limit",
+        PhysicalTaskKind::MergeLimit { .. } => "merge_limit",
     };
     Span::current().record("stage_id", stage);
     Span::current().record("task_kind", kind);
     info!("Analysis task started");
     let outputs = match &plan.kind {
-        PhysicalTaskKind::FinalAggregate { inputs, .. } => {
+        PhysicalTaskKind::FinalAggregate { inputs, .. }
+        | PhysicalTaskKind::FinalAggregateLimit { inputs, .. }
+        | PhysicalTaskKind::MergeLimit { inputs, .. } => {
             let bytes = input::shuffle(storage, inputs, cancel).await?;
             let started = Instant::now();
-            let outputs = run_blocking(permits, cancel, move || {
-                Ok(vec![run_final(&plan, bytes, BATCH_SIZE)?])
+            let outputs = run_blocking(permits, cancel, move || match &plan.kind {
+                PhysicalTaskKind::FinalAggregate { .. } => {
+                    Ok(vec![run_final(&plan, bytes, BATCH_SIZE)?])
+                }
+                PhysicalTaskKind::FinalAggregateLimit { .. } => {
+                    Ok(run_final_aggregate_limit(&plan, bytes, BATCH_SIZE)?)
+                }
+                PhysicalTaskKind::MergeLimit { .. } => {
+                    Ok(vec![run_merge_limit(&plan, bytes, BATCH_SIZE)?])
+                }
+                _ => unreachable!(),
             })
             .instrument(info_span!("analysis_compute"))
             .await?;
@@ -118,7 +134,9 @@ async fn execute_inner(
             );
             outputs
         }
-        PhysicalTaskKind::ScanWrite { .. } | PhysicalTaskKind::PartialAggregate { .. } => {
+        PhysicalTaskKind::ScanWrite { .. }
+        | PhysicalTaskKind::PartialAggregate { .. }
+        | PhysicalTaskKind::PartialLimit { .. } => {
             let _io_permit = tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
                 permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
@@ -131,6 +149,9 @@ async fn execute_inner(
                 }
                 PhysicalTaskKind::PartialAggregate { .. } => {
                     Ok(run_partial(&plan, source, BATCH_SIZE)?)
+                }
+                PhysicalTaskKind::PartialLimit { .. } => {
+                    Ok(run_partial_limit(&plan, source, BATCH_SIZE)?)
                 }
                 _ => unreachable!(),
             })

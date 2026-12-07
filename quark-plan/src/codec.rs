@@ -209,4 +209,84 @@ mod tests {
 
         assert_eq!(decoded, task_plan);
     }
+
+    #[test]
+    fn sort_limit_logical_and_physical_task_plans_round_trip() {
+        let job_plan = JobPlan {
+            input: LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(LogicalPlan::Lines {
+                        input: Box::new(LogicalPlan::TextFile {
+                            path: "/logs/app.log".into(),
+                        }),
+                    }),
+                    exprs: vec![crate::desc(col("line")).nulls_first()],
+                }),
+                limit: 10,
+                offset: 5,
+            },
+            input_schema: line_schema(),
+            sink: Sink::Save {
+                path: "/out".into(),
+                format: OutputFormat::JsonLines,
+            },
+        };
+        assert_eq!(
+            decode_plan(&encode_plan(&job_plan).unwrap()).unwrap(),
+            job_plan
+        );
+
+        let shuffle = crate::ShuffleSpec {
+            partition_count: 1,
+            base_path: "/_quark/analysis/job/shuffle/stage-0".into(),
+        };
+        let source = SourcePartition {
+            partition_index: 0,
+            source_path: "/logs/app.log".into(),
+            block_id: "block-0".into(),
+            is_last_block: true,
+        };
+        for kind in [
+            PhysicalTaskKind::PartialLimit {
+                input: LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile {
+                        path: "/logs/app.log".into(),
+                    }),
+                },
+                order_by: vec![crate::asc(col("line"))],
+                limit: 15,
+                source,
+                shuffle: shuffle.clone(),
+            },
+            PhysicalTaskKind::FinalAggregateLimit {
+                aggregate_input_schema: line_schema(),
+                group_exprs: vec![col("line")],
+                aggr_exprs: vec![crate::count().alias("count")],
+                order_by: vec![crate::desc(col("count"))],
+                limit: 15,
+                inputs: vec![],
+                shuffle,
+            },
+            PhysicalTaskKind::MergeLimit {
+                input_schema: line_schema(),
+                order_by: vec![crate::desc(col("line"))],
+                limit: 10,
+                offset: 5,
+                inputs: vec![],
+                sink: Sink::Save {
+                    path: "/out".into(),
+                    format: OutputFormat::JsonLines,
+                },
+            },
+        ] {
+            let task = PhysicalTaskPlan {
+                job_id: "job-1".into(),
+                stage_id: 0,
+                task_id: "task-0".into(),
+                kind,
+            };
+            let bytes = encode_physical_task_plan(&task).unwrap();
+            assert_eq!(decode_physical_task_plan(&bytes).unwrap(), task);
+        }
+    }
 }

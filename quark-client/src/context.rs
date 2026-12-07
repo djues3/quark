@@ -3,8 +3,9 @@
 use crate::{ClientIdentity, CoordinatorClient};
 use quark_core::proto::AnalysisJobStatus;
 use quark_plan::{
-    AggregateExpr, CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink,
-    aggregate_schema, line_schema, project_schema, validate_predicate, with_column_schema,
+    AggregateExpr, CsvOptions, Expr, JobPlan, LogicalPlan, OutputFormat, Schema, Sink, SortExpr,
+    aggregate_schema, line_schema, project_schema, validate_predicate, validate_sort_exprs,
+    with_column_schema,
 };
 
 #[derive(Clone, Debug)]
@@ -194,6 +195,50 @@ impl Dataset {
             },
             schema,
         })
+    }
+
+    pub fn sort(self, exprs: impl IntoIterator<Item = SortExpr>) -> crate::Result<Self> {
+        let exprs = exprs.into_iter().collect::<Vec<_>>();
+        validate_sort_exprs(&self.schema, &exprs)?;
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Sort {
+                input: Box::new(self.plan),
+                exprs,
+            },
+            schema: self.schema,
+        })
+    }
+
+    pub fn limit(self, limit: usize) -> crate::Result<Self> {
+        self.limit_with_offset(limit, 0)
+    }
+
+    pub fn limit_with_offset(self, limit: usize, offset: usize) -> crate::Result<Self> {
+        if limit.checked_add(offset).is_none() {
+            return Err(crate::ClientError::InvalidArgument(
+                "limit + offset overflow".into(),
+            ));
+        }
+
+        Ok(Self {
+            ctx: self.ctx,
+            plan: LogicalPlan::Limit {
+                input: Box::new(self.plan),
+                limit,
+                offset,
+            },
+            schema: self.schema,
+        })
+    }
+
+    pub fn top_k(
+        self,
+        exprs: impl IntoIterator<Item = SortExpr>,
+        limit: usize,
+    ) -> crate::Result<Self> {
+        self.sort(exprs)?.limit(limit)
     }
 
     pub fn save_plan(

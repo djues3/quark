@@ -78,6 +78,23 @@ pub struct AggregateExpr {
     pub alias: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SortExpr {
+    pub expr: Expr,
+    pub ascending: bool,
+    pub nulls_first: bool,
+}
+
+#[must_use]
+pub fn asc(expr: impl Into<Expr>) -> SortExpr {
+    SortExpr::asc(expr)
+}
+
+#[must_use]
+pub fn desc(expr: impl Into<Expr>) -> SortExpr {
+    SortExpr::desc(expr)
+}
+
 #[must_use]
 pub fn col(name: impl Into<String>) -> Expr {
     Expr::Column(name.into())
@@ -236,6 +253,38 @@ impl AggregateExpr {
             alias: Some(alias.into()),
             ..self
         }
+    }
+}
+
+impl SortExpr {
+    #[must_use]
+    pub fn asc(expr: impl Into<Expr>) -> Self {
+        Self {
+            expr: expr.into(),
+            ascending: true,
+            nulls_first: false,
+        }
+    }
+
+    #[must_use]
+    pub fn desc(expr: impl Into<Expr>) -> Self {
+        Self {
+            expr: expr.into(),
+            ascending: false,
+            nulls_first: false,
+        }
+    }
+
+    #[must_use]
+    pub fn nulls_first(mut self) -> Self {
+        self.nulls_first = true;
+        self
+    }
+
+    #[must_use]
+    pub fn nulls_last(mut self) -> Self {
+        self.nulls_first = false;
+        self
     }
 }
 
@@ -456,5 +505,27 @@ mod tests {
             col("a").gt_eq(lit(10_i32)),
             col("a").binary(BinaryOp::GtEq, lit(10_i32))
         );
+    }
+
+    #[test]
+    fn sort_expr_builders_default_to_nulls_last_and_toggle_null_order() {
+        assert_eq!(
+            asc(col("x")),
+            SortExpr {
+                expr: col("x"),
+                ascending: true,
+                nulls_first: false,
+            }
+        );
+        assert_eq!(
+            desc(col("x")),
+            SortExpr {
+                expr: col("x"),
+                ascending: false,
+                nulls_first: false,
+            }
+        );
+        assert!(asc(col("x")).nulls_first().nulls_first);
+        assert!(!desc(col("x")).nulls_first().nulls_last().nulls_first);
     }
 }
