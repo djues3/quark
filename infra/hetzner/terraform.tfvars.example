@@ -14,14 +14,23 @@ ssh_key_names = ["my-hetzner-ssh-key"]
 # Or upload a local public key instead of (or in addition to) ssh_key_names:
 # ssh_public_key_path = "~/.ssh/id_ed25519.pub"
 
-# Strongly recommended: restrict SSH to your public IP(s)
-# ssh_allowed_cidrs = ["203.0.113.42/32"]
+# Strongly recommended: restrict SSH to your public IP(s) (include IPv6 CIDR when enable_ipv4 = false)
+# ssh_allowed_cidrs = ["2001:db8::/64"]
+
+# Public IPv4 is disabled by default (IPv6-only publicly, private IPv4 internally) to stay within
+# Hetzner Primary IP limits and avoid IPv4 charges.
+# enable_ipv4 = false
 
 # 6-node cluster sizing (1 coordinator + 4 workers + 1 client/loader)
 coordinator_type = "cpx22"
 worker_count     = 4
 worker_type      = "cpx32" # Shared vCPU; switch to "ccx23" for dedicated vCPU benchmarks
 client_type      = "cpx32"
+
+# Optional: attach an existing Hetzner Volume holding pre-staged ClickBench datasets to the client
+# node (automounted at /mnt/HC_Volume_<id>). Detach from other servers first.
+# `terraform destroy` only detaches the volume; its contents are preserved.
+# dataset_volume_name = "clickbench-data"
 
 # Optional: attach an existing Hetzner server running Jaeger to Quark's private network
 # at 10.42.1.50 (auto-sets OTEL_EXPORTER_OTLP_ENDPOINT=http://10.42.1.50:4317).

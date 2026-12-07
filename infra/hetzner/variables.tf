@@ -41,6 +41,12 @@ variable "server_image" {
   default     = "debian-13"
 }
 
+variable "enable_ipv4" {
+  description = "Allocate public IPv4 Primary IPs on Quark servers. Disabled by default to stay within Hetzner Primary IP limits and avoid IPv4 charges; nodes use IPv6 publicly and the private IPv4 network internally."
+  type        = bool
+  default     = false
+}
+
 variable "coordinator_type" {
   description = "Hetzner Cloud server type for the coordinator node."
   type        = string
@@ -90,6 +96,12 @@ variable "ssh_allowed_cidrs" {
 
 variable "jaeger_server_name" {
   description = "Optional name of an existing Hetzner Cloud server running Jaeger. When set, Terraform attaches it to the Quark private network at host 50 (e.g. 10.42.1.50) without managing or destroying the server itself."
+  type        = string
+  default     = ""
+}
+
+variable "dataset_volume_name" {
+  description = "Optional name of an existing Hetzner Cloud Volume holding ClickBench datasets. When set, Terraform attaches and automounts it on the client node at /mnt/HC_Volume_<id> (and `terraform destroy` only detaches it without deleting the volume). Detach the volume from any other server before applying."
   type        = string
   default     = ""
 }

@@ -5,6 +5,8 @@
 *.tfvars
 !terraform.tfvars.example
 *.tfvars.json
+.known_hosts
+.known_hosts.old
 crash.log
 crash.*.log
 override.tf

@@ -26,7 +26,7 @@ resource "hcloud_server" "coordinator" {
   labels       = merge(local.common_labels, { role = "coordinator" })
 
   public_net {
-    ipv4_enabled = true
+    ipv4_enabled = var.enable_ipv4
     ipv6_enabled = true
   }
 
@@ -65,7 +65,7 @@ resource "hcloud_server" "worker" {
   labels             = merge(local.common_labels, { role = "worker", worker_index = tostring(count.index + 1) })
 
   public_net {
-    ipv4_enabled = true
+    ipv4_enabled = var.enable_ipv4
     ipv6_enabled = true
   }
 
@@ -97,7 +97,7 @@ resource "hcloud_server" "client" {
   labels       = merge(local.common_labels, { role = "client" })
 
   public_net {
-    ipv4_enabled = true
+    ipv4_enabled = var.enable_ipv4
     ipv6_enabled = true
   }
 
@@ -111,4 +111,18 @@ resource "hcloud_server" "client" {
   })
 
   depends_on = [hcloud_network_subnet.quark]
+}
+
+# Optionally attach an existing persistent Hetzner Volume (e.g. pre-staged ClickBench CSV)
+# to the client node. `terraform destroy` only detaches the volume; its data is preserved.
+data "hcloud_volume" "dataset" {
+  count = var.dataset_volume_name != "" ? 1 : 0
+  name  = var.dataset_volume_name
+}
+
+resource "hcloud_volume_attachment" "dataset" {
+  count     = var.dataset_volume_name != "" ? 1 : 0
+  volume_id = data.hcloud_volume.dataset[0].id
+  server_id = hcloud_server.client.id
+  automount = true
 }

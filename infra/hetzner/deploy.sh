@@ -141,10 +141,18 @@ mapfile -t WORKER_PRIVS < <(jq -r '.workers.value[].private_ip' <<<"${TF_OUTPUT}
 [[ -n "${CLIENT_PUB}" && "${CLIENT_PUB}" != "null" ]] || die "Client public_ip missing from ${TF_BIN} output."
 [[ ${#WORKER_PUBS[@]} -gt 0 ]] || die "No workers found in ${TF_BIN} output."
 
+KNOWN_HOSTS_FILE="${SCRIPT_DIR}/.known_hosts"
+if [[ -f "${SCRIPT_DIR}/terraform.tfstate" && "${SCRIPT_DIR}/terraform.tfstate" -nt "${KNOWN_HOSTS_FILE}" ]]; then
+  rm -f "${KNOWN_HOSTS_FILE}"
+fi
+touch "${KNOWN_HOSTS_FILE}"
+chmod 0600 "${KNOWN_HOSTS_FILE}"
+
 SSH_OPTS=(
   -o BatchMode=yes
   -o ConnectTimeout=10
   -o StrictHostKeyChecking=accept-new
+  -o "UserKnownHostsFile=${KNOWN_HOSTS_FILE}"
 )
 if [[ -n "${SSH_KEY}" ]]; then
   SSH_OPTS+=(-i "${SSH_KEY}")
@@ -181,11 +189,22 @@ wait_for_host() {
   fi
 }
 
+format_remote_host() {
+  local host="$1"
+  if [[ "${host}" == *:* ]]; then
+    printf '[%s]' "${host}"
+  else
+    printf '%s' "${host}"
+  fi
+}
+
 upload_binary() {
   local name="$1"
   local host="$2"
   local local_path="$3"
   local remote_path="$4"
+  local remote_host
+  remote_host="$(format_remote_host "${host}")"
 
   if [[ "${USE_RSYNC}" == true ]]; then
     local ssh_rsh="ssh"
@@ -194,10 +213,10 @@ upload_binary() {
       ssh_rsh+=" $(printf '%q' "${opt}")"
     done
     rsync -az --chmod=F0755 -e "${ssh_rsh}" \
-      "${local_path}" "${SSH_USER}@${host}:${remote_path}"
+      "${local_path}" "${SSH_USER}@${remote_host}:${remote_path}"
   else
     local tmp_path="${remote_path}.tmp.$$"
-    scp "${SSH_OPTS[@]}" "${local_path}" "${SSH_USER}@${host}:${tmp_path}" >/dev/null
+    scp "${SSH_OPTS[@]}" "${local_path}" "${SSH_USER}@${remote_host}:${tmp_path}" >/dev/null
     ssh_cmd "${host}" "chmod 0755 '${tmp_path}' && mv -f '${tmp_path}' '${remote_path}'"
   fi
   log "Uploaded $(basename "${local_path}") -> ${name}:${remote_path}"

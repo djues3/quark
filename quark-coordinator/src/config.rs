@@ -71,7 +71,7 @@ pub struct CliArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_replication_factor: Option<u8>,
 
-    /// Path to the Write-Ahead Log directory
+    /// Path to the Write-Ahead Log file
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wal_path: Option<String>,

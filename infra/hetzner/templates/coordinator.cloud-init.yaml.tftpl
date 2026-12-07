@@ -7,6 +7,7 @@ packages:
   - zstd
   - gzip
   - ca-certificates
+  - btop
 
 write_files:
   - path: /etc/quark/coordinator.env
@@ -34,7 +35,7 @@ write_files:
       ExecStart=/opt/quark/bin/quark-coordinator \
         --listen-addr ${coordinator_private_ip}:50000 \
         --default-replication-factor ${default_replication_factor} \
-        --wal-path /var/lib/quark/wal \
+        --wal-path /var/lib/quark/wal/coordinator.wal \
         --trace-sample-ratio ${trace_sample_ratio}
       Restart=on-failure
       RestartSec=2
