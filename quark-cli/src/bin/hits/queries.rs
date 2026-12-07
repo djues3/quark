@@ -3,9 +3,10 @@ use quark_client::{Dataset, QuarkContext, prelude::*};
 
 use super::schema;
 
-pub const PRUNED_SUPPORTED: &[u8] = &[1, 2, 3, 7, 15, 20, 21, 30, 33];
+pub const PRUNED_SUPPORTED: &[u8] = &[1, 2, 3, 4, 7, 16, 20, 21, 30, 34, 35];
 pub const SUPPORTED: &[u8] = &[
-    1, 2, 3, 7, 12, 14, 15, 16, 20, 21, 22, 24, 26, 30, 31, 32, 33, 35, 36,
+    1, 2, 3, 4, 7, 13, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 36, 37, 38, 39, 40, 41, 42, 43,
 ];
 
 pub fn parse_query(value: &str) -> Result<u8, String> {
@@ -14,7 +15,7 @@ pub fn parse_query(value: &str) -> Result<u8, String> {
         Ok(id)
     } else {
         Err(
-            "supported queries: 1,2,3,7,12,14,15,16,20,21,22,24,26,30,31,32,33,35,36 (Q4 requires a wider AVG accumulator)"
+            "supported queries (1-based ClickBench): 1,2,3,4,7,13,15,16,17,18,19,20,21,22,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43 (unsupported: Q8 unbounded sort; Q5,Q6,Q9,Q10,Q11,Q12,Q14,Q23 COUNT DISTINCT)"
                 .into(),
         )
     }
@@ -53,6 +54,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
                 avg(col("ResolutionWidth")).alias("avg_resolution_width"),
             ],
         )?,
+        4 => source.aggregate([], [avg(col("UserID")).alias("avg_user_id")])?,
         7 => source.aggregate(
             [],
             [
@@ -60,23 +62,40 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
                 max(col("EventDate")).alias("max_event_date"),
             ],
         )?,
-        12 => source
+        13 => source
             .filter(col("SearchPhrase").is_not_null())?
             .aggregate([col("SearchPhrase")], [count().alias("count")])?
             .top_k([desc(col("count"))], 10)?,
-        14 => source
+        15 => source
             .filter(col("SearchPhrase").is_not_null())?
             .aggregate(
                 [col("SearchEngineID"), col("SearchPhrase")],
                 [count().alias("count")],
             )?
             .top_k([desc(col("count"))], 10)?,
-        15 => source
+        16 => source
             .aggregate([col("UserID")], [count().alias("count")])?
             .top_k([desc(col("count"))], 10)?,
-        16 => source
+        17 => source
             .aggregate(
                 [col("UserID"), col("SearchPhrase")],
+                [count().alias("count")],
+            )?
+            .top_k([desc(col("count"))], 10)?,
+        18 => source
+            .aggregate(
+                [col("UserID"), col("SearchPhrase")],
+                [count().alias("count")],
+            )?
+            .limit(10)?,
+        19 => source
+            .aggregate(
+                [
+                    col("UserID"),
+                    extract(DatePartUnit::Minute, to_timestamp_seconds(col("EventTime")))
+                        .alias("m"),
+                    col("SearchPhrase"),
+                ],
                 [count().alias("count")],
             )?
             .top_k([desc(col("count"))], 10)?,
@@ -100,10 +119,45 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
         24 => source
             .filter(col("URL").contains("google"))?
             .top_k([asc(col("EventTime"))], 10)?,
+        25 => source
+            .filter(col("SearchPhrase").is_not_null())?
+            .select([col("SearchPhrase"), col("EventTime")])?
+            .top_k([asc(col("EventTime"))], 10)?
+            .select([col("SearchPhrase")])?,
         26 => source
             .filter(col("SearchPhrase").is_not_null())?
             .select([col("SearchPhrase")])?
             .top_k([asc(col("SearchPhrase"))], 10)?,
+        27 => source
+            .filter(col("SearchPhrase").is_not_null())?
+            .select([col("SearchPhrase"), col("EventTime")])?
+            .top_k([asc(col("EventTime")), asc(col("SearchPhrase"))], 10)?
+            .select([col("SearchPhrase")])?,
+        28 => source
+            .filter(col("URL").is_not_null())?
+            .aggregate(
+                [col("CounterID")],
+                [avg(octet_length(col("URL"))).alias("l"), count().alias("c")],
+            )?
+            .filter(col("c").gt(100_000_i64))?
+            .top_k([desc(col("l"))], 25)?,
+        29 => source
+            .filter(col("Referer").is_not_null())?
+            .aggregate(
+                [regexp_replace(
+                    col("Referer"),
+                    lit(r"^https?://(?:www\.)?([^/]+)/.*$"),
+                    lit(r"\1"),
+                )
+                .alias("k")],
+                [
+                    avg(octet_length(col("Referer"))).alias("l"),
+                    count().alias("c"),
+                    min(col("Referer")).alias("min_referer"),
+                ],
+            )?
+            .filter(col("c").gt(100_000_i64))?
+            .top_k([desc(col("l"))], 25)?,
         30 => source.aggregate(
             [],
             (0..90).map(|offset| {
@@ -138,9 +192,25 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             )?
             .top_k([desc(col("count"))], 10)?,
         33 => source
+            .aggregate(
+                [col("WatchID"), col("ClientIP")],
+                [
+                    count().alias("count"),
+                    sum(col("IsRefresh")).alias("sum_is_refresh"),
+                    avg(col("ResolutionWidth")).alias("avg_resolution_width"),
+                ],
+            )?
+            .top_k([desc(col("count"))], 10)?,
+        34 => source
             .aggregate([col("URL")], [count().alias("count")])?
             .top_k([desc(col("count"))], 10)?,
         35 => source
+            .aggregate(
+                [lit(1_i64).alias("const_1"), col("URL")],
+                [count().alias("count")],
+            )?
+            .top_k([desc(col("count"))], 10)?,
+        36 => source
             .aggregate(
                 [
                     col("ClientIP"),
@@ -151,7 +221,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
                 [count().alias("count")],
             )?
             .top_k([desc(col("count"))], 10)?,
-        36 => source
+        37 => source
             .filter(
                 col("CounterID")
                     .eq(62)
@@ -163,6 +233,106 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             )?
             .aggregate([col("URL")], [count().alias("page_views")])?
             .top_k([desc(col("page_views"))], 10)?,
+        38 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("DontCountHits").eq(0))
+                    .and(col("IsRefresh").eq(0))
+                    .and(col("Title").is_not_null()),
+            )?
+            .aggregate([col("Title")], [count().alias("page_views")])?
+            .top_k([desc(col("page_views"))], 10)?,
+        39 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("IsRefresh").eq(0))
+                    .and(col("IsLink").not_eq(0))
+                    .and(col("IsDownload").eq(0)),
+            )?
+            .aggregate([col("URL")], [count().alias("page_views")])?
+            .sort([desc(col("page_views"))])?
+            .limit_with_offset(10, 1000)?,
+        40 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("IsRefresh").eq(0)),
+            )?
+            .aggregate(
+                [
+                    col("TraficSourceID"),
+                    col("SearchEngineID"),
+                    col("AdvEngineID"),
+                    case_when(
+                        col("SearchEngineID").eq(0).and(col("AdvEngineID").eq(0)),
+                        col("Referer"),
+                        lit(""),
+                    )
+                    .alias("src"),
+                    col("URL").alias("dst"),
+                ],
+                [count().alias("page_views")],
+            )?
+            .sort([desc(col("page_views"))])?
+            .limit_with_offset(10, 1000)?,
+        41 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("IsRefresh").eq(0))
+                    .and(col("TraficSourceID").eq(-1).or(col("TraficSourceID").eq(6)))
+                    .and(col("RefererHash").eq(3594120000172545465_i64)),
+            )?
+            .aggregate(
+                [col("URLHash"), col("EventDate")],
+                [count().alias("page_views")],
+            )?
+            .sort([desc(col("page_views"))])?
+            .limit_with_offset(10, 100)?,
+        42 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("IsRefresh").eq(0))
+                    .and(col("DontCountHits").eq(0))
+                    .and(col("URLHash").eq(2868770270353813622_i64)),
+            )?
+            .aggregate(
+                [col("WindowClientWidth"), col("WindowClientHeight")],
+                [count().alias("page_views")],
+            )?
+            .sort([desc(col("page_views"))])?
+            .limit_with_offset(10, 10000)?,
+        43 => source
+            .filter(
+                col("CounterID")
+                    .eq(62)
+                    .and(col("EventDate").gt_eq("2013-07-01"))
+                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(col("IsRefresh").eq(0))
+                    .and(col("DontCountHits").eq(0)),
+            )?
+            .aggregate(
+                [
+                    date_trunc(DatePartUnit::Minute, to_timestamp_seconds(col("EventTime")))
+                        .alias("m"),
+                ],
+                [count().alias("page_views")],
+            )?
+            .sort([asc(col("m"))])?
+            .limit_with_offset(10, 1000)?,
         _ => bail!("unsupported query {id}"),
     })
 }

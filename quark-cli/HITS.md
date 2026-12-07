@@ -38,21 +38,17 @@ client when deploying the renewal RPC.
 ## Queries
 
 Numbers are **one-based**, in the original 43-query ClickBench order. Use
-`--queries 1,3,21` to select a subset; the default is all seven supported queries.
-Unsupported query numbers fail argument parsing before contacting the cluster.
+`--queries 1,3,21` to select a subset; the default is all 34 supported queries
+(or all 11 pruned-supported queries with `--pruned`). Unsupported query numbers
+fail argument parsing before contacting the cluster.
 
-| Number | Query | Result fields |
-| --- | --- | --- |
-| 1 | Count all rows | `count` |
-| 2 | Count where AdvEngineID != 0 | `count` |
-| 3 | Sum AdvEngineID, count, average ResolutionWidth | `sum_adv_engine_id`, `count`, `avg_resolution_width` |
-| 7 | Min/max EventDate | `min_event_date`, `max_event_date` |
-| 20 | UserID = 435090932899640449 | `UserID` (duplicates preserved) |
-| 21 | Count URLs containing case-sensitive `google` | `count` |
-| 30 | 90 sums of ResolutionWidth + offsets 0 through 89 | `sum_resolution_width_plus_0` through `_89` |
+Supported (34 of 43):
+- Pruned-compatible (11): `1, 2, 3, 4, 7, 16, 20, 21, 30, 34, 35`
+- Full-width additions (23): `13, 15, 17, 18, 19, 22, 24, 25, 26, 27, 28, 29, 31, 32, 33, 36, 37, 38, 39, 40, 41, 42, 43`
 
-Q4 is excluded: the current integer AVG sum can overflow for UserID values.
-No sorting, distinct aggregation, datetime functions, or SQL parsing is added.
+Unsupported (9 of 43):
+- `8` (unbounded `ORDER BY` without `LIMIT`)
+- `5, 6, 9, 10, 11, 12, 14, 23` (`COUNT(DISTINCT ...)`)
 
 ## Input representation
 
