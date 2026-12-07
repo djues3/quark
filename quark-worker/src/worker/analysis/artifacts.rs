@@ -3,14 +3,11 @@ use super::storage::SharedStorage;
 use anyhow::{Context, ensure};
 use quark_compute::task::TaskArtifact;
 use quark_core::proto;
-use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
-const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
 pub(super) const INLINE_SHUFFLE_MAX_BYTES: usize = 64 * 1024;
 
 pub(super) struct UploadedArtifacts {
@@ -93,6 +90,11 @@ pub(super) async fn upload(
 
         if to_upload.len() == 1 {
             let output = to_upload.pop().expect("single artifact to upload");
+            let concurrency = storage.upload_permits();
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("Task cancelled during artifact upload"),
+                permit = concurrency.acquire_owned() => permit.context("artifact upload semaphore closed")?,
+            };
             let mut writer = if output.metadata.shuffle_partition.is_some() {
                 storage.shuffle_writer().await?
             } else {
@@ -141,7 +143,7 @@ pub(super) async fn upload(
             } else {
                 None
             };
-            let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACT_UPLOADS));
+            let concurrency = storage.upload_permits();
             let mut join_set = JoinSet::new();
             for output in to_upload {
                 let mut writer = if output.metadata.shuffle_partition.is_some() {

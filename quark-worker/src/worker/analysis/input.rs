@@ -11,15 +11,13 @@ use quark_compute::{
     physical::CsvScanProjection,
 };
 use quark_plan::{LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput};
-use std::{future::Future, num::NonZero, ops::Range, sync::Arc, time::Instant};
-use tokio::sync::Semaphore;
+use std::{future::Future, num::NonZero, ops::Range, time::Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 const EXTENSION_SIZE: u64 = 64 * 1024;
-const MAX_CONCURRENT_SHUFFLE_READS: usize = 16;
 
 fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     match plan {
@@ -391,7 +389,7 @@ pub(super) async fn shuffle(
 
     if !remote_indices.is_empty() {
         let base_reader = storage.reader().await?;
-        let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_SHUFFLE_READS));
+        let concurrency = storage.download_permits();
         let mut join_set = JoinSet::new();
         for index in remote_indices {
             let input = &inputs[index];

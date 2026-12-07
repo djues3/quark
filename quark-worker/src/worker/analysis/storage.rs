@@ -9,13 +9,15 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 const CONNECT_RETRIES: u32 = 20;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
 const SCAN_CACHE_CAPACITY: usize = 64;
+const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
+const MAX_CONCURRENT_SHUFFLE_READS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedSourceMetadata {
@@ -153,17 +155,43 @@ pub(super) struct SharedStorage {
     coordinator: Arc<OnceCell<CoordinatorClient>>,
     worker_pool: WorkerPool,
     scan_cache: ScanCache,
+    upload_permits: Arc<Semaphore>,
+    download_permits: Arc<Semaphore>,
 }
 
 impl SharedStorage {
     pub(super) fn new(worker_id: u64, coordinator_addr: String) -> Self {
+        Self::with_transfer_limits(
+            worker_id,
+            coordinator_addr,
+            MAX_CONCURRENT_ARTIFACT_UPLOADS,
+            MAX_CONCURRENT_SHUFFLE_READS,
+        )
+    }
+
+    pub(super) fn with_transfer_limits(
+        worker_id: u64,
+        coordinator_addr: String,
+        max_uploads: usize,
+        max_downloads: usize,
+    ) -> Self {
         Self {
             worker_id,
             coordinator_addr,
             coordinator: Arc::new(OnceCell::new()),
             worker_pool: WorkerPool::new(),
             scan_cache: ScanCache::new(SCAN_CACHE_CAPACITY),
+            upload_permits: Arc::new(Semaphore::new(max_uploads.max(1))),
+            download_permits: Arc::new(Semaphore::new(max_downloads.max(1))),
         }
+    }
+
+    pub(super) fn upload_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.upload_permits)
+    }
+
+    pub(super) fn download_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.download_permits)
     }
 
     pub(super) fn worker_id(&self) -> u64 {
@@ -839,5 +867,95 @@ mod tests {
 
         counting_server.abort();
         coordinator.server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_storage_shares_transfer_semaphores_across_clones() {
+        let storage_a = SharedStorage::with_transfer_limits(1, "http://[::1]:50000".into(), 2, 3);
+        let storage_b = storage_a.clone();
+
+        let u1 = storage_a.upload_permits().try_acquire_owned().unwrap();
+        let u2 = storage_b.upload_permits().try_acquire_owned().unwrap();
+        assert!(storage_a.upload_permits().try_acquire_owned().is_err());
+        assert!(storage_b.upload_permits().try_acquire_owned().is_err());
+        drop(u1);
+        let u3 = storage_a.upload_permits().try_acquire_owned().unwrap();
+        drop((u2, u3));
+
+        let d1 = storage_a.download_permits().try_acquire_owned().unwrap();
+        let d2 = storage_b.download_permits().try_acquire_owned().unwrap();
+        let d3 = storage_a.download_permits().try_acquire_owned().unwrap();
+        assert!(storage_b.download_permits().try_acquire_owned().is_err());
+        drop((d1, d2, d3));
+    }
+
+    #[tokio::test]
+    async fn worker_wide_upload_semaphore_caps_concurrent_artifact_uploads() {
+        use crate::worker::analysis::artifacts;
+        use quark_compute::task::{ArtifactFormat, ArtifactMetadata, TaskArtifact};
+
+        init_tracing();
+        let temp = tempfile::TempDir::new().unwrap();
+        let cluster = quark_test_support::Cluster::boot(temp.path(), 2)
+            .await
+            .unwrap();
+        let mut client = cluster
+            .connect(ClientIdentity::new_client(77))
+            .await
+            .unwrap();
+        client.create_directory("/shuffle").await.unwrap();
+
+        // Cap worker-wide uploads to 1 and hold the sole permit while spawning
+        // both single-artifact and multi-artifact upload tasks across clones.
+        let shared = SharedStorage::with_transfer_limits(
+            cluster.nodes[0].id,
+            cluster.coordinator_uri.clone(),
+            1,
+            4,
+        );
+        let held = shared.upload_permits().acquire_owned().await.unwrap();
+        let cancel = CancellationToken::new();
+
+        // Use payloads > INLINE_SHUFFLE_MAX_BYTES so uploads hit BlockWriter.
+        let payload = Bytes::from(vec![b'u'; 70 * 1024]);
+        let make_artifact = |name: &str, part: u32| TaskArtifact {
+            metadata: ArtifactMetadata {
+                path: format!("/shuffle/{name}"),
+                format: ArtifactFormat::ArrowIpc,
+                byte_size: payload.len() as u64,
+                row_count: 1,
+                shuffle_partition: Some(part),
+            },
+            bytes: payload.clone(),
+        };
+
+        let single = vec![make_artifact("single.arrow", 0)];
+        let multi = vec![
+            make_artifact("multi-0.arrow", 0),
+            make_artifact("multi-1.arrow", 1),
+        ];
+
+        let s1 = shared.clone();
+        let c1 = cancel.clone();
+        let t1 = tokio::spawn(async move { artifacts::upload(&s1, 0, single, &c1).await });
+
+        let s2 = shared.clone();
+        let c2 = cancel.clone();
+        let t2 = tokio::spawn(async move { artifacts::upload(&s2, 0, multi, &c2).await });
+
+        // Neither upload can proceed while the worker-wide permit is held.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t1.is_finished());
+        assert!(!t2.is_finished());
+        assert!(client.stat("/shuffle/single.arrow").await.is_err());
+
+        drop(held);
+        let r1 = t1.await.unwrap().unwrap();
+        let r2 = t2.await.unwrap().unwrap();
+        assert_eq!(r1.shuffle_artifacts.len(), 1);
+        assert_eq!(r2.shuffle_artifacts.len(), 2);
+        assert!(client.stat("/shuffle/single.arrow").await.is_ok());
+        assert!(client.stat("/shuffle/multi-0.arrow").await.is_ok());
+        assert!(client.stat("/shuffle/multi-1.arrow").await.is_ok());
     }
 }

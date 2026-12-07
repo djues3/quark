@@ -92,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel();
     let server = Server::builder()
+        .tcp_nodelay(true)
         .http2_adaptive_window(Some(true))
         .layer(
             ServiceBuilder::new()

@@ -107,7 +107,10 @@ async fn execute_inner(
     Span::current().record("stage_id", stage);
     Span::current().record("task_kind", kind);
     info!("Analysis task started");
-    let outputs = match &plan.kind {
+    // Hold scan I/O permit across scan -> compute -> artifact upload so high-cardinality
+    // partial tasks backpressure instead of buffering every partition's IPC output in RAM
+    // while waiting on the worker-wide upload semaphore.
+    let (_io_permit, outputs) = match &plan.kind {
         PhysicalTaskKind::FinalAggregate { inputs, .. }
         | PhysicalTaskKind::FinalAggregateLimit { inputs, .. }
         | PhysicalTaskKind::MergeLimit { inputs, .. } => {
@@ -132,12 +135,12 @@ async fn execute_inner(
                 artifacts = outputs.len(),
                 "Analysis compute completed (including permit wait)"
             );
-            outputs
+            (None, outputs)
         }
         PhysicalTaskKind::ScanWrite { .. }
         | PhysicalTaskKind::PartialAggregate { .. }
         | PhysicalTaskKind::PartialLimit { .. } => {
-            let _io_permit = tokio::select! {
+            let io_permit = tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
                 permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
             };
@@ -162,7 +165,7 @@ async fn execute_inner(
                 artifacts = outputs.len(),
                 "Analysis compute completed (including permit wait)"
             );
-            outputs
+            (Some(io_permit), outputs)
         }
     };
     ensure!(!cancel.is_cancelled(), "Task cancelled before upload");
