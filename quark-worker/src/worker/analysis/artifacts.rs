@@ -1,5 +1,5 @@
 //! Upload complete task artifacts; roll back earlier uploads on failure.
-use super::storage::SharedStorage;
+use super::storage::{SharedStorage, opendal_path};
 use anyhow::{Context, ensure};
 use quark_compute::task::TaskArtifact;
 use quark_core::proto;
@@ -95,10 +95,10 @@ pub(super) async fn upload(
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled during artifact upload"),
                 permit = concurrency.acquire_owned() => permit.context("artifact upload semaphore closed")?,
             };
-            let mut writer = if output.metadata.shuffle_partition.is_some() {
-                storage.shuffle_writer().await?
+            let op = if output.metadata.shuffle_partition.is_some() {
+                storage.shuffle_qfs().await?
             } else {
-                storage.writer().await?
+                storage.qfs().await?
             };
             let upload_started = Instant::now();
             ensure!(
@@ -106,7 +106,9 @@ pub(super) async fn upload(
                 "Task cancelled during artifact upload"
             );
             let meta = output.metadata;
-            writer.upload_data(output.bytes, &meta.path).await?;
+            op.write_with(opendal_path(&meta.path), output.bytes)
+                .if_not_exists(true)
+                .await?;
             debug!(path = %meta.path, bytes = meta.byte_size, rows = meta.row_count,
                 elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.0,
                 "Analysis artifact uploaded");
@@ -127,34 +129,34 @@ pub(super) async fn upload(
                 });
             }
         } else if to_upload.len() > 1 {
-            let shuffle_writer = if to_upload
+            let shuffle_op = if to_upload
                 .iter()
                 .any(|output| output.metadata.shuffle_partition.is_some())
             {
-                Some(storage.shuffle_writer().await?)
+                Some(storage.shuffle_qfs().await?)
             } else {
                 None
             };
-            let sink_writer = if to_upload
+            let sink_op = if to_upload
                 .iter()
                 .any(|output| output.metadata.shuffle_partition.is_none())
             {
-                Some(storage.writer().await?)
+                Some(storage.qfs().await?)
             } else {
                 None
             };
             let concurrency = storage.upload_permits();
             let mut join_set = JoinSet::new();
             for output in to_upload {
-                let mut writer = if output.metadata.shuffle_partition.is_some() {
-                    shuffle_writer
+                let op = if output.metadata.shuffle_partition.is_some() {
+                    shuffle_op
                         .as_ref()
-                        .expect("shuffle writer initialized")
+                        .expect("shuffle operator initialized")
                         .clone()
                 } else {
-                    sink_writer
+                    sink_op
                         .as_ref()
-                        .expect("sink writer initialized")
+                        .expect("sink operator initialized")
                         .clone()
                 };
                 let concurrency = concurrency.clone();
@@ -170,7 +172,9 @@ pub(super) async fn upload(
                     );
                     let upload_started = Instant::now();
                     let meta = output.metadata;
-                    writer.upload_data(output.bytes, &meta.path).await?;
+                    op.write_with(opendal_path(&meta.path), output.bytes)
+                        .if_not_exists(true)
+                        .await?;
                     debug!(path = %meta.path, bytes = meta.byte_size, rows = meta.row_count,
                         elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.0,
                         "Analysis artifact uploaded");
@@ -241,11 +245,11 @@ async fn cleanup(storage: &SharedStorage, paths: &[String]) {
     if paths.is_empty() {
         return;
     }
-    let Ok(mut client) = storage.coordinator().await else {
+    let Ok(qfs) = storage.qfs().await else {
         return;
     };
     for path in paths {
-        if let Err(error) = client.delete(path, false).await {
+        if let Err(error) = qfs.delete(opendal_path(path)).await {
             warn!(%path, %error, "Failed to clean up analysis artifact");
         }
     }

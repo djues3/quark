@@ -168,6 +168,28 @@ impl BlockMapCache {
         }
     }
 
+    /// Insert or replace the finalized cached block map for `abs_path`,
+    /// maintaining LRU ordering and bounded capacity.
+    pub fn insert(&self, abs_path: &str, map: Arc<CachedBlockMap>) {
+        let key = strip_trailing_slash(abs_path);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = state.order.iter().position(|k| k == key) {
+            state.order.remove(pos);
+        } else {
+            while state.entries.len() >= self.capacity {
+                if let Some(oldest) = state.order.pop_front() {
+                    state.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        state
+            .entries
+            .insert(key.to_owned(), Arc::new(OnceCell::from(map)));
+        state.order.push_back(key.to_owned());
+    }
+
     /// Remove any cached block map for `abs_path`.
     pub fn invalidate(&self, abs_path: &str) {
         let key = strip_trailing_slash(abs_path);
@@ -195,5 +217,95 @@ impl BlockMapCache {
         state
             .order
             .retain(|k| k != clean && !k.starts_with(&prefix));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_client::ClientIdentity;
+    use uuid::Uuid;
+
+    fn sample_map(size: u64) -> Arc<CachedBlockMap> {
+        Arc::new(CachedBlockMap {
+            response: proto::GetFileBlocksResponse {
+                blocks: vec![proto::BlockLocation {
+                    block_id: Some(proto::BlockId::from_uuid(Uuid::now_v7())),
+                    size,
+                    workers: vec![proto::WorkerInfo {
+                        id: 1,
+                        advertise_addr: "http://[::1]:51001".into(),
+                    }],
+                }],
+            },
+            offsets: BlockOffsetIndex::new([size]),
+        })
+    }
+
+    fn unreachable_client() -> CoordinatorClient {
+        let channel = tonic::transport::Endpoint::from_static("http://[::1]:1").connect_lazy();
+        CoordinatorClient::from_channel(channel, ClientIdentity::new_client(1))
+    }
+
+    #[tokio::test]
+    async fn insert_seeds_replaces_and_enforces_lru_capacity() {
+        let cache = BlockMapCache::new(2);
+        let client = unreachable_client();
+
+        cache.insert("/a.csv/", sample_map(10));
+        cache.insert("/b.csv", sample_map(20));
+
+        // Both entries are served straight from cache without hitting coordinator.
+        let a = cache
+            .get_or_fetch("/a.csv", &client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.file_size(), 10);
+        let b = cache
+            .get_or_fetch("/b.csv", &client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.file_size(), 20);
+
+        // Replacing /a.csv updates its value and promotes it to MRU (making /b.csv oldest).
+        cache.insert("/a.csv", sample_map(15));
+        let a2 = cache
+            .get_or_fetch("/a.csv", &client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a2.file_size(), 15);
+
+        // Inserting /c.csv evicts /b.csv while retaining /a.csv and /c.csv.
+        cache.insert("/c.csv", sample_map(30));
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.entries.len(), 2);
+            assert_eq!(
+                state.order.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["/a.csv", "/c.csv"]
+            );
+        }
+
+        assert_eq!(
+            cache
+                .get_or_fetch("/a.csv", &client)
+                .await
+                .unwrap()
+                .unwrap()
+                .file_size(),
+            15
+        );
+        assert_eq!(
+            cache
+                .get_or_fetch("/c.csv", &client)
+                .await
+                .unwrap()
+                .unwrap()
+                .file_size(),
+            30
+        );
     }
 }

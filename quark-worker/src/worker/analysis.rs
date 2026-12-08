@@ -53,8 +53,11 @@ impl WorkerDaemon for AnalysisDaemon {
     async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let outbound = stream::SharedOutbound::new();
         let (inbound_tx, mut inbound_rx) = mpsc::channel(64);
-        let shared_storage =
-            storage::SharedStorage::new(self.worker_id, self.coordinator_addr.clone());
+        let shared_storage = storage::SharedStorage::new(
+            self.worker_id,
+            self.fs.clone(),
+            self.coordinator_addr.clone(),
+        );
         let io_permits = Arc::new(Semaphore::new(
             self.compute_permits.available_permits().saturating_add(2),
         ));
@@ -89,7 +92,6 @@ impl WorkerDaemon for AnalysisDaemon {
                             tasks.insert(command.task_id.clone(), cancel.clone());
                             tokio::spawn(execution::execute(
                                 self.worker_id,
-                                self.fs.clone(),
                                 shared_storage.clone(),
                                 command,
                                 outbound.clone(),

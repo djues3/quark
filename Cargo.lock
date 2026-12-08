@@ -2434,6 +2434,7 @@ dependencies = [
  "quark-compute",
  "quark-coordinator",
  "quark-core",
+ "quark-opendal",
  "quark-plan",
  "quark-test-support",
  "serde",

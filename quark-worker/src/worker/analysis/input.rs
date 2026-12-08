@@ -1,20 +1,20 @@
 //! Independent scan acquisition. Nominal block bytes remain local; preceding
-//! bytes, CSV headers, and suffix ranges also read directly from local replicas
-//! when present, falling back to remote block reads otherwise.
-use super::storage::{CachedSourceMetadata, SharedStorage};
+//! bytes, CSV headers, suffix ranges, and shuffle artifacts are read through the
+//! layered Quark OpenDAL operator (`LocalBlockLayer`), serving local replicas
+//! directly from `local_fs` and falling back to remote block reads otherwise.
+use super::storage::{SharedStorage, opendal_path};
 use anyhow::{Context, ensure};
 use bytes::{Bytes, BytesMut};
-use opendal::Operator;
 use quark_compute::{
     exec::source::BatchSource,
     input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
     physical::CsvScanProjection,
 };
 use quark_plan::{LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput};
-use std::{future::Future, num::NonZero, ops::Range, time::Instant};
+use std::{num::NonZero, time::Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, info, instrument};
 use uuid::Uuid;
 
 const EXTENSION_SIZE: u64 = 64 * 1024;
@@ -34,143 +34,10 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     }
 }
 
-async fn read_local_block_range(
-    fs: &Operator,
-    block_uuid_str: &str,
-    local_range: Range<u64>,
-) -> anyhow::Result<opendal::Buffer> {
-    let expected = local_range.end - local_range.start;
-    let reader = fs.reader(block_uuid_str).await?;
-    let buffer = reader.read(local_range).await?;
-    ensure!(
-        buffer.len() as u64 == expected,
-        "Local block {block_uuid_str} returned {} bytes, expected {expected}",
-        buffer.len()
-    );
-    Ok(buffer)
-}
-
-pub(super) async fn read_source_range_with_fallback<F, Fut>(
-    fs: &Operator,
-    worker_id: u64,
-    metadata: &CachedSourceMetadata,
-    range: Range<u64>,
-    mut remote_read: F,
-) -> anyhow::Result<Vec<u8>>
-where
-    F: FnMut(Range<u64>) -> Fut,
-    Fut: Future<Output = anyhow::Result<Vec<u8>>>,
-{
-    ensure!(
-        range.start <= range.end,
-        "Invalid source range {}..{}",
-        range.start,
-        range.end
-    );
-    let file_size = metadata.offsets.file_end();
-    ensure!(
-        range.end <= file_size,
-        "Source range {}..{} exceeds file size {file_size}",
-        range.start,
-        range.end
-    );
-    if range.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let expected_len = usize::try_from(range.end - range.start)
-        .context("Source range length exceeds addressable memory")?;
-    let mut out = Vec::with_capacity(expected_len);
-
-    let covered = metadata
-        .offsets
-        .cover(range.clone())
-        .context("Source range is not covered by file blocks")?;
-
-    for (block_index, local_range) in covered {
-        let block = &metadata.response.blocks[block_index];
-        let block_file_range = metadata
-            .offsets
-            .block_range(block_index)
-            .context("Covered block missing from offset index")?;
-        let sub_start = block_file_range.start + local_range.start;
-        let sub_end = block_file_range.start + local_range.end;
-        let expected_slice_len = local_range.end - local_range.start;
-
-        let is_local = block.workers.iter().any(|worker| worker.id == worker_id);
-        if is_local && let Some(block_id) = block.block_id {
-            let block_uuid_str = block_id.to_uuid().to_string();
-            match read_local_block_range(fs, &block_uuid_str, local_range).await {
-                Ok(buffer) => {
-                    debug!(
-                        block_id = %block_uuid_str,
-                        range_start = sub_start,
-                        range_end = sub_end,
-                        "Read source range slice from local block replica"
-                    );
-                    for chunk in buffer {
-                        out.extend_from_slice(chunk.as_ref());
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    warn!(
-                        block_id = %block_uuid_str,
-                        range_start = sub_start,
-                        range_end = sub_end,
-                        %error,
-                        "Local replica range read failed; falling back to remote read"
-                    );
-                }
-            }
-        } else {
-            debug!(
-                block_index,
-                range_start = sub_start,
-                range_end = sub_end,
-                "Source block not held locally; reading range remotely"
-            );
-        }
-
-        let remote_bytes = remote_read(sub_start..sub_end).await?;
-        ensure!(
-            remote_bytes.len() as u64 == expected_slice_len,
-            "Remote range read {sub_start}..{sub_end} returned {} bytes, expected {expected_slice_len}",
-            remote_bytes.len()
-        );
-        out.extend_from_slice(&remote_bytes);
-    }
-
-    Ok(out)
-}
-
-async fn read_source_range(
-    fs: &Operator,
-    storage: &SharedStorage,
-    source_path: &str,
-    metadata: &CachedSourceMetadata,
-    range: Range<u64>,
-) -> anyhow::Result<Vec<u8>> {
-    read_source_range_with_fallback(
-        fs,
-        storage.worker_id(),
-        metadata,
-        range,
-        |sub_range| async move {
-            let mut reader = storage.reader().await?;
-            Ok(reader
-                .read_range_to_bytes_with_blocks(source_path, &metadata.response, sub_range)
-                .await?)
-        },
-    )
-    .await
-}
-
 #[instrument(name = "analysis_scan_input", skip_all, fields(
     block_id = tracing::field::Empty, source_path = tracing::field::Empty,
 ))]
 pub(super) async fn scan(
-    fs: &Operator,
     storage: &SharedStorage,
     task: &PhysicalTaskPlan,
     projection: Option<&CsvScanProjection>,
@@ -189,6 +56,8 @@ pub(super) async fn scan(
     let metadata = storage
         .scan_source_metadata(&task.job_id, &source.source_path, cancel)
         .await?;
+    let qfs = storage.qfs().await?;
+    let source_key = opendal_path(&source.source_path);
     let index = source.partition_index as usize;
     let block = metadata
         .response
@@ -223,10 +92,10 @@ pub(super) async fn scan(
                     }
                     let start = header.len() as u64;
                     let end = start.saturating_add(EXTENSION_SIZE).min(file_size);
-                    header.extend(
-                        read_source_range(fs, storage, &source.source_path, &metadata, start..end)
-                            .await?,
-                    );
+                    let range_buf = qfs.read_with(source_key).range(start..end).await?;
+                    for chunk in range_buf {
+                        header.extend_from_slice(chunk.as_ref());
+                    }
                 }
             })
             .await?
@@ -265,17 +134,13 @@ pub(super) async fn scan(
             .saturating_add(extra_reserve),
     );
     if prefix > 0 {
-        let prefix_bytes = read_source_range(
-            fs,
-            storage,
-            &source.source_path,
-            &metadata,
-            data_start..start,
-        )
-        .await?;
-        buf.extend_from_slice(&prefix_bytes);
+        let prefix_bytes = qfs.read_with(source_key).range(data_start..start).await?;
+        for chunk in prefix_bytes {
+            buf.extend_from_slice(chunk.as_ref());
+        }
     }
-    let local = fs
+    let local = storage
+        .local_fs()
         .read(&block_id.to_string())
         .await
         .context("Failed to read local analysis block")?;
@@ -325,19 +190,14 @@ pub(super) async fn scan(
                     range_end = next_end,
                     "Extending analysis partition to complete a record"
                 );
-                let suffix = read_source_range(
-                    fs,
-                    storage,
-                    &source.source_path,
-                    &metadata,
-                    read_end..next_end,
-                )
-                .await?;
+                let suffix = qfs.read_with(source_key).range(read_end..next_end).await?;
                 buf = partition
                     .into_data()
                     .try_into_mut()
                     .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
-                buf.extend_from_slice(&suffix);
+                for chunk in suffix {
+                    buf.extend_from_slice(chunk.as_ref());
+                }
                 read_end = next_end;
                 extension_reads += 1;
             }
@@ -388,12 +248,12 @@ pub(super) async fn shuffle(
     }
 
     if !remote_indices.is_empty() {
-        let base_reader = storage.reader().await?;
+        let base_qfs = storage.qfs().await?;
         let concurrency = storage.download_permits();
         let mut join_set = JoinSet::new();
         for index in remote_indices {
             let input = &inputs[index];
-            let mut reader = base_reader.clone();
+            let qfs = base_qfs.clone();
             let path = input.path.clone();
             let expected_size = input.size_bytes;
             let concurrency = concurrency.clone();
@@ -404,7 +264,7 @@ pub(super) async fn shuffle(
                     permit = concurrency.acquire_owned() => permit.context("shuffle read semaphore closed")?,
                 };
                 let download_started = Instant::now();
-                let bytes = reader.read_to_bytes(&path).await?;
+                let bytes = qfs.read(opendal_path(&path)).await?.to_bytes();
                 ensure!(
                     bytes.len() as u64 == expected_size,
                     "Shuffle artifact {path} has incorrect size"
@@ -415,7 +275,7 @@ pub(super) async fn shuffle(
                     elapsed_ms = download_started.elapsed().as_secs_f64() * 1000.0,
                     "Analysis shuffle artifact downloaded"
                 );
-                Ok::<_, anyhow::Error>((index, Bytes::from(bytes)))
+                Ok::<_, anyhow::Error>((index, bytes))
             });
         }
 

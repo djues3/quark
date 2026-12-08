@@ -82,15 +82,25 @@ impl QuarkWriter {
             ));
         }
 
-        self.core.ensure_parent_dir_abs(&self.target_path).await?;
-
-        let (write_path, staging_overwrite, created) = match self
+        let initial = match self
             .core
             .client
             .clone()
             .create_file_with_replication(&self.target_path, self.core.replication_factor)
             .await
         {
+            Err(ClientError::Rpc(status)) if status.code() == Code::NotFound => {
+                self.core.ensure_parent_dir_abs(&self.target_path).await?;
+                self.core
+                    .client
+                    .clone()
+                    .create_file_with_replication(&self.target_path, self.core.replication_factor)
+                    .await
+            }
+            other => other,
+        };
+
+        let (write_path, staging_overwrite, created) = match initial {
             Ok(created) => (self.target_path.clone(), false, created),
             Err(ClientError::Rpc(status)) if status.code() == Code::AlreadyExists => {
                 if self.if_not_exists {

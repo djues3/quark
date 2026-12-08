@@ -1,10 +1,10 @@
 //! Shared connections and bounded per-job scan caches used for analysis range reads and artifact uploads.
 use anyhow::{Context, ensure};
 use bytes::Bytes;
-use quark_client::{
-    BlockReader, BlockWriter, BlockWriterConfig, ClientIdentity, CoordinatorClient, WorkerPool,
-};
+use opendal::Operator;
+use quark_client::{ClientIdentity, CoordinatorClient, WorkerPool};
 use quark_core::{block_offset::BlockOffsetIndex, proto};
+use quark_opendal::{BlockMapCache, CachedBlockMap, LocalBlockLayer, QuarkBuilder};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,10 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
 const SCAN_CACHE_CAPACITY: usize = 64;
 const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
 const MAX_CONCURRENT_SHUFFLE_READS: usize = 16;
+
+pub(super) fn opendal_path(abs_path: &str) -> &str {
+    abs_path.trim_start_matches('/')
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedSourceMetadata {
@@ -151,18 +155,23 @@ impl ScanCache {
 #[derive(Clone)]
 pub(super) struct SharedStorage {
     worker_id: u64,
+    local_fs: Operator,
     coordinator_addr: String,
     coordinator: Arc<OnceCell<CoordinatorClient>>,
     worker_pool: WorkerPool,
+    block_cache: BlockMapCache,
+    qfs: Arc<OnceCell<Operator>>,
+    shuffle_qfs: Arc<OnceCell<Operator>>,
     scan_cache: ScanCache,
     upload_permits: Arc<Semaphore>,
     download_permits: Arc<Semaphore>,
 }
 
 impl SharedStorage {
-    pub(super) fn new(worker_id: u64, coordinator_addr: String) -> Self {
+    pub(super) fn new(worker_id: u64, local_fs: Operator, coordinator_addr: String) -> Self {
         Self::with_transfer_limits(
             worker_id,
+            local_fs,
             coordinator_addr,
             MAX_CONCURRENT_ARTIFACT_UPLOADS,
             MAX_CONCURRENT_SHUFFLE_READS,
@@ -171,15 +180,20 @@ impl SharedStorage {
 
     pub(super) fn with_transfer_limits(
         worker_id: u64,
+        local_fs: Operator,
         coordinator_addr: String,
         max_uploads: usize,
         max_downloads: usize,
     ) -> Self {
         Self {
             worker_id,
+            local_fs,
             coordinator_addr,
             coordinator: Arc::new(OnceCell::new()),
             worker_pool: WorkerPool::new(),
+            block_cache: BlockMapCache::default(),
+            qfs: Arc::new(OnceCell::new()),
+            shuffle_qfs: Arc::new(OnceCell::new()),
             scan_cache: ScanCache::new(SCAN_CACHE_CAPACITY),
             upload_permits: Arc::new(Semaphore::new(max_uploads.max(1))),
             download_permits: Arc::new(Semaphore::new(max_downloads.max(1))),
@@ -194,8 +208,8 @@ impl SharedStorage {
         Arc::clone(&self.download_permits)
     }
 
-    pub(super) fn worker_id(&self) -> u64 {
-        self.worker_id
+    pub(super) fn local_fs(&self) -> &Operator {
+        &self.local_fs
     }
 
     pub(super) async fn scan_source_metadata(
@@ -225,6 +239,13 @@ impl SharedStorage {
                 let offsets =
                     BlockOffsetIndex::try_new(response.blocks.iter().map(|block| block.size))
                         .context("File size overflow")?;
+                self.block_cache.insert(
+                    source_path,
+                    Arc::new(CachedBlockMap {
+                        response: response.clone(),
+                        offsets: offsets.clone(),
+                    }),
+                );
                 Ok(CachedSourceMetadata { response, offsets })
             })
             .await
@@ -270,47 +291,51 @@ impl SharedStorage {
         Ok(client.clone())
     }
 
-    pub(super) async fn reader(&self) -> anyhow::Result<BlockReader> {
-        Ok(BlockReader::from_coordinator_and_pool(
-            self.coordinator().await?,
-            self.worker_pool.clone(),
-        ))
+    async fn build_qfs(&self, replication_factor: Option<u32>) -> anyhow::Result<Operator> {
+        let coordinator = self.coordinator().await?;
+        let mut builder = QuarkBuilder::default()
+            .coordinator_client(coordinator.clone())
+            .worker_pool(self.worker_pool.clone())
+            .block_cache(self.block_cache.clone())
+            .root("/");
+        if let Some(rf) = replication_factor {
+            builder = builder.replication_factor(rf);
+        }
+        let op = Operator::new(builder)?.layer(
+            LocalBlockLayer::new(self.local_fs.clone(), coordinator, self.worker_id)
+                .with_block_cache(self.block_cache.clone()),
+        );
+        Ok(op)
     }
 
-    pub(super) async fn writer(&self) -> anyhow::Result<BlockWriter> {
-        Ok(BlockWriter::from_coordinator_and_pool(
-            self.coordinator().await?,
-            BlockWriterConfig::default().with_coordinator(self.coordinator_addr.clone()),
-            self.worker_pool.clone(),
-        )?)
+    pub(super) async fn qfs(&self) -> anyhow::Result<Operator> {
+        let op = self.qfs.get_or_try_init(|| self.build_qfs(None)).await?;
+        Ok(op.clone())
     }
 
-    pub(super) async fn shuffle_writer(&self) -> anyhow::Result<BlockWriter> {
-        Ok(BlockWriter::from_coordinator_and_pool(
-            self.coordinator().await?,
-            BlockWriterConfig::default()
-                .with_coordinator(self.coordinator_addr.clone())
-                .with_replication_factor(1),
-            self.worker_pool.clone(),
-        )?)
+    pub(super) async fn shuffle_qfs(&self) -> anyhow::Result<Operator> {
+        let op = self
+            .shuffle_qfs
+            .get_or_try_init(|| self.build_qfs(Some(1)))
+            .await?;
+        Ok(op.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::analysis::input::{read_source_range_with_fallback, scan};
+    use crate::worker::analysis::input::{scan, shuffle};
     use opendal::{Operator, services::Memory};
     use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
-    use quark_coordinator::service::CoordinatorService;
+    use quark_coordinator::{WorkerId, service::CoordinatorService};
     use quark_plan::{
         CsvOptions, DataType, Field, LogicalPlan, OutputFormat, PhysicalTaskKind, PhysicalTaskPlan,
-        Schema, Sink, SourcePartition,
+        Schema, ShuffleInput, Sink, SourcePartition,
     };
     use quark_test_support::{
         init_tracing, spawn_coordinator, spawn_worker_with_heartbeat, test_coordinator_config,
     };
-    use std::ops::Range;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio::sync::{Barrier, Notify};
@@ -576,117 +601,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_range_read_single_and_cross_block_avoids_remote_fallback() {
-        let fs = Operator::new(Memory::default()).unwrap();
-        let b0 = b"header,v\n";
-        let b1 = b"a,1\nb,2\n";
-        let metadata = sample_metadata(&[b0.len() as u64, b1.len() as u64], &[&[7, 8], &[8, 7]]);
-        let id0 = metadata.response.blocks[0]
-            .block_id
-            .unwrap()
-            .to_uuid()
-            .to_string();
-        let id1 = metadata.response.blocks[1]
-            .block_id
-            .unwrap()
-            .to_uuid()
-            .to_string();
-        fs.write(&id0, b0.as_slice()).await.unwrap();
-        fs.write(&id1, b1.as_slice()).await.unwrap();
-
-        let remote_calls = Arc::new(AtomicUsize::new(0));
-        let full: Vec<u8> = [b0.as_slice(), b1.as_slice()].concat();
-
-        for range in [0..9, 8..9, 6..13, 0..full.len() as u64, 5..5] {
-            let remote_calls_inner = remote_calls.clone();
-            let got = read_source_range_with_fallback(&fs, 7, &metadata, range.clone(), |sub| {
-                let remote_calls_inner = remote_calls_inner.clone();
-                async move {
-                    remote_calls_inner.fetch_add(1, Ordering::SeqCst);
-                    anyhow::bail!("unexpected remote read for {sub:?}");
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(got, full[range.start as usize..range.end as usize]);
-        }
-        assert_eq!(remote_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn mixed_local_and_remote_range_read_fetches_only_remote_slices() {
-        let fs = Operator::new(Memory::default()).unwrap();
-        let b0 = b"AAAA";
-        let b1 = b"BBBBBB";
-        let b2 = b"CCCCC";
-        let metadata = sample_metadata(
-            &[b0.len() as u64, b1.len() as u64, b2.len() as u64],
-            &[&[7], &[99], &[7]],
-        );
-        let id0 = metadata.response.blocks[0]
-            .block_id
-            .unwrap()
-            .to_uuid()
-            .to_string();
-        let id2 = metadata.response.blocks[2]
-            .block_id
-            .unwrap()
-            .to_uuid()
-            .to_string();
-        fs.write(&id0, b0.as_slice()).await.unwrap();
-        fs.write(&id2, b2.as_slice()).await.unwrap();
-
-        let full: Vec<u8> = [b0.as_slice(), b1.as_slice(), b2.as_slice()].concat();
-        let remote_ranges = Arc::new(Mutex::new(Vec::<Range<u64>>::new()));
-
-        let got = read_source_range_with_fallback(&fs, 7, &metadata, 2..13, |sub| {
-            let remote_ranges = remote_ranges.clone();
-            let slice = full[sub.start as usize..sub.end as usize].to_vec();
-            async move {
-                remote_ranges.lock().unwrap().push(sub);
-                Ok(slice)
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(got, &full[2..13]);
-        assert_eq!(*remote_ranges.lock().unwrap(), vec![4..10]);
-    }
-
-    #[tokio::test]
-    async fn missing_or_truncated_local_replica_falls_back_to_remote() {
-        let fs = Operator::new(Memory::default()).unwrap();
-        let b0 = b"hello ";
-        let b1 = b"world!";
-        let metadata = sample_metadata(&[b0.len() as u64, b1.len() as u64], &[&[7, 8], &[7, 8]]);
-        // Block 0 is missing locally; Block 1 is truncated locally to 2 bytes.
-        let id1 = metadata.response.blocks[1]
-            .block_id
-            .unwrap()
-            .to_uuid()
-            .to_string();
-        fs.write(&id1, b"wo".as_slice()).await.unwrap();
-
-        let full: Vec<u8> = [b0.as_slice(), b1.as_slice()].concat();
-        let remote_ranges = Arc::new(Mutex::new(Vec::<Range<u64>>::new()));
-
-        let got = read_source_range_with_fallback(&fs, 7, &metadata, 1..11, |sub| {
-            let remote_ranges = remote_ranges.clone();
-            let slice = full[sub.start as usize..sub.end as usize].to_vec();
-            async move {
-                remote_ranges.lock().unwrap().push(sub);
-                Ok(slice)
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(got, &full[1..11]);
-        assert_eq!(*remote_ranges.lock().unwrap(), vec![1..6, 6..11]);
-    }
-
-    #[tokio::test]
     async fn concurrent_scans_coalesce_metadata_and_fallback_when_local_boundary_missing() {
         init_tracing();
         let temp = tempfile::TempDir::new().unwrap();
@@ -783,13 +697,12 @@ mod tests {
             },
         };
 
-        let shared = SharedStorage::new(worker0.id, counting_uri.clone());
+        let shared = SharedStorage::new(worker0.id, worker0.operator.clone(), counting_uri.clone());
         let cancel = CancellationToken::new();
         let barrier = Arc::new(Barrier::new(blocks.len()));
         let mut join_set = JoinSet::new();
 
         for (index, block) in blocks.iter().enumerate() {
-            let fs = worker0.operator.clone();
             let shared = shared.clone();
             let cancel = cancel.clone();
             let barrier = barrier.clone();
@@ -816,7 +729,7 @@ mod tests {
                     },
                 };
                 barrier.wait().await;
-                let source = scan(&fs, &shared, &task, None, &cancel).await?;
+                let source = scan(&shared, &task, None, &cancel).await?;
                 let mut rows = 0usize;
                 for batch in source.open()? {
                     rows += batch?.num_rows();
@@ -855,9 +768,7 @@ mod tests {
                 },
             },
         };
-        let source = scan(&worker0.operator, &shared, &task, None, &cancel)
-            .await
-            .unwrap();
+        let source = scan(&shared, &task, None, &cancel).await.unwrap();
         let mut fallback_rows = 0usize;
         for batch in source.open().unwrap() {
             fallback_rows += batch.unwrap().num_rows();
@@ -871,7 +782,9 @@ mod tests {
 
     #[tokio::test]
     async fn shared_storage_shares_transfer_semaphores_across_clones() {
-        let storage_a = SharedStorage::with_transfer_limits(1, "http://[::1]:50000".into(), 2, 3);
+        let local_fs = Operator::new(Memory::default()).unwrap();
+        let storage_a =
+            SharedStorage::with_transfer_limits(1, local_fs, "http://[::1]:50000".into(), 2, 3);
         let storage_b = storage_a.clone();
 
         let u1 = storage_a.upload_permits().try_acquire_owned().unwrap();
@@ -909,6 +822,7 @@ mod tests {
         // both single-artifact and multi-artifact upload tasks across clones.
         let shared = SharedStorage::with_transfer_limits(
             cluster.nodes[0].id,
+            cluster.nodes[0].operator.clone(),
             cluster.coordinator_uri.clone(),
             1,
             4,
@@ -957,5 +871,80 @@ mod tests {
         assert!(client.stat("/shuffle/single.arrow").await.is_ok());
         assert!(client.stat("/shuffle/multi-0.arrow").await.is_ok());
         assert!(client.stat("/shuffle/multi-1.arrow").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shuffle_input_reads_local_replica_through_local_block_layer() {
+        init_tracing();
+        let temp = tempfile::TempDir::new().unwrap();
+        let coordinator = spawn_coordinator(test_coordinator_config(temp.path(), 1))
+            .await
+            .unwrap();
+        let worker = spawn_worker_with_heartbeat(
+            &coordinator,
+            &temp.path().join("worker-0"),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let shared =
+            SharedStorage::new(worker.id, worker.operator.clone(), coordinator.uri.clone());
+        let payload = Bytes::from(vec![b's'; 70 * 1024]);
+        let path = "/_quark/analysis/job-local-shuffle/shuffle/stage-0/part-0.arrow";
+        shared
+            .shuffle_qfs()
+            .await
+            .unwrap()
+            .write_with(opendal_path(path), payload.clone())
+            .if_not_exists(true)
+            .await
+            .unwrap();
+
+        let mut client = quark_client::CoordinatorClient::connect(
+            coordinator.uri.clone(),
+            ClientIdentity::new_client(88),
+        )
+        .await
+        .unwrap();
+        loop {
+            let resp = client.get_file_blocks(path).await.unwrap();
+            if !resp.blocks.is_empty()
+                && resp
+                    .blocks
+                    .iter()
+                    .all(|b| b.size > 0 && b.workers.iter().any(|w| w.id == worker.id))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Poison the worker's advertised gRPC endpoint so any remote DownloadBlock RPC fails.
+        {
+            let mut info = coordinator
+                .state
+                .cluster
+                .workers
+                .get_mut(&WorkerId(worker.id))
+                .unwrap();
+            info.advertise_addr = "[::1]:1".into();
+        }
+
+        let cancel = CancellationToken::new();
+        let inputs = vec![ShuffleInput {
+            stage_id: 0,
+            partition_index: 0,
+            path: path.into(),
+            size_bytes: payload.len() as u64,
+            format: quark_plan::BATCH_SHUFFLE_FORMAT.into(),
+            row_count: 1,
+            inline_data: None,
+        }];
+        let fetched = shuffle(&shared, &inputs, &cancel).await.unwrap();
+        assert_eq!(fetched, vec![payload]);
+
+        coordinator.server.abort();
     }
 }

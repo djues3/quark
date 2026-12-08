@@ -15,6 +15,7 @@ bytes = { workspace = true }
 quark-client = { workspace = true }
 quark-compute = { workspace = true }
 quark-core = { workspace = true }
+quark-opendal = { workspace = true }
 quark-plan = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -1,7 +1,6 @@
 //! Task lifecycle; only CPU work holds a compute permit.
 use super::{artifacts, input, reporting, storage::SharedStorage, stream::SharedOutbound};
 use anyhow::{Context, ensure};
-use opendal::Operator;
 use quark_compute::task::{
     run_final, run_final_aggregate_limit, run_merge_limit, run_partial, run_partial_limit, run_scan,
 };
@@ -18,7 +17,6 @@ const BATCH_SIZE: usize = 8192;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     worker: u64,
-    fs: Operator,
     storage: SharedStorage,
     command: proto::ExecuteTaskCommand,
     outbound: SharedOutbound,
@@ -30,7 +28,8 @@ pub(super) async fn execute(
     async move {
         let started = Instant::now();
         reporting::started(&outbound, &command.task_id);
-        let result = execute_inner(&fs, &storage, &command, &permits, &io_permits, &cancel).await;
+        let result: Result<artifacts::UploadedArtifacts, anyhow::Error> =
+            execute_inner(&storage, &command, &permits, &io_permits, &cancel).await;
         match result {
             Ok(output) if !cancel.is_cancelled() => {
                 info!(
@@ -82,7 +81,6 @@ fn task_span(worker: u64, command: &proto::ExecuteTaskCommand) -> Span {
 }
 
 async fn execute_inner(
-    fs: &Operator,
     storage: &SharedStorage,
     command: &proto::ExecuteTaskCommand,
     permits: &Arc<Semaphore>,
@@ -144,7 +142,7 @@ async fn execute_inner(
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
                 permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
             };
-            let source = input::scan(fs, storage, &plan, projection.as_ref(), cancel).await?;
+            let source = input::scan(storage, &plan, projection.as_ref(), cancel).await?;
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::ScanWrite { .. } => {
@@ -455,11 +453,13 @@ mod tests {
                 partition_path: "/unused".into(),
                 trace_context: Default::default(),
             };
-            let shared_storage =
-                SharedStorage::new(cluster.nodes[0].id, cluster.coordinator_uri.clone());
+            let shared_storage = SharedStorage::new(
+                cluster.nodes[0].id,
+                cluster.nodes[0].operator.clone(),
+                cluster.coordinator_uri.clone(),
+            );
             assert!(
                 execute_inner(
-                    &cluster.nodes[0].operator,
                     &shared_storage,
                     &command,
                     &Arc::new(Semaphore::new(1)),

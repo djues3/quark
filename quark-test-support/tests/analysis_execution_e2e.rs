@@ -845,11 +845,12 @@ async fn compute_and_upload_errors_report_failure_not_success() {
         proto::AnalysisJobStatus::Failed as i32,
         "{state:?}"
     );
+    // Saving beneath an existing regular file must fail during artifact upload.
     let upload = ctx
         .text_file("/events/errors")
         .lines()
         .unwrap()
-        .save("/missing-parent/results", OutputFormat::JsonLines)
+        .save("/events/errors/results", OutputFormat::JsonLines)
         .await
         .unwrap();
     let state = wait_for_terminal_job(&cluster, &upload.job_id)

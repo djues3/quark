@@ -55,6 +55,7 @@ quark-client = { version = "0.1.0", path = "quark-client" }
 quark-compute = { version = "0.1.0", path = "quark-compute" }
 quark-coordinator = { version = "0.1.0", path = "quark-coordinator" }
 quark-core = { version = "0.1.0", path = "quark-core" }
+quark-opendal = { version = "0.1.0", path = "quark-opendal" }
 quark-plan = { version = "0.1.0", path = "quark-plan" }
 quark-worker = { version = "0.1.0", path = "quark-worker" }
 quark-test-support = { version = "0.1.0", path = "quark-test-support" }
