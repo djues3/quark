@@ -12,6 +12,7 @@ use quark_core::proto;
 use tonic::Code;
 
 use crate::QuarkError;
+use crate::block_cache::BlockMapCache;
 use crate::config::QuarkConfig;
 use crate::error::Result;
 
@@ -22,6 +23,7 @@ pub struct QuarkCore {
     pub capability: Capability,
     pub client: CoordinatorClient,
     pub worker_pool: WorkerPool,
+    pub block_cache: BlockMapCache,
     pub block_size: usize,
     pub chunk_size: usize,
     pub replication_factor: Option<u32>,
@@ -31,6 +33,17 @@ pub struct QuarkCore {
 
 impl QuarkCore {
     pub fn new(info: ServiceInfo, capability: Capability, config: &QuarkConfig) -> Result<Self> {
+        Self::new_with_runtime(info, capability, config, None, None, None)
+    }
+
+    pub fn new_with_runtime(
+        info: ServiceInfo,
+        capability: Capability,
+        config: &QuarkConfig,
+        client: Option<CoordinatorClient>,
+        worker_pool: Option<WorkerPool>,
+        block_cache: Option<BlockMapCache>,
+    ) -> Result<Self> {
         let defaults = BlockWriterConfig::default();
         let block_size = config.block_size.unwrap_or(defaults.block_size);
         let chunk_size = config.chunk_size.unwrap_or(defaults.chunk_size);
@@ -43,18 +56,24 @@ impl QuarkCore {
             )));
         }
 
-        let endpoint = tonic::transport::Endpoint::new(config.coordinator_url.clone())?;
-        let client = CoordinatorClient::from_channel(
-            endpoint.connect_lazy(),
-            ClientIdentity::new_random_client(),
-        );
+        let client = match client {
+            Some(client) => client,
+            None => {
+                let endpoint = tonic::transport::Endpoint::new(config.coordinator_url.clone())?;
+                CoordinatorClient::from_channel(
+                    endpoint.connect_lazy(),
+                    ClientIdentity::new_random_client(),
+                )
+            }
+        };
 
         Ok(Self {
             root: normalize_root(&config.root),
             info,
             capability,
             client,
-            worker_pool: WorkerPool::new(),
+            worker_pool: worker_pool.unwrap_or_default(),
+            block_cache: block_cache.unwrap_or_default(),
             block_size,
             chunk_size,
             replication_factor,
@@ -77,10 +96,17 @@ impl QuarkCore {
         let mut block_reader =
             BlockReader::from_coordinator_and_pool(self.client.clone(), self.worker_pool.clone());
         let mut buf = Vec::new();
-        block_reader
-            .download_file_range(path, offset..end, &mut buf)
-            .await
-            .map_err(QuarkError::from)?;
+        if let Some(cached) = self.block_cache.get_or_fetch(path, &self.client).await? {
+            block_reader
+                .download_file_range_with_blocks(path, &cached.response, offset..end, &mut buf)
+                .await
+                .map_err(QuarkError::from)?;
+        } else {
+            block_reader
+                .download_file_range(path, offset..end, &mut buf)
+                .await
+                .map_err(QuarkError::from)?;
+        }
         Ok(buf)
     }
 
@@ -185,7 +211,7 @@ impl QuarkCore {
     /// OpenDAL semantics), while a non-empty directory returns an error.
     pub async fn delete_abs(&self, abs_path: &str, recursive: bool) -> opendal_core::Result<()> {
         let clean = strip_trailing_slash(abs_path);
-        match self.client.clone().delete(clean, recursive).await {
+        let result = match self.client.clone().delete(clean, recursive).await {
             Ok(()) => Ok(()),
             Err(ClientError::Rpc(status)) if status.code() == Code::NotFound => Ok(()),
             Err(ClientError::Rpc(status))
@@ -208,7 +234,15 @@ impl QuarkCore {
                 }
             }
             Err(err) => Err(QuarkError::from(err).into()),
+        };
+        if result.is_ok() {
+            if recursive {
+                self.block_cache.invalidate_prefix(clean);
+            } else {
+                self.block_cache.invalidate(clean);
+            }
         }
+        result
     }
 
     /// Rename `from_abs` to `to_abs`.
@@ -282,7 +316,11 @@ impl QuarkCore {
         }
 
         match self.client.clone().rename(from, to).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.block_cache.invalidate_prefix(from);
+                self.block_cache.invalidate_prefix(to);
+                Ok(())
+            }
             Err(ClientError::Rpc(status))
                 if if_not_exists && status.code() == Code::AlreadyExists =>
             {

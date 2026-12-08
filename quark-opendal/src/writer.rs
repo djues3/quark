@@ -249,6 +249,8 @@ impl QuarkWriter {
             return Err(err);
         }
 
+        self.core.block_cache.invalidate(&self.target_path);
+
         Ok(MetadataBuilder::file(open.total_bytes).build())
     }
 }

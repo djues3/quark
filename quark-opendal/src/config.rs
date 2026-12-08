@@ -14,6 +14,9 @@ impl opendal_core::Configurator for QuarkConfig {
     type Builder = QuarkBuilder;
 
     fn into_builder(self) -> Self::Builder {
-        QuarkBuilder { config: self }
+        QuarkBuilder {
+            config: self,
+            ..Default::default()
+        }
     }
 }

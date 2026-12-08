@@ -67,7 +67,10 @@ impl oio::StreamRead for QuarkReader {
     }
 }
 
-fn resolve_range(range: BytesRange, content_length: u64) -> opendal_core::Result<(u64, u64)> {
+pub(crate) fn resolve_range(
+    range: BytesRange,
+    content_length: u64,
+) -> opendal_core::Result<(u64, u64)> {
     let (offset, end) = match range {
         BytesRange::Range { offset, size: None } => (offset.min(content_length), content_length),
         BytesRange::Range {

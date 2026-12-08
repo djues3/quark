@@ -10,20 +10,24 @@
 //! - Rename (overwrite and `if_not_exists`)
 
 mod backend;
+mod block_cache;
 mod config;
 mod core;
 mod deleter;
 mod error;
 mod lister;
+mod local_layer;
 mod reader;
 mod writer;
 
 pub use backend::{QuarkBackend, QuarkBuilder};
+pub use block_cache::{BlockMapCache, CachedBlockMap};
 pub use config::QuarkConfig;
 pub use core::QuarkCore;
 pub use deleter::QuarkDeleter;
 pub use error::QuarkError;
 pub use lister::QuarkLister;
+pub use local_layer::LocalBlockLayer;
 pub use reader::QuarkReader;
 pub use writer::QuarkWriter;
 

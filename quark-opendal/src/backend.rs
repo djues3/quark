@@ -3,19 +3,23 @@ use std::sync::Arc;
 use opendal_core::{
     Capability, Error, ErrorKind,
     raw::{
-        RpCreateDir, RpRename, ServiceInfo,
+        RpCreateDir, RpRename, ServiceInfo, normalize_root,
         oio::{self, FlatLister, OneShotDeleter, StreamReader},
     },
 };
+use quark_client::{CoordinatorClient, WorkerPool};
 
 use crate::{
-    QUARK_SCHEME, QuarkDeleter, QuarkLister, QuarkReader, QuarkWriter, config::QuarkConfig,
-    core::QuarkCore, lister::inode_to_metadata,
+    BlockMapCache, QUARK_SCHEME, QuarkDeleter, QuarkLister, QuarkReader, QuarkWriter,
+    config::QuarkConfig, core::QuarkCore, lister::inode_to_metadata,
 };
 
 #[derive(Debug, Default)]
 pub struct QuarkBuilder {
     pub(super) config: QuarkConfig,
+    pub(super) coordinator_client: Option<CoordinatorClient>,
+    pub(super) worker_pool: Option<WorkerPool>,
+    pub(super) block_cache: Option<BlockMapCache>,
 }
 
 impl QuarkBuilder {
@@ -43,15 +47,31 @@ impl QuarkBuilder {
         self.config.replication_factor = Some(replication_factor);
         self
     }
+
+    pub fn coordinator_client(mut self, client: CoordinatorClient) -> Self {
+        self.coordinator_client = Some(client);
+        self
+    }
+
+    pub fn worker_pool(mut self, worker_pool: WorkerPool) -> Self {
+        self.worker_pool = Some(worker_pool);
+        self
+    }
+
+    pub fn block_cache(mut self, block_cache: BlockMapCache) -> Self {
+        self.block_cache = Some(block_cache);
+        self
+    }
 }
 
 impl opendal_core::Builder for QuarkBuilder {
     type Config = QuarkConfig;
 
     fn build(self) -> opendal_core::Result<impl opendal_core::raw::Service> {
+        let root = normalize_root(&self.config.root);
         Ok(QuarkBackend {
-            core: Arc::new(QuarkCore::new(
-                ServiceInfo::new(QUARK_SCHEME, "", ""),
+            core: Arc::new(QuarkCore::new_with_runtime(
+                ServiceInfo::new(QUARK_SCHEME, &root, ""),
                 Capability {
                     stat: true,
                     read: true,
@@ -70,6 +90,9 @@ impl opendal_core::Builder for QuarkBuilder {
                     ..Default::default()
                 },
                 &self.config,
+                self.coordinator_client,
+                self.worker_pool,
+                self.block_cache,
             )?),
         })
     }
