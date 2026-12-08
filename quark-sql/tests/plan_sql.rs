@@ -6,7 +6,9 @@ use arrow::datatypes::{
 use quark_plan::{
     AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, LogicalPlan, Schema, UnaryOp,
 };
-use quark_sql::{Catalog, SqlError, normalize_remote_path, plan_sql, quark_schema_from_arrow};
+use quark_sql::{
+    Catalog, SqlError, normalize_remote_path, plan_sql, plan_sql_all, quark_schema_from_arrow,
+};
 
 fn hits_schema() -> Schema {
     Schema::new([
@@ -386,4 +388,41 @@ fn having_and_simple_case_lower_cleanly() {
             right: Box::new(Expr::Literal(Literal::Int64(5))),
         }
     );
+}
+
+#[test]
+fn plan_sql_all_handles_semicolon_separated_queries() {
+    let catalog = hits_catalog();
+    let script = r#"
+        -- First query
+        SELECT COUNT(*) FROM hits;
+        SELECT COUNT(*) AS non_zero FROM hits WHERE "AdvEngineID" <> 0;
+        SELECT MIN("EventDate") AS min_d, MAX("EventDate") AS max_d FROM hits;
+    "#;
+    let plans = plan_sql_all(&catalog, script).unwrap();
+    assert_eq!(plans.len(), 3);
+    assert_eq!(plans[0].schema.fields()[0].name, "count");
+    assert_eq!(plans[1].schema.fields()[0].name, "non_zero");
+    assert_eq!(plans[2].schema.fields().len(), 2);
+
+    // Single-query plan_sql rejects multi-statement input cleanly.
+    assert!(matches!(
+        plan_sql(&catalog, script),
+        Err(SqlError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn repo_root_queries_sql_plans_all_34_queries() {
+    let catalog = hits_catalog();
+    let script = include_str!("../../queries.sql");
+    let plans = plan_sql_all(&catalog, script).expect("queries.sql must plan cleanly");
+    assert_eq!(plans.len(), 34);
+    for (idx, planned) in plans.iter().enumerate() {
+        assert!(
+            !planned.schema.fields().is_empty(),
+            "query #{} produced empty schema",
+            idx + 1
+        );
+    }
 }

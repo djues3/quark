@@ -209,7 +209,21 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0]["n"], serde_json::json!(4));
 
-    // 7. Temporary /_quark/sql output directories were cleaned up.
+    // 7. Multi-statement execute_all() with semicolon-separated SQL queries
+    let multi = session
+        .execute_all(
+            r#"
+            SELECT COUNT(*) FROM hits;
+            SELECT COUNT(*) AS google_rows FROM hits WHERE "URL" LIKE '%google%';
+            "#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].rows[0]["count"], serde_json::json!(8));
+    assert_eq!(multi[1].rows[0]["google_rows"], serde_json::json!(4));
+
+    // 8. Temporary /_quark/sql output directories were cleaned up.
     let leftover = client.list_directory("/_quark/sql").await.unwrap();
     assert!(
         leftover.is_empty(),

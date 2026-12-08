@@ -86,6 +86,7 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 turmoil = "0.7.2"
+unicode-width = "0.2"
 uuid = { version = "1.26.1", features = ["v7", "v4", "serde"] }
 
 [profile.release]

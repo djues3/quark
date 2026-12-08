@@ -2374,6 +2374,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "uuid",
 ]
 

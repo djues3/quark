@@ -701,7 +701,7 @@ pub(crate) fn extract_string_literal(expr: &SqlExpr) -> Result<String> {
     }
 }
 
-fn map_sql_data_type(data_type: &SqlDataType) -> Result<DataType> {
+pub(crate) fn map_sql_data_type(data_type: &SqlDataType) -> Result<DataType> {
     match data_type {
         SqlDataType::BigInt(_)
         | SqlDataType::Int(_)
@@ -752,7 +752,7 @@ fn map_datetime_field(field: &DateTimeField) -> Result<DatePartUnit> {
     }
 }
 
-fn parse_date_part_unit(unit: &str) -> Result<DatePartUnit> {
+pub(crate) fn parse_date_part_unit(unit: &str) -> Result<DatePartUnit> {
     match unit.to_ascii_lowercase().as_str() {
         "year" | "years" => Ok(DatePartUnit::Year),
         "month" | "months" => Ok(DatePartUnit::Month),

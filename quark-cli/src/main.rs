@@ -41,14 +41,26 @@ enum Command {
     /// Print a remote file to stdout
     Cat { remote: String },
 
-    /// Run a SQL query against Parquet or registered tables
+    /// Run one or more semicolon-separated SQL queries against Parquet or registered tables
     Sql {
         /// Register table mappings as NAME=REMOTE_PATH (repeatable)
         #[arg(short = 't', long = "table", value_name = "NAME=PATH")]
         tables: Vec<String>,
 
-        /// SQL query to execute
-        query: String,
+        /// Read SQL queries from a file instead of a positional argument
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+
+        /// Output format (default: table on a terminal, jsonl when piped or redirected)
+        #[arg(long, value_enum)]
+        format: Option<sql::Format>,
+
+        /// Include the job ID in each query summary
+        #[arg(short, long)]
+        verbose: bool,
+
+        /// SQL query (or semicolon-separated queries) to execute
+        query: Option<String>,
     },
 
     /// Generate shell completions
@@ -58,6 +70,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
@@ -68,7 +81,13 @@ async fn main() -> anyhow::Result<()> {
         Command::Get { local, remote } => upload::get(&config, local, remote).await,
         Command::Put { local, remote } => upload::put(&config, local, remote).await,
         Command::Cat { remote } => upload::cat(&config, remote).await,
-        Command::Sql { tables, query } => sql::run(&config, tables, query).await,
+        Command::Sql {
+            tables,
+            file,
+            query,
+            format,
+            verbose,
+        } => sql::run(&config, tables, file, query, format, verbose).await,
         Command::Completions { shell } => {
             let mut cmd = CliArgs::command();
             let bin_name = cmd.get_name().to_string();

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::catalog::{Catalog, TableSource, normalize_remote_path};
 use crate::error::{Result, SqlError};
 use crate::parquet_schema::infer_parquet_schema;
-use crate::planner::{extract_table_names, plan_sql};
+use crate::planner::{extract_table_names, plan_sql, plan_sql_all};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -103,13 +103,47 @@ impl SqlSession {
         Ok(self.ctx.from_logical_plan(planned.plan, planned.schema))
     }
 
-    /// Executes a SQL query on the Quark cluster, reads back the JSONLines result
-    /// rows, and cleans up the temporary output directory.
+    /// Plans one or more semicolon-separated SQL queries against the registered catalog.
+    pub fn plan_all(&self, sql: &str) -> Result<Vec<Dataset>> {
+        let planned = plan_sql_all(&self.catalog, sql)?;
+        Ok(planned
+            .into_iter()
+            .map(|q| self.ctx.from_logical_plan(q.plan, q.schema))
+            .collect())
+    }
+
+    /// Plans one or more semicolon-separated SQL queries against the registered catalog,
+    /// auto-registering any unregistered inline `.parquet` paths first.
+    pub async fn prepare_all(&mut self, sql: &str) -> Result<Vec<Dataset>> {
+        self.auto_register_inline_parquet(sql).await?;
+        self.plan_all(sql)
+    }
+
+    /// Executes a single SQL query on the Quark cluster, reads back the JSONLines
+    /// result rows, and cleans up the temporary output directory.
     ///
     /// If the query directly references an unregistered `.parquet` path (e.g.
     /// `SELECT COUNT(*) FROM '/hits/hits.parquet'`), the path is auto-registered
     /// by reading its Parquet footer first.
     pub async fn execute(&mut self, sql: &str) -> Result<SqlQueryResult> {
+        self.auto_register_inline_parquet(sql).await?;
+        let dataset = self.plan(sql)?;
+        self.execute_dataset(dataset).await
+    }
+
+    /// Executes one or more semicolon-separated SQL queries sequentially on the
+    /// Quark cluster. All queries are parsed and validated up front before the
+    /// first job is submitted.
+    pub async fn execute_all(&mut self, sql: &str) -> Result<Vec<SqlQueryResult>> {
+        let datasets = self.prepare_all(sql).await?;
+        let mut results = Vec::with_capacity(datasets.len());
+        for dataset in datasets {
+            results.push(self.execute_dataset(dataset).await?);
+        }
+        Ok(results)
+    }
+
+    async fn auto_register_inline_parquet(&mut self, sql: &str) -> Result<()> {
         for table_name in extract_table_names(sql)? {
             if !self.catalog.contains(&table_name) {
                 let normalized = normalize_remote_path(&table_name);
@@ -121,8 +155,12 @@ impl SqlSession {
                 }
             }
         }
+        Ok(())
+    }
 
-        let dataset = self.plan(sql)?;
+    /// Executes a previously planned [`Dataset`], reads back its JSONLines rows,
+    /// and cleans up the temporary output directory.
+    pub async fn execute_dataset(&self, dataset: Dataset) -> Result<SqlQueryResult> {
         let schema = dataset.schema().clone();
         let out_dir = format!("/_quark/sql/{}", Uuid::now_v7());
         ensure_dir_tree(&mut self.ctx.coordinator().clone(), &out_dir).await?;

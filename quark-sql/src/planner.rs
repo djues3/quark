@@ -27,37 +27,55 @@ pub struct PlannedQuery {
 
 /// Parses a single SQL `SELECT` query and lowers it into a validated [`PlannedQuery`].
 pub fn plan_sql(catalog: &Catalog, sql_text: &str) -> Result<PlannedQuery> {
-    let query = parse_single_query(sql_text)?;
-    plan_query(catalog, &query)
+    let mut queries = plan_sql_all(catalog, sql_text)?;
+    if queries.len() != 1 {
+        return Err(SqlError::Unsupported(
+            "multiple SQL statements in a single call are not supported; use plan_sql_all() instead".into(),
+        ));
+    }
+    Ok(queries.pop().expect("checked len == 1"))
 }
 
-/// Extracts the referenced table name(s) from a single SQL `SELECT` statement.
+/// Parses one or more semicolon-separated SQL `SELECT` queries and lowers each
+/// into a validated [`PlannedQuery`].
+pub fn plan_sql_all(catalog: &Catalog, sql_text: &str) -> Result<Vec<PlannedQuery>> {
+    let queries = parse_queries(sql_text)?;
+    queries
+        .iter()
+        .map(|query| plan_query(catalog, query))
+        .collect()
+}
+
+/// Extracts the referenced table name(s) across all SQL `SELECT` statements.
 ///
-/// Useful for auto-registering inline Parquet file paths before calling [`plan_sql`].
+/// Useful for auto-registering inline Parquet file paths before calling [`plan_sql`]
+/// or [`plan_sql_all`].
 pub fn extract_table_names(sql_text: &str) -> Result<Vec<String>> {
-    let query = parse_single_query(sql_text)?;
-    let select = extract_select(&query)?;
-    let (table_name, _) = extract_single_from(select)?;
-    Ok(vec![table_name])
+    let queries = parse_queries(sql_text)?;
+    let mut names = Vec::with_capacity(queries.len());
+    for query in &queries {
+        let select = extract_select(query)?;
+        let (table_name, _) = extract_single_from(select)?;
+        names.push(table_name);
+    }
+    Ok(names)
 }
 
-fn parse_single_query(sql_text: &str) -> Result<Box<Query>> {
+fn parse_queries(sql_text: &str) -> Result<Vec<Query>> {
     let dialect = GenericDialect {};
-    let mut statements = Parser::parse_sql(&dialect, sql_text)?;
+    let statements = Parser::parse_sql(&dialect, sql_text)?;
     if statements.is_empty() {
         return Err(SqlError::InvalidQuery("empty SQL statement".into()));
     }
-    if statements.len() > 1 {
-        return Err(SqlError::Unsupported(
-            "multiple SQL statements in a single call are not supported".into(),
-        ));
-    }
-    match statements.pop().expect("checked non-empty") {
-        Statement::Query(query) => Ok(query),
-        other => Err(SqlError::Unsupported(format!(
-            "only SELECT queries are supported, got `{other}`"
-        ))),
-    }
+    statements
+        .into_iter()
+        .map(|stmt| match stmt {
+            Statement::Query(query) => Ok(*query),
+            other => Err(SqlError::Unsupported(format!(
+                "only SELECT queries are supported, got `{other}`"
+            ))),
+        })
+        .collect()
 }
 
 fn extract_select(query: &Query) -> Result<&Select> {
@@ -925,6 +943,63 @@ impl PostAggRewriteCtx<'_> {
                 }
             }
             SqlExpr::Value(_) => lower_scalar_expr(expr, self.input_resolver),
+            SqlExpr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } => Ok(Expr::Cast {
+                expr: Box::new(self.rewrite_expr(inner)?),
+                data_type: crate::expr::map_sql_data_type(data_type)?,
+            }),
+            SqlExpr::Function(func) => {
+                let name = object_name_lowercase(&func.name)?;
+                let sql::FunctionArguments::List(arg_list) = &func.args else {
+                    return Err(SqlError::Unsupported(format!(
+                        "unsupported function arguments in `{func}`"
+                    )));
+                };
+                let args: Vec<&SqlExpr> = arg_list
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        sql::FunctionArg::Unnamed(sql::FunctionArgExpr::Expr(e)) => Ok(e),
+                        other => Err(SqlError::Unsupported(format!(
+                            "unsupported argument `{other}` for {name}"
+                        ))),
+                    })
+                    .collect::<Result<_>>()?;
+                match (name.as_str(), args.as_slice()) {
+                    ("date_trunc", [unit_arg, ts_arg]) => {
+                        let unit = crate::expr::parse_date_part_unit(
+                            &crate::expr::extract_string_literal(unit_arg)?,
+                        )?;
+                        Ok(Expr::ScalarFunction {
+                            func: quark_plan::ScalarFunction::DateTrunc(unit),
+                            args: vec![self.rewrite_expr(ts_arg)?],
+                        })
+                    }
+                    ("date_part", [unit_arg, ts_arg]) => {
+                        let unit = crate::expr::parse_date_part_unit(
+                            &crate::expr::extract_string_literal(unit_arg)?,
+                        )?;
+                        Ok(Expr::ScalarFunction {
+                            func: quark_plan::ScalarFunction::DatePart(unit),
+                            args: vec![self.rewrite_expr(ts_arg)?],
+                        })
+                    }
+                    ("octet_length" | "strlen", [arg]) => Ok(Expr::ScalarFunction {
+                        func: quark_plan::ScalarFunction::OctetLength,
+                        args: vec![self.rewrite_expr(arg)?],
+                    }),
+                    ("to_timestamp" | "to_timestamp_seconds", [arg]) => Ok(Expr::ScalarFunction {
+                        func: quark_plan::ScalarFunction::ToTimestampSeconds,
+                        args: vec![self.rewrite_expr(arg)?],
+                    }),
+                    _ => Err(SqlError::InvalidQuery(format!(
+                        "function `{func}` in HAVING/ORDER BY is not supported"
+                    ))),
+                }
+            }
             other => Err(SqlError::InvalidQuery(format!(
                 "expression `{other}` in HAVING/ORDER BY must reference a GROUP BY key or aggregate"
             ))),
