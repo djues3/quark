@@ -1,27 +1,34 @@
 //! Row-group-scoped Parquet reader backed by sparse byte ranges.
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, LargeBinaryArray,
-    RecordBatch, RecordBatchOptions, RecordBatchReader, StringBuilder, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
+    LargeBinaryArray, RecordBatch, RecordBatchOptions, RecordBatchReader, StringBuilder,
+    new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::DataType as ArrowDataType;
+use arrow_select::filter::prep_null_mask_filter;
 use bytes::{Bytes, BytesMut};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection,
+    RowSelector,
 };
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{ChunkReader, Length};
+use quark_plan::Expr;
 
 use crate::Result;
 use crate::error::ComputeError;
 use crate::exec::source::BatchSource;
 use crate::exec::{BatchIter, RecordBatchIterator};
+use crate::physical::{collect_expr_columns, lower_physical_expr};
+use crate::physical_expr::{PhysicalExpr, PhysicalExpression};
 use crate::schema::{Schema, TIMESTAMP_DATA_TYPE, to_arrow_schema};
 
 /// Maximum byte gap bridged when coalescing projected column-chunk byte ranges.
@@ -290,6 +297,282 @@ pub fn row_group_projected_byte_ranges(
     Ok(coalesce_byte_ranges(ranges, DEFAULT_COALESCE_GAP_BYTES))
 }
 
+/// Subtracts `loaded` byte ranges from `needed` byte ranges, returning sorted,
+/// non-overlapping ranges covering `needed \ loaded`.
+///
+/// Used by two-phase Parquet I/O so payload reads never re-fetch byte ranges
+/// already loaded during filter evaluation and never produce overlapping chunks
+/// for [`SparseChunkReader`].
+#[must_use]
+pub fn subtract_byte_ranges(needed: Vec<Range<u64>>, loaded: &[Range<u64>]) -> Vec<Range<u64>> {
+    let needed = coalesce_byte_ranges(needed, 0);
+    if needed.is_empty() || loaded.is_empty() {
+        return needed;
+    }
+    let loaded = coalesce_byte_ranges(loaded.to_vec(), 0);
+    let mut result = Vec::with_capacity(needed.len());
+    let mut l_idx = 0usize;
+
+    for range in needed {
+        let mut cur = range.start;
+        while l_idx < loaded.len() && loaded[l_idx].end <= cur {
+            l_idx += 1;
+        }
+        let mut j = l_idx;
+        while j < loaded.len() && loaded[j].start < range.end {
+            if loaded[j].start > cur {
+                result.push(cur..loaded[j].start);
+            }
+            cur = cur.max(loaded[j].end);
+            if cur >= range.end {
+                break;
+            }
+            j += 1;
+        }
+        if cur < range.end {
+            result.push(cur..range.end);
+        }
+    }
+    result
+}
+
+fn eval_predicate_to_non_null_bool(
+    predicate: &PhysicalExpr,
+    batch: &RecordBatch,
+) -> Result<BooleanArray> {
+    let num_rows = batch.num_rows();
+    let array = predicate.evaluate(batch)?.try_into_array(num_rows)?;
+    if array.len() != num_rows {
+        return Err(ComputeError::PlanError(format!(
+            "Filter predicate produced {} values for a batch containing {} rows",
+            array.len(),
+            num_rows
+        )));
+    }
+    let bool_array = array.as_boolean_opt().ok_or_else(|| {
+        ComputeError::PlanError(format!(
+            "Filter predicate must be Boolean, got {:?}",
+            array.data_type()
+        ))
+    })?;
+    if bool_array.null_count() == 0 {
+        Ok(bool_array.clone())
+    } else {
+        Ok(prep_null_mask_filter(bool_array))
+    }
+}
+
+/// Evaluates pushed-down filter conjuncts over a single Parquet row group using
+/// chained late materialization, returning the [`RowSelection`] of matching rows.
+///
+/// Each conjunct (or consecutive group of conjuncts referencing the same column
+/// set) decodes only its required columns and narrows the [`RowSelection`] via
+/// [`RowSelection::and_then`] before subsequent conjuncts run. If any step
+/// eliminates all rows, remaining conjuncts and columns are skipped immediately.
+///
+/// Null predicate results are treated as `false`, matching [`crate::exec::filter::FilterExec`].
+pub fn evaluate_parquet_row_filter(
+    reader: SparseChunkReader,
+    arrow_metadata: ArrowReaderMetadata,
+    row_group_index: usize,
+    filter_schema: &quark_plan::Schema,
+    pushed_filters: &[Expr],
+    batch_size: usize,
+) -> Result<RowSelection> {
+    if batch_size == 0 {
+        return Err(ComputeError::PlanError("Batch size must be nonzero".into()));
+    }
+    let num_row_groups = arrow_metadata.metadata().num_row_groups();
+    if row_group_index >= num_row_groups {
+        return Err(ComputeError::PlanError(format!(
+            "Row group index {row_group_index} out of bounds (file has {num_row_groups} row groups)"
+        )));
+    }
+    let raw_rows = arrow_metadata
+        .metadata()
+        .row_group(row_group_index)
+        .num_rows();
+    let total_rows = usize::try_from(raw_rows).map_err(|_| {
+        ComputeError::InternalError(format!("Invalid negative row group count: {raw_rows}"))
+    })?;
+
+    if total_rows == 0 {
+        return Ok(RowSelection::default());
+    }
+    if pushed_filters.is_empty() {
+        return Ok(RowSelection::from(vec![RowSelector::select(total_rows)]));
+    }
+
+    // Group consecutive conjuncts referencing the exact same set of filter_schema
+    // columns so e.g. `EventDate >= lo AND EventDate <= hi` decodes `EventDate` once.
+    let mut groups: Vec<(Vec<usize>, Vec<&Expr>)> = Vec::new();
+    for expr in pushed_filters {
+        let mut names = HashSet::new();
+        collect_expr_columns(expr, &mut names);
+        let mut col_indices = Vec::with_capacity(names.len());
+        for name in &names {
+            let idx = filter_schema
+                .fields
+                .iter()
+                .position(|f| f.name == *name)
+                .ok_or_else(|| {
+                    ComputeError::PlanError(format!(
+                        "Filter column `{name}` not found in filter schema"
+                    ))
+                })?;
+            col_indices.push(idx);
+        }
+        col_indices.sort_unstable();
+        if let Some((last_cols, last_exprs)) = groups.last_mut()
+            && *last_cols == col_indices
+        {
+            last_exprs.push(expr);
+        } else {
+            groups.push((col_indices, vec![expr]));
+        }
+    }
+
+    let file_schema = arrow_metadata.schema();
+    let mut selection: Option<RowSelection> = None;
+
+    for (col_indices, group_exprs) in groups {
+        // Constant (0-column) predicate: evaluate once without touching Parquet.
+        if col_indices.is_empty() {
+            let empty_schema = to_arrow_schema(&quark_plan::Schema::empty());
+            let options = RecordBatchOptions::new().with_row_count(Some(1));
+            let one_row =
+                RecordBatch::try_new_with_options(Arc::clone(&empty_schema), Vec::new(), &options)?;
+            for expr in group_exprs {
+                let phys_expr = lower_physical_expr(expr.clone(), Arc::clone(&empty_schema))?;
+                let dt = phys_expr.data_type(&empty_schema)?;
+                if dt != ArrowDataType::Boolean {
+                    return Err(ComputeError::PlanError(format!(
+                        "Expected to get datatype boolean, got: {dt:?}"
+                    )));
+                }
+                let mask = eval_predicate_to_non_null_bool(&phys_expr, &one_row)?;
+                if !mask.value(0) {
+                    return Ok(RowSelection::from(vec![RowSelector::skip(total_rows)]));
+                }
+            }
+            continue;
+        }
+
+        let group_plan_schema = quark_plan::Schema {
+            fields: col_indices
+                .iter()
+                .map(|&idx| filter_schema.fields[idx].clone())
+                .collect(),
+        };
+        let group_arrow_schema = to_arrow_schema(&group_plan_schema);
+        let mut phys_exprs = Vec::with_capacity(group_exprs.len());
+        for expr in group_exprs {
+            let phys_expr = lower_physical_expr(expr.clone(), Arc::clone(&group_arrow_schema))?;
+            let dt = phys_expr.data_type(&group_arrow_schema)?;
+            if dt != ArrowDataType::Boolean {
+                return Err(ComputeError::PlanError(format!(
+                    "Expected to get datatype boolean, got: {dt:?}"
+                )));
+            }
+            phys_exprs.push(phys_expr);
+        }
+
+        let root_indices: Vec<usize> = group_plan_schema
+            .fields
+            .iter()
+            .map(|field| {
+                file_schema.index_of(&field.name).map_err(|_| {
+                    ComputeError::PlanError(format!(
+                        "Column `{}` not found in Parquet schema",
+                        field.name
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mask = ProjectionMask::roots(arrow_metadata.parquet_schema(), root_indices);
+
+        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            reader.clone(),
+            arrow_metadata.clone(),
+        )
+        .with_row_groups(vec![row_group_index])
+        .with_projection(mask)
+        .with_batch_size(batch_size);
+        if let Some(ref prev) = selection {
+            builder = builder.with_row_selection(prev.clone());
+        }
+        let pq_reader = builder.build()?;
+
+        let reader_schema = pq_reader.schema();
+        let column_order: Vec<usize> = group_plan_schema
+            .fields
+            .iter()
+            .map(|field| {
+                reader_schema.index_of(&field.name).map_err(|_| {
+                    ComputeError::PlanError(format!(
+                        "Projected column `{}` missing from Parquet batch schema",
+                        field.name
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let expected_rows = selection
+            .as_ref()
+            .map_or(total_rows, RowSelection::row_count);
+        let mut seen_rows = 0usize;
+        let mut any_true = false;
+        let mut filter_arrays = Vec::new();
+
+        for batch_res in pq_reader {
+            let raw_batch = batch_res?;
+            if raw_batch.num_rows() == 0 {
+                continue;
+            }
+            let norm = normalize_batch(&raw_batch, &group_arrow_schema, &column_order)?;
+            seen_rows += norm.num_rows();
+
+            let mut combined: Option<BooleanArray> = None;
+            for phys_expr in &phys_exprs {
+                let bool_arr = eval_predicate_to_non_null_bool(phys_expr, &norm)?;
+                combined = Some(match combined {
+                    None => bool_arr,
+                    Some(prev_arr) => arrow::compute::and(&prev_arr, &bool_arr)?,
+                });
+                if combined.as_ref().is_some_and(|a| a.true_count() == 0) {
+                    break;
+                }
+            }
+            let batch_mask = combined.expect("conjunct group is non-empty");
+            if batch_mask.true_count() > 0 {
+                any_true = true;
+            }
+            filter_arrays.push(batch_mask);
+        }
+
+        if seen_rows != expected_rows {
+            return Err(ComputeError::InternalError(format!(
+                "Parquet row filter saw {seen_rows} rows, expected {expected_rows}"
+            )));
+        }
+
+        if !any_true {
+            return Ok(RowSelection::from(vec![RowSelector::skip(total_rows)]));
+        }
+
+        let step_selection = RowSelection::from_filters(&filter_arrays);
+        selection = Some(match selection {
+            None => step_selection,
+            Some(prev) => prev.and_then(&step_selection),
+        });
+        if selection.as_ref().is_some_and(|s| !s.selects_any()) {
+            return Ok(RowSelection::from(vec![RowSelector::skip(total_rows)]));
+        }
+    }
+
+    Ok(selection.unwrap_or_else(|| RowSelection::from(vec![RowSelector::select(total_rows)])))
+}
+
 /// A [`BatchSource`] that decodes a single Parquet row group from pre-fetched
 /// sparse byte ranges and coerces columns to a target Quark schema.
 #[derive(Clone)]
@@ -300,6 +583,7 @@ pub struct ParquetBatchSource {
     target_schema: quark_plan::Schema,
     arrow_schema: Schema,
     batch_size: usize,
+    row_selection: Option<RowSelection>,
 }
 
 impl ParquetBatchSource {
@@ -314,6 +598,26 @@ impl ParquetBatchSource {
         target_schema: quark_plan::Schema,
         batch_size: usize,
     ) -> Result<Self> {
+        Self::try_new_with_selection(
+            reader,
+            arrow_metadata,
+            row_group_index,
+            target_schema,
+            batch_size,
+            None,
+        )
+    }
+
+    /// Creates a row-group Parquet batch source with an optional precomputed
+    /// [`RowSelection`] (e.g. from [`evaluate_parquet_row_filter`]).
+    pub fn try_new_with_selection(
+        reader: SparseChunkReader,
+        arrow_metadata: ArrowReaderMetadata,
+        row_group_index: usize,
+        target_schema: quark_plan::Schema,
+        batch_size: usize,
+        row_selection: Option<RowSelection>,
+    ) -> Result<Self> {
         if batch_size == 0 {
             return Err(ComputeError::PlanError("Batch size must be nonzero".into()));
         }
@@ -322,6 +626,22 @@ impl ParquetBatchSource {
             return Err(ComputeError::PlanError(format!(
                 "Row group index {row_group_index} out of bounds (file has {num_row_groups} row groups)"
             )));
+        }
+        if let Some(ref selection) = row_selection {
+            let raw_rows = arrow_metadata
+                .metadata()
+                .row_group(row_group_index)
+                .num_rows();
+            let total_rows = usize::try_from(raw_rows).map_err(|_| {
+                ComputeError::InternalError(format!("Invalid negative row group count: {raw_rows}"))
+            })?;
+            if selection.total_row_count() != total_rows {
+                return Err(ComputeError::PlanError(format!(
+                    "RowSelection spans {} rows, expected {} for row group {row_group_index}",
+                    selection.total_row_count(),
+                    total_rows
+                )));
+            }
         }
 
         // Validate uniqueness of target schema fields and presence in file schema.
@@ -345,7 +665,36 @@ impl ParquetBatchSource {
             target_schema,
             arrow_schema,
             batch_size,
+            row_selection,
         })
+    }
+
+    /// Attaches a precomputed [`RowSelection`] to this source.
+    pub fn with_row_selection(mut self, selection: RowSelection) -> Result<Self> {
+        let raw_rows = self
+            .arrow_metadata
+            .metadata()
+            .row_group(self.row_group_index)
+            .num_rows();
+        let total_rows = usize::try_from(raw_rows).map_err(|_| {
+            ComputeError::InternalError(format!("Invalid negative row group count: {raw_rows}"))
+        })?;
+        if selection.total_row_count() != total_rows {
+            return Err(ComputeError::PlanError(format!(
+                "RowSelection spans {} rows, expected {} for row group {}",
+                selection.total_row_count(),
+                total_rows,
+                self.row_group_index
+            )));
+        }
+        self.row_selection = Some(selection);
+        Ok(self)
+    }
+
+    /// Returns the optional precomputed [`RowSelection`].
+    #[must_use]
+    pub fn row_selection(&self) -> Option<&RowSelection> {
+        self.row_selection.as_ref()
     }
 
     /// Returns the target Quark schema.
@@ -367,9 +716,27 @@ impl BatchSource for ParquetBatchSource {
     }
 
     fn open(&self) -> Result<BatchIter> {
-        // 0-column projection (e.g. COUNT(*)): emit empty-column batches with
-        // the exact row group row count without touching any column chunks.
-        if self.target_schema.fields.is_empty() {
+        if let Some(ref selection) = self.row_selection {
+            // 0 matching rows: return an empty iterator immediately without touching `reader`.
+            if !selection.selects_any() {
+                return Ok(Box::new(RowCountBatchIter {
+                    schema: Arc::clone(&self.arrow_schema),
+                    remaining: 0,
+                    batch_size: self.batch_size,
+                }));
+            }
+            // 0-column projection with pushed filter (e.g. `SELECT COUNT(*) WHERE ...`):
+            // emit empty-column batches with the exact filtered row count without touching payload chunks.
+            if self.target_schema.fields.is_empty() {
+                return Ok(Box::new(RowCountBatchIter {
+                    schema: Arc::clone(&self.arrow_schema),
+                    remaining: selection.row_count(),
+                    batch_size: self.batch_size,
+                }));
+            }
+        } else if self.target_schema.fields.is_empty() {
+            // 0-column projection without filter (e.g. `COUNT(*)`): emit empty-column
+            // batches with the exact row group row count without touching any column chunks.
             let raw_rows = self
                 .arrow_metadata
                 .metadata()
@@ -401,14 +768,17 @@ impl BatchSource for ParquetBatchSource {
             .collect::<Result<_>>()?;
         let mask = ProjectionMask::roots(self.arrow_metadata.parquet_schema(), root_indices);
 
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
             self.reader.clone(),
             self.arrow_metadata.clone(),
         )
         .with_row_groups(vec![self.row_group_index])
         .with_projection(mask)
-        .with_batch_size(self.batch_size)
-        .build()?;
+        .with_batch_size(self.batch_size);
+        if let Some(ref selection) = self.row_selection {
+            builder = builder.with_row_selection(selection.clone());
+        }
+        let reader = builder.build()?;
 
         let reader_schema = reader.schema();
         let column_order: Vec<usize> = self
@@ -1162,7 +1532,9 @@ mod tests {
             .unwrap();
         assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![3]));
 
-        // 2. Filtered SUM(count32) WHERE active = true over row group 0: only `count32` and `active` fetched!
+        // 2. Filtered SUM(count32) WHERE active = true over row group 0:
+        //    Phase A reads ONLY `active` to compute RowSelection;
+        //    Phase B reads ONLY `count32` (minus already-loaded ranges) and decodes with RowSelection!
         let mut sum_task = PhysicalTaskPlan {
             job_id: "job".into(),
             stage_id: 0,
@@ -1191,36 +1563,75 @@ mod tests {
             },
         };
         let projection = prepare_scan(&mut sum_task).unwrap().unwrap();
-        assert_eq!(projection.columns, vec![1, 7]);
+        assert_eq!(projection.columns, vec![1]);
+        assert_eq!(projection.pushed_filters, vec![col("active").eq(true)]);
         let PhysicalTaskKind::PartialAggregate {
-            input: LogicalPlan::Filter { input, .. },
+            input:
+                LogicalPlan::Parquet {
+                    schema: pruned_schema,
+                    ..
+                },
             ..
         } = &sum_task.kind
         else {
-            unreachable!();
+            unreachable!("Filter directly above Parquet must be stripped");
         };
-        let LogicalPlan::Parquet {
-            schema: pruned_schema,
-            ..
-        } = input.as_ref()
-        else {
-            unreachable!();
-        };
-        let col_names: Vec<&str> = pruned_schema
+        assert_eq!(
+            pruned_schema
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["count32"]
+        );
+
+        let filter_cols: Vec<&str> = projection
+            .filter_schema
             .fields
             .iter()
             .map(|f| f.name.as_str())
             .collect();
-        let ranges =
-            row_group_projected_byte_ranges(arrow_metadata.metadata(), 0, &col_names).unwrap();
-        let chunks = ranges
+        let filter_ranges =
+            row_group_projected_byte_ranges(arrow_metadata.metadata(), 0, &filter_cols).unwrap();
+        let filter_chunks: Vec<(u64, Bytes)> = filter_ranges
             .iter()
             .map(|r| (r.start, file_bytes.slice(r.start as usize..r.end as usize)))
             .collect();
-        let reader = SparseChunkReader::try_new(file_bytes.len() as u64, chunks).unwrap();
-        let source =
-            ParquetBatchSource::try_new(reader, arrow_metadata, 0, pruned_schema.clone(), 2)
-                .unwrap();
+        let filter_reader =
+            SparseChunkReader::try_new(file_bytes.len() as u64, filter_chunks.clone()).unwrap();
+        let selection = evaluate_parquet_row_filter(
+            filter_reader,
+            arrow_metadata.clone(),
+            0,
+            &projection.filter_schema,
+            &projection.pushed_filters,
+            2,
+        )
+        .unwrap();
+        assert_eq!(selection.row_count(), 2);
+
+        let payload_cols: Vec<&str> = pruned_schema
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        let needed_payload =
+            row_group_projected_byte_ranges(arrow_metadata.metadata(), 0, &payload_cols).unwrap();
+        let missing_payload = subtract_byte_ranges(needed_payload, &filter_ranges);
+        let mut all_chunks = filter_chunks;
+        for r in &missing_payload {
+            all_chunks.push((r.start, file_bytes.slice(r.start as usize..r.end as usize)));
+        }
+        let reader = SparseChunkReader::try_new(file_bytes.len() as u64, all_chunks).unwrap();
+        let source = ParquetBatchSource::try_new_with_selection(
+            reader,
+            arrow_metadata,
+            0,
+            pruned_schema.clone(),
+            2,
+            Some(selection),
+        )
+        .unwrap();
         let batches = lower_task(&sum_task, TaskInput::Scan(Box::new(source)), 2)
             .unwrap()
             .root
@@ -1230,5 +1641,208 @@ mod tests {
             .unwrap();
         // Row 0: count32=10, active=true; Row 1: active=false; Row 2: count32=30, active=true => sum = 40
         assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![40]));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn subtract_byte_ranges_handles_overlaps_splits_and_subsumption() {
+        assert_eq!(subtract_byte_ranges(vec![10..50], &[10..50]), vec![]);
+        assert_eq!(subtract_byte_ranges(vec![10..50], &[0..100]), vec![]);
+        assert_eq!(
+            subtract_byte_ranges(vec![10..50], &[20..30]),
+            vec![10..20, 30..50]
+        );
+        assert_eq!(
+            subtract_byte_ranges(vec![10..50], &[0..20, 30..40, 45..60]),
+            vec![20..30, 40..45]
+        );
+        assert_eq!(
+            subtract_byte_ranges(vec![10..20, 30..40], &[15..35]),
+            vec![10..15, 35..40]
+        );
+        assert_eq!(subtract_byte_ranges(vec![], &[0..10]), vec![]);
+        assert_eq!(subtract_byte_ranges(vec![10..20], &[]), vec![10..20]);
+    }
+
+    #[test]
+    fn late_materialization_chained_conjuncts_early_exit_nulls_and_count_star() {
+        use quark_plan::{col, lit};
+
+        let file_bytes = write_test_parquet(Compression::SNAPPY);
+        let arrow_metadata =
+            ArrowReaderMetadata::load(&file_bytes, ArrowReaderOptions::default()).unwrap();
+        let full_schema = PlanSchema::new([
+            Field::new("id16", DataType::Int64, false),
+            Field::new("count32", DataType::Int64, true),
+            Field::new("score32", DataType::Float64, true),
+            Field::new("event_date", DataType::Utf8, false),
+            Field::new("event_ts", DataType::Timestamp, true),
+            Field::new("raw_url", DataType::Utf8, true),
+            Field::new("title", DataType::Utf8, true),
+            Field::new("active", DataType::Boolean, false),
+        ])
+        .unwrap();
+
+        let make_reader = |cols: &[&str]| {
+            let ranges =
+                row_group_projected_byte_ranges(arrow_metadata.metadata(), 0, cols).unwrap();
+            let chunks = ranges
+                .iter()
+                .map(|r| (r.start, file_bytes.slice(r.start as usize..r.end as usize)))
+                .collect();
+            SparseChunkReader::try_new(file_bytes.len() as u64, chunks).unwrap()
+        };
+
+        // 1. Chained conjuncts: `id16 >= 1 AND id16 <= 3 AND raw_url.contains("example")`
+        //    Row 0: id16=1, raw_url="https://example.com/a" -> MATCH
+        //    Row 1: id16=2, raw_url="bad-\u{fffd}-utf8"     -> NO MATCH
+        //    Row 2: id16=3, raw_url=NULL                     -> NULL treated as false -> NO MATCH
+        let filter_schema = PlanSchema::new([
+            Field::new("id16", DataType::Int64, false),
+            Field::new("raw_url", DataType::Utf8, true),
+        ])
+        .unwrap();
+        let pushed = vec![
+            col("id16").gt_eq(1),
+            col("id16").lt_eq(3),
+            col("raw_url").contains("example"),
+        ];
+        let sel = evaluate_parquet_row_filter(
+            make_reader(&["id16", "raw_url"]),
+            arrow_metadata.clone(),
+            0,
+            &filter_schema,
+            &pushed,
+            2,
+        )
+        .unwrap();
+        assert_eq!(sel.row_count(), 1);
+        assert_eq!(sel.total_row_count(), 3);
+
+        // SELECT * with that RowSelection yields only Row 0.
+        let full_cols: Vec<&str> = full_schema.fields.iter().map(|f| f.name.as_str()).collect();
+        let source = ParquetBatchSource::try_new_with_selection(
+            make_reader(&full_cols),
+            arrow_metadata.clone(),
+            0,
+            full_schema.clone(),
+            2,
+            Some(sel.clone()),
+        )
+        .unwrap();
+        let batches: Vec<RecordBatch> = source.open().unwrap().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap(),
+            &Int64Array::from(vec![1])
+        );
+        assert_eq!(
+            batches[0]
+                .column(6)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap(),
+            &StringArray::from(vec![Some("alpha")])
+        );
+
+        // 2. COUNT(*) with filter (`target_schema` empty): emits exact filtered row count
+        //    WITHOUT touching `reader` at all!
+        let empty_reader = SparseChunkReader::try_new(file_bytes.len() as u64, Vec::new()).unwrap();
+        let count_source = ParquetBatchSource::try_new_with_selection(
+            empty_reader.clone(),
+            arrow_metadata.clone(),
+            0,
+            PlanSchema::empty(),
+            1,
+            Some(sel),
+        )
+        .unwrap();
+        let count_batches: Vec<RecordBatch> = count_source
+            .open()
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            count_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        assert!(count_batches.iter().all(|b| b.num_columns() == 0));
+
+        // 3. Early exit on 0-match first conjunct: ONLY `id16` is loaded in SparseChunkReader
+        //    (NOT `raw_url`!). Because `id16 == 999` matches 0 rows, `raw_url` is NEVER read!
+        let zero_sel = evaluate_parquet_row_filter(
+            make_reader(&["id16"]),
+            arrow_metadata.clone(),
+            0,
+            &filter_schema,
+            &[col("id16").eq(999), col("raw_url").contains("example")],
+            2,
+        )
+        .unwrap();
+        assert_eq!(zero_sel.row_count(), 0);
+        assert!(!zero_sel.selects_any());
+
+        // 0-match RowSelection on wide SELECT * schema never touches `reader`!
+        let zero_wide = ParquetBatchSource::try_new_with_selection(
+            empty_reader.clone(),
+            arrow_metadata.clone(),
+            0,
+            full_schema,
+            2,
+            Some(zero_sel),
+        )
+        .unwrap();
+        assert_eq!(zero_wide.schema().fields().len(), 8);
+        assert!(
+            zero_wide
+                .open()
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. NULL semantics: `count32 > 0` on [Some(10), None, Some(30)] skips the NULL row.
+        let null_sel = evaluate_parquet_row_filter(
+            make_reader(&["count32"]),
+            arrow_metadata.clone(),
+            0,
+            &PlanSchema::new([Field::new("count32", DataType::Int64, true)]).unwrap(),
+            &[col("count32").gt(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(null_sel.row_count(), 2);
+
+        // 5. Constant predicates (0 columns referenced) never touch `reader`.
+        let const_false = evaluate_parquet_row_filter(
+            empty_reader.clone(),
+            arrow_metadata.clone(),
+            0,
+            &PlanSchema::empty(),
+            &[lit(false)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(const_false.row_count(), 0);
+
+        let const_true = evaluate_parquet_row_filter(
+            empty_reader,
+            arrow_metadata,
+            0,
+            &PlanSchema::empty(),
+            &[lit(true)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(const_true.row_count(), 3);
     }
 }
