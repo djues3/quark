@@ -50,6 +50,12 @@ impl QuarkContext {
         &self.coordinator
     }
 
+    /// Wraps a pre-built, validated [`LogicalPlan`] and output [`Schema`] in a [`Dataset`].
+    #[must_use]
+    pub fn from_logical_plan(&self, plan: LogicalPlan, schema: Schema) -> Dataset {
+        Dataset::new(self.clone(), plan, schema)
+    }
+
     #[must_use]
     pub fn text_file(&self, path: impl Into<String>) -> Dataset {
         Dataset::new(

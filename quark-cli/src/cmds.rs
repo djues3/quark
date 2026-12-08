@@ -2,6 +2,7 @@ use quark_client::ClientIdentity;
 
 pub mod fs;
 use quark_cli::progress;
+pub mod sql;
 pub mod upload;
 
 /// Connection settings shared by every subcommand, resolved from the global

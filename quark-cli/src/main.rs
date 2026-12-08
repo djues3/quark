@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use cmds::{ClientConfig, fs, upload};
+use cmds::{ClientConfig, fs, sql, upload};
 use tonic::Status;
 use tracing_subscriber::EnvFilter;
 
@@ -41,6 +41,16 @@ enum Command {
     /// Print a remote file to stdout
     Cat { remote: String },
 
+    /// Run a SQL query against Parquet or registered tables
+    Sql {
+        /// Register table mappings as NAME=REMOTE_PATH (repeatable)
+        #[arg(short = 't', long = "table", value_name = "NAME=PATH")]
+        tables: Vec<String>,
+
+        /// SQL query to execute
+        query: String,
+    },
+
     /// Generate shell completions
     Completions { shell: Shell },
 }
@@ -58,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Get { local, remote } => upload::get(&config, local, remote).await,
         Command::Put { local, remote } => upload::put(&config, local, remote).await,
         Command::Cat { remote } => upload::cat(&config, remote).await,
+        Command::Sql { tables, query } => sql::run(&config, tables, query).await,
         Command::Completions { shell } => {
             let mut cmd = CliArgs::command();
             let bin_name = cmd.get_name().to_string();

@@ -7,6 +7,7 @@ members = [
   "quark-coordinator",
   "quark-core",
   "quark-plan",
+  "quark-sql",
   "quark-worker",
   "quark-examples",
   "quark-test-support",
@@ -29,7 +30,6 @@ csv = "1.4.0"
 dashmap = "6.2.1"
 figment = { version = "0.10.19", features = ["toml", "env"] }
 hashbrown = "0.17.1"
-hex = "0.4.3"
 http = "1.5.0"
 hyper-util = "0.1"
 indicatif = "0.18"
@@ -58,6 +58,7 @@ quark-coordinator = { version = "0.1.0", path = "quark-coordinator" }
 quark-core = { version = "0.1.0", path = "quark-core" }
 quark-opendal = { version = "0.1.0", path = "quark-opendal" }
 quark-plan = { version = "0.1.0", path = "quark-plan" }
+quark-sql = { version = "0.1.0", path = "quark-sql" }
 quark-worker = { version = "0.1.0", path = "quark-worker" }
 quark-test-support = { version = "0.1.0", path = "quark-test-support" }
 rand = "0.10.3"
@@ -69,6 +70,7 @@ serde_json = "1.0.151"
 sha2 = "0.11.0"
 simdutf8 = "0.1.5"
 smallvec = "1"
+sqlparser = "0.63.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tikv-jemallocator = "0.6"
@@ -81,7 +83,6 @@ tonic-prost-build = "0.14"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
-tracing-core = "0.1.36"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 turmoil = "0.7.2"

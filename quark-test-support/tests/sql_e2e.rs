@@ -1,0 +1,220 @@
+//! End-to-end tests for `quark-sql`: Parquet footer schema auto-inference via
+//! `SqlSession::register`, end-to-end SQL execution on a live multi-worker cluster,
+//! and temporary output cleanup.
+use std::sync::Arc;
+
+use arrow::array::{
+    BinaryArray, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray, UInt16Array,
+};
+use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use quark_client::prelude::DataType;
+use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
+use quark_sql::SqlSession;
+use quark_test_support::{Cluster, init_tracing};
+use tempfile::TempDir;
+
+fn build_sample_parquet() -> Vec<u8> {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("CounterID", ArrowDataType::Int32, false),
+        ArrowField::new("EventDate", ArrowDataType::UInt16, false),
+        ArrowField::new("EventTime", ArrowDataType::Int64, false),
+        // Stored as Binary (just like official ClickBench hits.parquet) to prove automatic Utf8 mapping.
+        ArrowField::new("URL", ArrowDataType::Binary, true),
+        ArrowField::new("SearchPhrase", ArrowDataType::Utf8, true),
+        ArrowField::new("IsRefresh", ArrowDataType::Boolean, false),
+    ]));
+
+    let rg0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 10, 20, 20])),
+            Arc::new(UInt16Array::from(vec![15888, 15889, 15890, 15891])),
+            Arc::new(Int64Array::from(vec![1000, 1060, 1120, 1180])),
+            Arc::new(BinaryArray::from_opt_vec(vec![
+                Some(b"https://example.com/a"),
+                Some(b"https://google.com/search?q=rust"),
+                Some(b""),
+                None,
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some(""),
+                Some("rust"),
+                Some("quark"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![false, false, true, false])),
+        ],
+    )
+    .unwrap();
+
+    let rg1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![62, 62, 62, 62])),
+            Arc::new(UInt16Array::from(vec![15895, 15900, 15905, 15950])),
+            Arc::new(Int64Array::from(vec![2000, 1500, 2500, 3000])),
+            Arc::new(BinaryArray::from_opt_vec(vec![
+                Some(b"https://google.com/docs"),
+                Some(b"https://google.com/docs"),
+                Some(b"https://other.org/page"),
+                Some(b"https://google.com/out-of-july"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("parquet"),
+                Some("sql"),
+                Some(""),
+                Some("august"),
+            ])),
+            Arc::new(BooleanArray::from(vec![false, false, false, false])),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+    writer.write(&rg0).unwrap();
+    writer.flush().unwrap();
+    writer.write(&rg1).unwrap();
+    writer.flush().unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+#[tokio::test]
+async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 3).await.unwrap();
+
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(901))
+        .await
+        .unwrap();
+    client.create_directory("/hits").await.unwrap();
+
+    let pq_bytes = build_sample_parquet();
+    let mut writer = BlockWriter::new(
+        BlockWriterConfig::default()
+            .with_coordinator(cluster.coordinator_uri.clone())
+            .with_block_size(4 * 1024),
+        ClientIdentity::new_client(902),
+    )
+    .await
+    .unwrap();
+    writer
+        .upload_data(Bytes::from(pq_bytes), "/hits/hits.parquet")
+        .await
+        .unwrap();
+
+    let mut session = SqlSession::connect_with_identity(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(903),
+    )
+    .await
+    .unwrap();
+
+    // 1. Register via qfs:// URI — schema is inferred straight from the Parquet footer.
+    let schema = session
+        .register("hits", "qfs:///hits/hits.parquet")
+        .await
+        .unwrap();
+    assert_eq!(schema.fields().len(), 6);
+    assert_eq!(schema.field("URL").unwrap().data_type, DataType::Utf8);
+    assert_eq!(
+        schema.field("EventDate").unwrap().data_type,
+        DataType::Int64
+    );
+
+    // 2. Simple slideware query: SELECT COUNT(*) FROM hits
+    let res = session.execute("SELECT COUNT(*) FROM hits").await.unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0]["count"], serde_json::json!(8));
+
+    // 3. Q24-like SELECT * + LIKE + ORDER BY + LIMIT
+    let res = session
+        .execute(
+            r#"SELECT * FROM hits WHERE "URL" LIKE '%google%' ORDER BY "EventTime" ASC LIMIT 2"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(res.rows[0]["EventTime"], serde_json::json!(1060));
+    assert_eq!(
+        res.rows[0]["URL"],
+        serde_json::json!("https://google.com/search?q=rust")
+    );
+    assert_eq!(res.rows[1]["EventTime"], serde_json::json!(1500));
+
+    // 4. Q25-like ORDER BY column not present in SELECT
+    let res = session
+        .execute(
+            r#"SELECT "SearchPhrase" FROM hits
+               WHERE "SearchPhrase" IS NOT NULL AND "SearchPhrase" <> ''
+               ORDER BY "EventTime" ASC LIMIT 3"#,
+        )
+        .await
+        .unwrap();
+    let phrases: Vec<&str> = res
+        .rows
+        .iter()
+        .map(|row| row["SearchPhrase"].as_str().unwrap())
+        .collect();
+    assert_eq!(phrases, vec!["rust", "quark", "sql"]);
+    assert_eq!(res.rows[0].len(), 1);
+
+    // 5. Q37-like zone-map pruned + partial late-mat + GROUP BY + HAVING + ORDER BY
+    let res = session
+        .execute(
+            r#"SELECT "URL", COUNT(*) AS page_views
+               FROM hits
+               WHERE "CounterID" = 62
+                 AND "EventDate" BETWEEN 15887 AND 15917
+                 AND "URL" IS NOT NULL AND "URL" <> ''
+               GROUP BY "URL"
+               HAVING COUNT(*) >= 1
+               ORDER BY page_views DESC, "URL" ASC
+               LIMIT 10"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(
+        res.rows[0]["URL"],
+        serde_json::json!("https://google.com/docs")
+    );
+    assert_eq!(res.rows[0]["page_views"], serde_json::json!(2));
+    assert_eq!(
+        res.rows[1]["URL"],
+        serde_json::json!("https://other.org/page")
+    );
+    assert_eq!(res.rows[1]["page_views"], serde_json::json!(1));
+
+    // 6. Inline Parquet path query without prior register()
+    let mut fresh = SqlSession::connect_with_identity(
+        cluster.coordinator_uri.clone(),
+        ClientIdentity::new_client(904),
+    )
+    .await
+    .unwrap();
+    let res = fresh
+        .execute(r#"SELECT COUNT(*) AS n FROM '/hits/hits.parquet' WHERE counterid = 62"#)
+        .await
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0]["n"], serde_json::json!(4));
+
+    // 7. Temporary /_quark/sql output directories were cleaned up.
+    let leftover = client.list_directory("/_quark/sql").await.unwrap();
+    assert!(
+        leftover.is_empty(),
+        "expected cleaned /_quark/sql, found {leftover:?}"
+    );
+
+    cluster.coordinator_server.abort();
+}
