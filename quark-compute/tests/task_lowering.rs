@@ -93,6 +93,7 @@ fn partial(
             source_path: "unused".into(),
             block_id: "unused".into(),
             is_last_block: true,
+            row_group_index: None,
         },
         shuffle: plan::ShuffleSpec {
             partition_count: 2,
@@ -538,6 +539,7 @@ fn scan_write_and_invalid_scan_shapes_remain_lazy() -> Result<()> {
             source_path: "unused".into(),
             block_id: "unused".into(),
             is_last_block: true,
+            row_group_index: None,
         },
     });
     let compiled = lower_task(

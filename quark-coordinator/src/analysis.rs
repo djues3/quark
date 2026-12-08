@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use quark_client::WorkerPool;
 use quark_core::proto;
 use quark_plan::{JobPlan, ShuffleInput};
 use thiserror::Error;
@@ -130,6 +131,8 @@ pub struct AnalysisJobManager {
     pub(super) pending_messages: DashMap<WorkerId, VecDeque<proto::CoordinatorToWorker>>,
     pub(super) command_senders:
         DashMap<WorkerId, mpsc::Sender<Result<proto::CoordinatorToWorker, Status>>>,
+    /// Reusable gRPC worker channel pool for reading Parquet footers during planning.
+    pub(super) worker_pool: WorkerPool,
 }
 
 impl AnalysisJobManager {
@@ -142,6 +145,7 @@ impl AnalysisJobManager {
             worker_loads: Mutex::new(HashMap::new()),
             pending_messages: DashMap::new(),
             command_senders: DashMap::new(),
+            worker_pool: WorkerPool::new(),
         }
     }
 

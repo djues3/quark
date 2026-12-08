@@ -7,8 +7,19 @@ use quark_client::prelude::*;
 /// Columns used by the supported queries, in their original relative order.
 /// Matches the headerless hits-pruned.csv export.
 pub fn pruned_schema() -> Schema {
+    pruned_schema_with_date_type(DataType::Utf8)
+}
+
+/// Pruned ClickBench schema for official `hits.parquet` where `EventDate` is
+/// stored as integer days since 1970-01-01 (`UInt16`, widened to `Int64`).
+#[allow(dead_code)]
+pub fn parquet_pruned_schema() -> Schema {
+    pruned_schema_with_date_type(DataType::Int64)
+}
+
+fn pruned_schema_with_date_type(event_date_type: DataType) -> Schema {
     Schema::new([
-        Field::new("EventDate", DataType::Utf8, false),
+        Field::new("EventDate", event_date_type, false),
         Field::new("UserID", DataType::Int64, false),
         Field::new("URL", DataType::Utf8, true),
         Field::new("ResolutionWidth", DataType::Int64, false),
@@ -18,14 +29,26 @@ pub fn pruned_schema() -> Schema {
 }
 
 pub fn schema() -> Schema {
+    full_schema(DataType::Utf8)
+}
+
+/// Full 105-column schema matching official ClickBench `hits.parquet`, where
+/// `EventDate` is `UInt16` (days since 1970-01-01) and `EventTime`,
+/// `ClientEventTime`, and `LocalEventTime` are `Int64` Unix epoch seconds.
+#[allow(dead_code)]
+pub fn parquet_schema() -> Schema {
+    full_schema(DataType::Int64)
+}
+
+fn full_schema(temporal_type: DataType) -> Schema {
     use DataType::{Int64, Utf8};
     Schema::new([
         Field::new("WatchID", Int64, false),
         Field::new("JavaEnable", Int64, false),
         Field::new("Title", Utf8, true),
         Field::new("GoodEvent", Int64, false),
-        Field::new("EventTime", Utf8, false),
-        Field::new("EventDate", Utf8, false),
+        Field::new("EventTime", temporal_type.clone(), false),
+        Field::new("EventDate", temporal_type.clone(), false),
         Field::new("CounterID", Int64, false),
         Field::new("ClientIP", Int64, false),
         Field::new("RegionID", Int64, false),
@@ -65,7 +88,7 @@ pub fn schema() -> Schema {
         Field::new("WindowClientWidth", Int64, false),
         Field::new("WindowClientHeight", Int64, false),
         Field::new("ClientTimeZone", Int64, false),
-        Field::new("ClientEventTime", Utf8, false),
+        Field::new("ClientEventTime", temporal_type.clone(), false),
         Field::new("SilverlightVersion1", Int64, false),
         Field::new("SilverlightVersion2", Int64, false),
         Field::new("SilverlightVersion3", Int64, false),
@@ -84,7 +107,7 @@ pub fn schema() -> Schema {
         Field::new("DontCountHits", Int64, false),
         Field::new("WithHash", Int64, false),
         Field::new("HitColor", Utf8, true),
-        Field::new("LocalEventTime", Utf8, false),
+        Field::new("LocalEventTime", temporal_type, false),
         Field::new("Age", Int64, false),
         Field::new("Sex", Int64, false),
         Field::new("Income", Int64, false),

@@ -33,6 +33,6 @@ pub use writer::QuarkWriter;
 
 pub const QUARK_SCHEME: &str = "qfs";
 
-pub fn register_quark_service(_registry: &opendal_core::OperatorRegistry) {
-    //   registry::register(QUARK_SCHEME)
+pub fn register_quark_service(registry: &opendal_core::OperatorRegistry) {
+    registry.register::<QuarkBuilder>(QUARK_SCHEME)
 }

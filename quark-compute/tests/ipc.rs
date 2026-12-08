@@ -311,6 +311,7 @@ fn partial(
             source_path: "unused".into(),
             block_id: "unused".into(),
             is_last_block: true,
+            row_group_index: None,
         },
         shuffle: plan::ShuffleSpec {
             partition_count: 1,

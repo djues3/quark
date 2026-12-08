@@ -55,9 +55,9 @@ pub fn scan_schema(plan: &crate::LogicalPlan) -> Result<Schema> {
         LogicalPlan::Lines { input } if matches!(input.as_ref(), LogicalPlan::TextFile { .. }) => {
             Ok(line_schema())
         }
-        LogicalPlan::Csv { schema, .. } | LogicalPlan::JsonLines { schema, .. } => {
-            Schema::new(schema.fields.clone())
-        }
+        LogicalPlan::Csv { schema, .. }
+        | LogicalPlan::JsonLines { schema, .. }
+        | LogicalPlan::Parquet { schema, .. } => Schema::new(schema.fields.clone()),
         LogicalPlan::Filter { input, predicate } => {
             let schema = scan_schema(input)?;
             validate_predicate(&schema, predicate)?;
@@ -786,5 +786,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scan_schema_supports_parquet_source() {
+        let schema = test_schema();
+        let plan = crate::LogicalPlan::Parquet {
+            path: "/data/hits.parquet".into(),
+            schema: schema.clone(),
+        };
+        assert_eq!(scan_schema(&plan).unwrap(), schema);
     }
 }

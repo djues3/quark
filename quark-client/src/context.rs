@@ -102,6 +102,20 @@ impl QuarkContext {
             schema,
         )
     }
+
+    #[must_use]
+    /// Reads a Parquet file against an explicit schema.
+    /// Columns are matched by name and coerced to the declared Quark types.
+    pub fn parquet(&self, path: impl Into<String>, schema: Schema) -> Dataset {
+        Dataset::new(
+            self.clone(),
+            LogicalPlan::Parquet {
+                path: path.into(),
+                schema: schema.clone(),
+            },
+            schema,
+        )
+    }
 }
 
 impl Dataset {

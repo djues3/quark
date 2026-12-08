@@ -196,6 +196,7 @@ fn validate_scan_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisError> {
     match plan {
         LogicalPlan::TextFile { .. } => Ok(()),
         LogicalPlan::JsonLines { .. } => Ok(()),
+        LogicalPlan::Parquet { .. } => Ok(()),
         LogicalPlan::Csv { options, .. } => {
             if options.has_embedded_newlines {
                 return Err(AnalysisError::UnsupportedSource(
@@ -234,7 +235,8 @@ pub(super) fn source_path(plan: &LogicalPlan) -> Result<&str, AnalysisError> {
     match plan {
         LogicalPlan::TextFile { path }
         | LogicalPlan::Csv { path, .. }
-        | LogicalPlan::JsonLines { path, .. } => Ok(path),
+        | LogicalPlan::JsonLines { path, .. }
+        | LogicalPlan::Parquet { path, .. } => Ok(path),
         LogicalPlan::Lines { input }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
@@ -242,5 +244,21 @@ pub(super) fn source_path(plan: &LogicalPlan) -> Result<&str, AnalysisError> {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => source_path(input),
+    }
+}
+
+pub(super) fn is_parquet_source(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Parquet { .. } => true,
+        LogicalPlan::TextFile { .. } | LogicalPlan::Csv { .. } | LogicalPlan::JsonLines { .. } => {
+            false
+        }
+        LogicalPlan::Lines { input }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::WithColumn { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => is_parquet_source(input),
     }
 }

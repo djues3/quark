@@ -113,6 +113,32 @@ async fn derives_structured_json_lines_schema_and_csv_save_plan() {
 }
 
 #[tokio::test]
+async fn derives_structured_parquet_schema_and_save_plan() {
+    let ctx = local_context();
+
+    let dataset = ctx.parquet("qfs://events/hits.parquet", structured_schema());
+    assert!(matches!(
+        dataset.plan(),
+        LogicalPlan::Parquet { path, .. } if path == "qfs://events/hits.parquet"
+    ));
+
+    let job = dataset
+        .filter(col("status").gt_eq(lit(200_i64)))
+        .unwrap()
+        .select([col("path"), col("status")])
+        .unwrap()
+        .save_plan("qfs://out/hits", OutputFormat::JsonLines)
+        .unwrap();
+
+    assert!(matches!(job.input, LogicalPlan::Project { .. }));
+    assert_eq!(job.input_schema.fields().len(), 2);
+    assert_eq!(
+        job.input_schema.field("status").unwrap().data_type,
+        DataType::Int64
+    );
+}
+
+#[tokio::test]
 async fn derives_aggregate_schema_and_save_plan() {
     let ctx = local_context();
 

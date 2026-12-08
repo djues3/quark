@@ -2,6 +2,8 @@
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use opendal::Operator;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::file::metadata::{FooterTail, ParquetMetaDataReader};
 use quark_client::{ClientIdentity, CoordinatorClient, WorkerPool};
 use quark_core::{block_offset::BlockOffsetIndex, proto};
 use quark_opendal::{BlockMapCache, CachedBlockMap, LocalBlockLayer, QuarkBuilder};
@@ -18,6 +20,8 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
 const SCAN_CACHE_CAPACITY: usize = 64;
 const MAX_CONCURRENT_ARTIFACT_UPLOADS: usize = 8;
 const MAX_CONCURRENT_SHUFFLE_READS: usize = 16;
+const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 64 * 1024;
+const PARQUET_FOOTER_SIZE: u64 = 8;
 
 pub(super) fn opendal_path(abs_path: &str) -> &str {
     abs_path.trim_start_matches('/')
@@ -39,6 +43,7 @@ struct ScanCacheKey {
 struct ScanSourceCacheEntry {
     metadata: OnceCell<Arc<CachedSourceMetadata>>,
     csv_header: OnceCell<Bytes>,
+    parquet_metadata: OnceCell<ArrowReaderMetadata>,
 }
 
 struct ScanCacheState {
@@ -147,6 +152,35 @@ impl ScanCache {
                 anyhow::bail!("Task cancelled while reading CSV header");
             }
             result = entry.csv_header.get_or_try_init(init) => result?,
+        };
+        Ok(cached.clone())
+    }
+
+    pub(super) async fn get_or_try_init_parquet_metadata<F, Fut>(
+        &self,
+        job_id: &str,
+        source_path: &str,
+        cancel: &CancellationToken,
+        init: F,
+    ) -> anyhow::Result<ArrowReaderMetadata>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<ArrowReaderMetadata>>,
+    {
+        ensure!(
+            !cancel.is_cancelled(),
+            "Task cancelled while reading Parquet metadata"
+        );
+        let entry = self.get_or_create_entry(job_id, source_path);
+        if let Some(cached) = entry.parquet_metadata.get() {
+            return Ok(cached.clone());
+        }
+        let cached = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                anyhow::bail!("Task cancelled while reading Parquet metadata");
+            }
+            result = entry.parquet_metadata.get_or_try_init(init) => result?,
         };
         Ok(cached.clone())
     }
@@ -264,6 +298,92 @@ impl SharedStorage {
     {
         self.scan_cache
             .get_or_try_init_csv_header(job_id, source_path, cancel, fetch)
+            .await
+    }
+
+    pub(super) async fn scan_parquet_metadata(
+        &self,
+        job_id: &str,
+        source_path: &str,
+        file_size: u64,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<ArrowReaderMetadata> {
+        self.scan_cache
+            .get_or_try_init_parquet_metadata(job_id, source_path, cancel, || async {
+                ensure!(
+                    file_size >= PARQUET_FOOTER_SIZE,
+                    "Parquet file {source_path} is too small ({file_size} bytes)"
+                );
+                let qfs = self.qfs().await?;
+                let key = opendal_path(source_path);
+                let tail_len = file_size.min(PARQUET_FOOTER_PREFETCH_BYTES);
+                let tail_start = file_size - tail_len;
+                let tail_bytes = qfs
+                    .read_with(key)
+                    .range(tail_start..file_size)
+                    .await?
+                    .to_bytes();
+                ensure!(
+                    tail_bytes.len() as u64 == tail_len,
+                    "Parquet footer tail read for {source_path} returned {} bytes, expected {tail_len}",
+                    tail_bytes.len()
+                );
+
+                let footer_tail = FooterTail::try_from(&tail_bytes[tail_bytes.len() - 8..])
+                    .with_context(|| format!("Invalid Parquet footer for {source_path}"))?;
+                ensure!(
+                    !footer_tail.is_encrypted_footer(),
+                    "Encrypted Parquet footer for {source_path} is not supported"
+                );
+
+                let metadata_len = footer_tail.metadata_length() as u64;
+                let total_footer_len = metadata_len
+                    .checked_add(PARQUET_FOOTER_SIZE)
+                    .context("Parquet footer length overflow")?;
+                ensure!(
+                    total_footer_len <= file_size,
+                    "Parquet footer length ({total_footer_len}) exceeds file size ({file_size}) for {source_path}"
+                );
+
+                let metadata_start = file_size - total_footer_len;
+                let metadata_end = file_size - PARQUET_FOOTER_SIZE;
+
+                let parquet_meta = if metadata_start >= tail_start {
+                    let rel_start = (metadata_start - tail_start) as usize;
+                    let rel_end = (metadata_end - tail_start) as usize;
+                    ParquetMetaDataReader::decode_metadata(&tail_bytes[rel_start..rel_end])
+                        .with_context(|| {
+                            format!("Failed to decode Parquet metadata for {source_path}")
+                        })?
+                } else {
+                    ensure!(
+                        !cancel.is_cancelled(),
+                        "Task cancelled while reading Parquet footer prefix"
+                    );
+                    let prefix_bytes = qfs
+                        .read_with(key)
+                        .range(metadata_start..tail_start)
+                        .await?
+                        .to_bytes();
+                    let expected_prefix = tail_start - metadata_start;
+                    ensure!(
+                        prefix_bytes.len() as u64 == expected_prefix,
+                        "Parquet footer prefix read for {source_path} returned {} bytes, expected {expected_prefix}",
+                        prefix_bytes.len()
+                    );
+                    let mut full_meta = Vec::with_capacity(metadata_len as usize);
+                    full_meta.extend_from_slice(&prefix_bytes);
+                    full_meta.extend_from_slice(&tail_bytes[..tail_bytes.len() - 8]);
+                    ParquetMetaDataReader::decode_metadata(&full_meta).with_context(|| {
+                        format!("Failed to decode Parquet metadata for {source_path}")
+                    })?
+                };
+
+                ArrowReaderMetadata::try_new(Arc::new(parquet_meta), ArrowReaderOptions::default())
+                    .with_context(|| {
+                        format!("Failed to build ArrowReaderMetadata for {source_path}")
+                    })
+            })
             .await
     }
 
@@ -725,6 +845,7 @@ mod tests {
                             source_path: "/data.csv".into(),
                             block_id: block_uuid,
                             is_last_block: is_last,
+                            row_group_index: None,
                         },
                     },
                 };
@@ -765,6 +886,7 @@ mod tests {
                     source_path: "/data.csv".into(),
                     block_id: block1_uuid,
                     is_last_block: false,
+                    row_group_index: None,
                 },
             },
         };

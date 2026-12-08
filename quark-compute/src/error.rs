@@ -6,6 +6,8 @@ pub enum ComputeError {
     Placeholder,
     #[error("Arrow error: {0}")]
     ArrowError(#[from] arrow::error::ArrowError),
+    #[error("Parquet error: {0}")]
+    ParquetError(#[from] parquet::errors::ParquetError),
     #[error("Column index out of bounds")]
     ColumnIndexOutOfBounds,
     #[error("Unsupported data type: {0}")]

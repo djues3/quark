@@ -8,6 +8,7 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 
 pub mod concat;
+pub mod parquet;
 pub mod structured;
 pub mod text;
 

@@ -37,6 +37,7 @@ fn source() -> plan::SourcePartition {
         source_path: "/input".into(),
         block_id: "block".into(),
         is_last_block: true,
+        row_group_index: None,
     }
 }
 

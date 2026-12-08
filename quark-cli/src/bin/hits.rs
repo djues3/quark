@@ -21,7 +21,7 @@ use tokio::io::{
 };
 
 #[derive(Parser)]
-#[command(about = "Upload or benchmark headerless Hits CSV on an existing Quark cluster")]
+#[command(about = "Upload or benchmark ClickBench Hits CSV/Parquet on an existing Quark cluster")]
 struct Args {
     #[arg(
         long,
@@ -38,9 +38,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Upload headerless ClickBench CSV (105 columns, no embedded newlines)
+    /// Upload ClickBench CSV (105 columns, headerless) or Parquet dataset
     Upload(UploadArgs),
-    /// Run supported queries against a previously uploaded CSV
+    /// Run supported queries against a previously uploaded CSV or Parquet dataset
     Analyze(AnalyzeArgs),
 }
 
@@ -60,9 +60,12 @@ struct UploadArgs {
 struct AnalyzeArgs {
     #[arg(long)]
     input: String,
-    /// Read five-column CSV: EventDate, UserID, URL, ResolutionWidth, AdvEngineID
+    /// Read five-column dataset: EventDate, UserID, URL, ResolutionWidth, AdvEngineID
     #[arg(long)]
     pruned: bool,
+    /// Read Parquet input instead of headerless CSV (auto-enabled when --input ends with .parquet)
+    #[arg(long)]
+    parquet: bool,
     /// One-based query numbers in the supplied ClickBench list.
     /// Defaults to all pruned-supported queries with `--pruned`, or all supported queries otherwise.
     #[arg(long, value_delimiter = ',', value_parser = hits::queries::parse_query)]
@@ -111,27 +114,28 @@ async fn create_run_directory(client: &mut CoordinatorClient) -> Result<String> 
     Ok(root)
 }
 
+fn is_parquet_path(path: impl AsRef<Path>) -> bool {
+    path.as_ref()
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+}
+
 async fn upload(args: &Args, options: &UploadArgs) -> Result<()> {
     let dataset = options
         .dataset
         .clone()
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../datasets/hits.csv"))
         .canonicalize()
-        .context("locate the Hits CSV (use --dataset PATH)")?;
-    ensure!(dataset.is_file(), "dataset must be a CSV file");
-    let mut file = tokio::fs::File::open(&dataset).await?;
-    let bytes = if let Some(rows) = options.rows {
-        // BlockWriter requires the exact byte count before allocating blocks.
-        // Scan with bounded memory, then upload directly from the same file.
-        println!("Locating the end of the first {rows} data rows...");
-        let (bytes, actual) = prefix_size(&mut BufReader::new(&mut file), rows.get()).await?;
-        file.rewind().await?;
-        println!("Selected {actual} data rows from {}", dataset.display());
-        bytes
-    } else {
-        file.metadata().await?.len()
-    };
-    ensure!(bytes > 0, "dataset must not be empty");
+        .context("locate the Hits dataset (use --dataset PATH)")?;
+    ensure!(dataset.is_file(), "dataset must be a file");
+    let is_parquet = is_parquet_path(&dataset);
+    if is_parquet {
+        ensure!(
+            options.rows.is_none(),
+            "--rows is only supported for CSV datasets, not Parquet"
+        );
+    }
+
     let block_size = options
         .block_size_mib
         .get()
@@ -140,12 +144,11 @@ async fn upload(args: &Args, options: &UploadArgs) -> Result<()> {
     let identity = ClientIdentity::new_client(u64::from(std::process::id()));
     let mut client = CoordinatorClient::connect(args.coordinator.clone(), identity).await?;
     let root = create_run_directory(&mut client).await?;
-    let input = format!("{root}/hits.csv");
-    println!(
-        "Uploading {:.1} MiB to {input} in {} MiB blocks",
-        bytes as f64 / 1048576.0,
-        options.block_size_mib
-    );
+    let input = if is_parquet {
+        format!("{root}/hits.parquet")
+    } else {
+        format!("{root}/hits.csv")
+    };
     let mut writer = BlockWriter::new(
         BlockWriterConfig::default()
             .with_coordinator(&args.coordinator)
@@ -153,20 +156,61 @@ async fn upload(args: &Args, options: &UploadArgs) -> Result<()> {
         identity,
     )
     .await?;
-    let upload_size = usize::try_from(bytes)?;
-    let bar = transfer_bar(bytes, "uploading");
-    bar.enable_steady_tick(Duration::from_millis(250));
-    let reader = ProgressReader::new(file.take(bytes), bar.clone());
-    let start = Instant::now();
-    let result = writer.upload_from_reader(reader, upload_size, &input).await;
-    let elapsed = start.elapsed();
-    // Clear on failure as well, before printing the error.
-    bar.finish_and_clear();
-    result.context("upload Hits data")?;
-    println!(
-        "Upload completed in {elapsed:?} ({:.2} MiB/s average)",
-        bytes as f64 / 1048576.0 / elapsed.as_secs_f64().max(f64::EPSILON)
-    );
+
+    let bytes = if is_parquet {
+        let bytes = tokio::fs::metadata(&dataset).await?.len();
+        ensure!(bytes > 0, "dataset must not be empty");
+        println!(
+            "Uploading Parquet {:.1} MiB to {input} in {} MiB blocks",
+            bytes as f64 / 1048576.0,
+            options.block_size_mib
+        );
+        let start = Instant::now();
+        writer
+            .upload_file(&dataset, &input)
+            .await
+            .context("upload Hits Parquet data")?;
+        let elapsed = start.elapsed();
+        println!(
+            "Upload completed in {elapsed:?} ({:.2} MiB/s average)",
+            bytes as f64 / 1048576.0 / elapsed.as_secs_f64().max(f64::EPSILON)
+        );
+        bytes
+    } else {
+        let mut file = tokio::fs::File::open(&dataset).await?;
+        let bytes = if let Some(rows) = options.rows {
+            // BlockWriter requires the exact byte count before allocating blocks.
+            // Scan with bounded memory, then upload directly from the same file.
+            println!("Locating the end of the first {rows} data rows...");
+            let (bytes, actual) = prefix_size(&mut BufReader::new(&mut file), rows.get()).await?;
+            file.rewind().await?;
+            println!("Selected {actual} data rows from {}", dataset.display());
+            bytes
+        } else {
+            file.metadata().await?.len()
+        };
+        ensure!(bytes > 0, "dataset must not be empty");
+        println!(
+            "Uploading {:.1} MiB to {input} in {} MiB blocks",
+            bytes as f64 / 1048576.0,
+            options.block_size_mib
+        );
+        let upload_size = usize::try_from(bytes)?;
+        let bar = transfer_bar(bytes, "uploading");
+        bar.enable_steady_tick(Duration::from_millis(250));
+        let reader = ProgressReader::new(file.take(bytes), bar.clone());
+        let start = Instant::now();
+        let result = writer.upload_from_reader(reader, upload_size, &input).await;
+        let elapsed = start.elapsed();
+        // Clear on failure as well, before printing the error.
+        bar.finish_and_clear();
+        result.context("upload Hits data")?;
+        println!(
+            "Upload completed in {elapsed:?} ({:.2} MiB/s average)",
+            bytes as f64 / 1048576.0 / elapsed.as_secs_f64().max(f64::EPSILON)
+        );
+        bytes
+    };
     // Scans need final block sizes, which are published by worker heartbeats.
     println!("Waiting for workers to publish source block sizes...");
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -228,8 +272,9 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
     let inode = client.stat(&options.input).await?;
     ensure!(
         matches!(inode.info, Some(proto::i_node::Info::FileInfo(_))),
-        "--input must be a remote CSV file"
+        "--input must be a remote file"
     );
+    let use_parquet = options.parquet || is_parquet_path(&options.input);
     let root = create_run_directory(&mut client).await?;
     println!("Analysis results: {root}");
     let ctx = QuarkContext::connect_with_identity(&args.coordinator, identity).await?;
@@ -243,7 +288,8 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
                     if warmup { "warmup" } else { "run" }
                 );
                 client.create_directory(&output).await?;
-                let dataset = hits::queries::build(&ctx, &options.input, query, options.pruned)?;
+                let dataset =
+                    hits::queries::build(&ctx, &options.input, query, options.pruned, use_parquet)?;
                 let start = Instant::now();
                 let job = dataset.save(&output, OutputFormat::JsonLines).await?;
                 println!(
@@ -395,5 +441,14 @@ mod tests {
         data.extend_from_slice(b"\nnot uploaded\n");
         let mut input = BufReader::with_capacity(32, data.as_slice());
         assert_eq!(prefix_size(&mut input, 1).await.unwrap(), (100_001, 1));
+    }
+
+    #[test]
+    fn parquet_extension_detection_is_case_insensitive() {
+        assert!(is_parquet_path("/hits/data.parquet"));
+        assert!(is_parquet_path("/hits/DATA.PARQUET"));
+        assert!(is_parquet_path("hits.Parquet"));
+        assert!(!is_parquet_path("/hits/hits.csv"));
+        assert!(!is_parquet_path("/hits/parquet"));
     }
 }

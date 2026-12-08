@@ -12,6 +12,7 @@ opendal = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 bytes = { workspace = true }
+parquet = { workspace = true }
 quark-client = { workspace = true }
 quark-compute = { workspace = true }
 quark-core = { workspace = true }

@@ -478,6 +478,7 @@ fn direct_lowering_maps_limit_sort_to_top_k_bare_limit_to_limit_and_rejects_bare
         source_path: "/data.csv".into(),
         block_id: "b0".into(),
         is_last_block: true,
+        row_group_index: None,
     };
     let sink = Sink::Save {
         path: "/out".into(),
@@ -611,6 +612,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
                 source_path: "/data.csv".into(),
                 block_id: format!("b-{idx}"),
                 is_last_block: idx == 1,
+                row_group_index: None,
             },
             shuffle: shuffle.clone(),
         },
@@ -689,6 +691,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
                     source_path: "/data.csv".into(),
                     block_id: "b-0".into(),
                     is_last_block: false,
+                    row_group_index: None,
                 },
                 shuffle: stage0_shuffle.clone(),
             },
@@ -711,6 +714,7 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
                     source_path: "/data.csv".into(),
                     block_id: "b-1".into(),
                     is_last_block: true,
+                    row_group_index: None,
                 },
                 shuffle: stage0_shuffle,
             },
@@ -804,6 +808,7 @@ fn prepare_scan_prunes_csv_under_partial_limit_and_skips_reducer_tasks() {
         source_path: "/hits.csv".into(),
         block_id: "b0".into(),
         is_last_block: true,
+        row_group_index: None,
     };
 
     // PartialLimit with Project prunes to just column 1 ("phrase")
@@ -934,6 +939,7 @@ fn final_aggregate_limit_applies_having_and_merge_limit_applies_post_project() {
                     source_path: "/data.csv".into(),
                     block_id: "b-0".into(),
                     is_last_block: true,
+                    row_group_index: None,
                 },
                 shuffle: stage0_shuffle,
             },

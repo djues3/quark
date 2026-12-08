@@ -201,6 +201,7 @@ mod tests {
                     source_path: "qfs://logs/app.log".to_string(),
                     block_id: "block-1".to_string(),
                     is_last_block: true,
+                    row_group_index: None,
                 },
             },
         };
@@ -246,6 +247,7 @@ mod tests {
             source_path: "/logs/app.log".into(),
             block_id: "block-0".into(),
             is_last_block: true,
+            row_group_index: None,
         };
         for kind in [
             PhysicalTaskKind::PartialLimit {

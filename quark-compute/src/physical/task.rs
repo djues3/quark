@@ -340,9 +340,9 @@ fn lower_scan_node(
         LogicalPlan::Lines { input } if matches!(input.as_ref(), LogicalPlan::TextFile { .. }) => {
             source_node(source, &quark_plan::line_schema())?
         }
-        LogicalPlan::Csv { schema, .. } | LogicalPlan::JsonLines { schema, .. } => {
-            source_node(source, schema)?
-        }
+        LogicalPlan::Csv { schema, .. }
+        | LogicalPlan::JsonLines { schema, .. }
+        | LogicalPlan::Parquet { schema, .. } => source_node(source, schema)?,
         LogicalPlan::Filter { input, predicate } => {
             let input: Arc<dyn ExecutionPlan> =
                 Arc::new(lower_scan_node(input, source, batch_size)?);

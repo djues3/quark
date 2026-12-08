@@ -74,6 +74,9 @@ pub struct SourcePartition {
     /// Last nominal block of the file. Scans may extend earlier partitions to
     /// complete their owned records; EOF terminates a final unterminated record.
     pub is_last_block: bool,
+    /// Row group index when scanning a Parquet file partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_group_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -235,6 +238,25 @@ mod tests {
             }
             let decoded: ShuffleInput = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
+    fn source_partition_row_group_index_round_trips() {
+        for row_group_index in [None, Some(0), Some(7)] {
+            let source = SourcePartition {
+                partition_index: 2,
+                source_path: "/data/hits.parquet".into(),
+                block_id: "block-2".into(),
+                is_last_block: false,
+                row_group_index,
+            };
+            let json = serde_json::to_string(&source).unwrap();
+            if row_group_index.is_none() {
+                assert!(!json.contains("row_group_index"));
+            }
+            let decoded: SourcePartition = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, source);
         }
     }
 }

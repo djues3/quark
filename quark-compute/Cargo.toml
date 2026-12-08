@@ -12,6 +12,7 @@ bytes = { workspace = true }
 csv = { workspace = true }
 hashbrown = { workspace = true }
 memchr = { workspace = true }
+parquet = { workspace = true }
 quark-plan = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }

@@ -21,24 +21,36 @@ pub fn parse_query(value: &str) -> Result<u8, String> {
     }
 }
 
-pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Dataset> {
+pub fn build(
+    ctx: &QuarkContext,
+    input: &str,
+    id: u8,
+    pruned: bool,
+    parquet: bool,
+) -> Result<Dataset> {
     if pruned && !PRUNED_SUPPORTED.contains(&id) {
         bail!(
-            "query {id} requires full-width Hits CSV and is not supported with --pruned (pruned queries: {PRUNED_SUPPORTED:?})"
+            "query {id} requires full-width Hits dataset and is not supported with --pruned (pruned queries: {PRUNED_SUPPORTED:?})"
         );
     }
-    let source = ctx.csv_with_options(
-        input,
-        if pruned {
-            schema::pruned_schema()
-        } else {
-            schema::schema()
-        },
-        CsvOptions {
-            has_header: false,
-            ..Default::default()
-        },
-    );
+    let schema = match (pruned, parquet) {
+        (true, true) => schema::parquet_pruned_schema(),
+        (true, false) => schema::pruned_schema(),
+        (false, true) => schema::parquet_schema(),
+        (false, false) => schema::schema(),
+    };
+    let source = if parquet {
+        ctx.parquet(input, schema)
+    } else {
+        ctx.csv_with_options(
+            input,
+            schema,
+            CsvOptions {
+                has_header: false,
+                ..Default::default()
+            },
+        )
+    };
     Ok(match id {
         1 => source
             .select(vec![])?
@@ -63,11 +75,11 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             ],
         )?,
         13 => source
-            .filter(col("SearchPhrase").is_not_null())?
+            .filter(non_empty("SearchPhrase"))?
             .aggregate([col("SearchPhrase")], [count().alias("count")])?
             .top_k([desc(col("count"))], 10)?,
         15 => source
-            .filter(col("SearchPhrase").is_not_null())?
+            .filter(non_empty("SearchPhrase"))?
             .aggregate(
                 [col("SearchEngineID"), col("SearchPhrase")],
                 [count().alias("count")],
@@ -106,11 +118,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(col("URL").contains("google"))?
             .aggregate([], [count().alias("count")])?,
         22 => source
-            .filter(
-                col("URL")
-                    .contains("google")
-                    .and(col("SearchPhrase").is_not_null()),
-            )?
+            .filter(col("URL").contains("google").and(non_empty("SearchPhrase")))?
             .aggregate(
                 [col("SearchPhrase")],
                 [min(col("URL")).alias("min_url"), count().alias("count")],
@@ -120,21 +128,21 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(col("URL").contains("google"))?
             .top_k([asc(col("EventTime"))], 10)?,
         25 => source
-            .filter(col("SearchPhrase").is_not_null())?
+            .filter(non_empty("SearchPhrase"))?
             .select([col("SearchPhrase"), col("EventTime")])?
             .top_k([asc(col("EventTime"))], 10)?
             .select([col("SearchPhrase")])?,
         26 => source
-            .filter(col("SearchPhrase").is_not_null())?
+            .filter(non_empty("SearchPhrase"))?
             .select([col("SearchPhrase")])?
             .top_k([asc(col("SearchPhrase"))], 10)?,
         27 => source
-            .filter(col("SearchPhrase").is_not_null())?
+            .filter(non_empty("SearchPhrase"))?
             .select([col("SearchPhrase"), col("EventTime")])?
             .top_k([asc(col("EventTime")), asc(col("SearchPhrase"))], 10)?
             .select([col("SearchPhrase")])?,
         28 => source
-            .filter(col("URL").is_not_null())?
+            .filter(non_empty("URL"))?
             .aggregate(
                 [col("CounterID")],
                 [avg(octet_length(col("URL"))).alias("l"), count().alias("c")],
@@ -142,7 +150,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(col("c").gt(100_000_i64))?
             .top_k([desc(col("l"))], 25)?,
         29 => source
-            .filter(col("Referer").is_not_null())?
+            .filter(non_empty("Referer"))?
             .aggregate(
                 [regexp_replace(
                     col("Referer"),
@@ -225,11 +233,10 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("DontCountHits").eq(0))
                     .and(col("IsRefresh").eq(0))
-                    .and(col("URL").is_not_null()),
+                    .and(non_empty("URL")),
             )?
             .aggregate([col("URL")], [count().alias("page_views")])?
             .top_k([desc(col("page_views"))], 10)?,
@@ -237,11 +244,10 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("DontCountHits").eq(0))
                     .and(col("IsRefresh").eq(0))
-                    .and(col("Title").is_not_null()),
+                    .and(non_empty("Title")),
             )?
             .aggregate([col("Title")], [count().alias("page_views")])?
             .top_k([desc(col("page_views"))], 10)?,
@@ -249,8 +255,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("IsRefresh").eq(0))
                     .and(col("IsLink").not_eq(0))
                     .and(col("IsDownload").eq(0)),
@@ -262,8 +267,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("IsRefresh").eq(0)),
             )?
             .aggregate(
@@ -287,8 +291,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("IsRefresh").eq(0))
                     .and(col("TraficSourceID").eq(-1).or(col("TraficSourceID").eq(6)))
                     .and(col("RefererHash").eq(3594120000172545465_i64)),
@@ -303,8 +306,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("IsRefresh").eq(0))
                     .and(col("DontCountHits").eq(0))
                     .and(col("URLHash").eq(2868770270353813622_i64)),
@@ -319,8 +321,7 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .filter(
                 col("CounterID")
                     .eq(62)
-                    .and(col("EventDate").gt_eq("2013-07-01"))
-                    .and(col("EventDate").lt_eq("2013-07-31"))
+                    .and(july_2013_event_date(parquet))
                     .and(col("IsRefresh").eq(0))
                     .and(col("DontCountHits").eq(0)),
             )?
@@ -335,4 +336,75 @@ pub fn build(ctx: &QuarkContext, input: &str, id: u8, pruned: bool) -> Result<Da
             .limit_with_offset(10, 1000)?,
         _ => bail!("unsupported query {id}"),
     })
+}
+
+fn non_empty(column: &str) -> Expr {
+    col(column).is_not_null().and(col(column).not_eq(""))
+}
+
+fn july_2013_event_date(parquet: bool) -> Expr {
+    if parquet {
+        // 2013-07-01 ..= 2013-07-31 in days since 1970-01-01 (matches hits.parquet UInt16 EventDate).
+        col("EventDate")
+            .gt_eq(15_887_i64)
+            .and(col("EventDate").lt_eq(15_917_i64))
+    } else {
+        col("EventDate")
+            .gt_eq("2013-07-01")
+            .and(col("EventDate").lt_eq("2013-07-31"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_client::{ClientIdentity, CoordinatorClient};
+
+    fn dummy_context() -> QuarkContext {
+        let channel = tonic::transport::Endpoint::from_static("http://[::1]:1").connect_lazy();
+        QuarkContext::from_coordinator(CoordinatorClient::from_channel(
+            channel,
+            ClientIdentity::new_client(1),
+        ))
+    }
+
+    fn contains_parquet_source(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Parquet { .. } => true,
+            LogicalPlan::TextFile { .. }
+            | LogicalPlan::Csv { .. }
+            | LogicalPlan::JsonLines { .. } => false,
+            LogicalPlan::Lines { input }
+            | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::WithColumn { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => contains_parquet_source(input),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_34_clickbench_queries_build_valid_parquet_plans() {
+        assert_eq!(SUPPORTED.len(), 34);
+        let ctx = dummy_context();
+        for &query in SUPPORTED {
+            let dataset = build(&ctx, "/hits/hits.parquet", query, false, true)
+                .unwrap_or_else(|err| panic!("query {query} failed to build Parquet plan: {err}"));
+            assert!(
+                contains_parquet_source(dataset.plan()),
+                "query {query} must use LogicalPlan::Parquet"
+            );
+        }
+        for &query in PRUNED_SUPPORTED {
+            let dataset = build(&ctx, "/hits/hits-pruned.parquet", query, true, true)
+                .unwrap_or_else(|err| {
+                    panic!("pruned query {query} failed to build Parquet plan: {err}")
+                });
+            assert!(
+                contains_parquet_source(dataset.plan()),
+                "pruned query {query} must use LogicalPlan::Parquet"
+            );
+        }
+    }
 }

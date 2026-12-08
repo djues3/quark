@@ -91,6 +91,7 @@ fn partial(
                 source_path: "/source".into(),
                 block_id: "block".into(),
                 is_last_block: true,
+                row_group_index: None,
             },
             shuffle: plan::ShuffleSpec {
                 partition_count: partitions,

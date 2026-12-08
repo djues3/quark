@@ -6,6 +6,7 @@ pub enum SourceFormat {
     Text,
     Csv(CsvOptions),
     JsonLines,
+    Parquet,
 }
 
 /// Options for CSV sources and sinks. Records must not contain embedded
@@ -46,6 +47,10 @@ pub enum LogicalPlan {
         options: CsvOptions,
     },
     JsonLines {
+        path: String,
+        schema: Schema,
+    },
+    Parquet {
         path: String,
         schema: Schema,
     },

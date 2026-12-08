@@ -7,7 +7,12 @@ use anyhow::{Context, ensure};
 use bytes::{Bytes, BytesMut};
 use quark_compute::{
     exec::source::BatchSource,
-    input::{FormatFramer, Framing, Partition, structured::StructuredFormat, text::TextFormat},
+    input::{
+        FormatFramer, Framing, Partition,
+        parquet::{ParquetBatchSource, SparseChunkReader, row_group_projected_byte_ranges},
+        structured::StructuredFormat,
+        text::TextFormat,
+    },
     physical::CsvScanProjection,
 };
 use quark_plan::{LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleInput};
@@ -21,9 +26,10 @@ const EXTENSION_SIZE: u64 = 64 * 1024;
 
 fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     match plan {
-        LogicalPlan::TextFile { .. } | LogicalPlan::JsonLines { .. } | LogicalPlan::Csv { .. } => {
-            Ok(plan)
-        }
+        LogicalPlan::TextFile { .. }
+        | LogicalPlan::JsonLines { .. }
+        | LogicalPlan::Csv { .. }
+        | LogicalPlan::Parquet { .. } => Ok(plan),
         LogicalPlan::Lines { input }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
@@ -58,6 +64,57 @@ pub(super) async fn scan(
         .await?;
     let qfs = storage.qfs().await?;
     let source_key = opendal_path(&source.source_path);
+    let file_size = metadata.offsets.file_end();
+    if let LogicalPlan::Parquet { schema, .. } = logical_source {
+        let row_group_index = source
+            .row_group_index
+            .context("Parquet scan task missing row_group_index")?;
+        let arrow_metadata = storage
+            .scan_parquet_metadata(&task.job_id, &source.source_path, file_size, cancel)
+            .await?;
+        // `prepare_scan` already pruned `LogicalPlan::Parquet.schema` in-place to the
+        // exact required columns (including an empty schema for `COUNT(*)`).
+        let col_names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        let projected_columns = col_names.len();
+        let ranges = row_group_projected_byte_ranges(
+            arrow_metadata.metadata(),
+            row_group_index,
+            &col_names,
+        )?;
+        let mut chunks = Vec::with_capacity(ranges.len());
+        let mut fetched_bytes = 0u64;
+        for range in &ranges {
+            ensure!(
+                !cancel.is_cancelled(),
+                "Task cancelled during Parquet scan acquisition"
+            );
+            let bytes = qfs
+                .read_with(source_key)
+                .range(range.clone())
+                .await?
+                .to_bytes();
+            let expected = range.end - range.start;
+            ensure!(
+                bytes.len() as u64 == expected,
+                "Parquet range {range:?} returned {} bytes, expected {expected}",
+                bytes.len()
+            );
+            fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
+            chunks.push((range.start, bytes));
+        }
+        let reader = SparseChunkReader::try_new(file_size, chunks)?;
+        let batch_source =
+            ParquetBatchSource::try_new(reader, arrow_metadata, row_group_index, schema, 8192)?;
+        info!(
+            row_group_index,
+            projected_columns,
+            fetched_ranges = ranges.len(),
+            fetched_bytes,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Parquet scan input acquired"
+        );
+        return Ok(Box::new(batch_source));
+    }
     let index = source.partition_index as usize;
     let block = metadata
         .response
@@ -75,7 +132,6 @@ pub(super) async fn scan(
         .context("Source partition no longer exists")?;
     let start = block_range.start;
     let end = block_range.end;
-    let file_size = metadata.offsets.file_end();
     // Header lookup is independent of source partition ownership. It can span
     // multiple blocks, and is coalesced per (job_id, source_path) on this worker.
     let header = if matches!(&logical_source, LogicalPlan::Csv { options, .. } if options.has_header)
@@ -119,6 +175,9 @@ pub(super) async fn scan(
             &header,
             size,
         )?),
+        LogicalPlan::Parquet { .. } => {
+            unreachable!("Parquet sources are handled above")
+        }
         _ => unreachable!("source_plan returns only sources"),
     };
     let prefix = u64::from(start > 0);
