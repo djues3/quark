@@ -24,18 +24,19 @@ impl Format {
         }
     }
 
-    fn write(self, out: &mut impl Write, result: &SqlQueryResult) -> Result<()> {
-        match self {
-            Self::Table => table::write(out, result)?,
+    fn write(self, out: &mut impl Write, result: &SqlQueryResult) -> Result<Option<usize>> {
+        let shown = match self {
+            Self::Table => Some(table::write(out, result)?.shown_columns),
             Self::Jsonl => {
                 for row in &result.rows {
                     serde_json::to_writer(&mut *out, row)?;
                     writeln!(out)?;
                 }
+                None
             }
-        }
+        };
         out.flush()?;
-        Ok(())
+        Ok(shown)
     }
 }
 
@@ -78,12 +79,16 @@ pub async fn run(
     for (idx, dataset) in datasets.into_iter().enumerate() {
         let q_started = Instant::now();
         let result = session.execute_dataset(dataset).await?;
-        format.write(&mut io::stdout().lock(), &result)?;
+        let shown_columns = format.write(&mut io::stdout().lock(), &result)?;
         let started = if count == 1 { total_started } else { q_started };
         let rows = result.rows.len();
         let columns = result.schema.fields().len();
         let row_label = if rows == 1 { "row" } else { "rows" };
         let column_label = if columns == 1 { "column" } else { "columns" };
+        let shown_note = match shown_columns {
+            Some(shown) if shown < columns => format!(" ({shown} shown)"),
+            _ => String::new(),
+        };
         let job = if verbose {
             format!(" (job {})", result.job_id)
         } else {
@@ -93,7 +98,7 @@ pub async fn run(
             eprint!("[{}/{}] ", idx + 1, count);
         }
         eprintln!(
-            "{rows} {row_label} · {columns} {column_label} · {:.3}s{job}",
+            "{rows} {row_label} · {columns} {column_label}{shown_note} · {:.3}s{job}",
             started.elapsed().as_secs_f64()
         );
     }
@@ -152,5 +157,67 @@ mod tests {
         let table = std::str::from_utf8(&out).unwrap();
         assert_eq!(table.lines().count(), 4);
         assert!(table.contains("timestamp"));
+    }
+
+    #[test]
+    fn wide_table_elides_middle_columns_and_truncates_long_cells() {
+        let fields: Vec<Field> = (0..90)
+            .map(|i| {
+                Field::new(
+                    format!("SUM(ResolutionWidth + {i})"),
+                    DataType::Int64,
+                    false,
+                )
+            })
+            .collect();
+        let mut row = serde_json::Map::new();
+        for i in 0..90 {
+            row.insert(
+                format!("SUM(ResolutionWidth + {i})"),
+                json!(151_345_005_230_i64 + i),
+            );
+        }
+        let result = SqlQueryResult {
+            schema: Schema::new(fields).unwrap(),
+            rows: vec![row],
+            job_id: "job".into(),
+        };
+
+        let mut out = Vec::new();
+        let stats = table::write_with_max_width(&mut out, &result, 100).unwrap();
+        assert!(stats.shown_columns < 90);
+        assert!(stats.shown_columns >= 2);
+
+        let rendered = std::str::from_utf8(&out).unwrap();
+        let lines: Vec<_> = rendered.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert!(lines.iter().all(|l| l.width() == lines[0].width()));
+        assert!(
+            lines[0].width() <= 100,
+            "rendered width {} exceeded 100:\n{rendered}",
+            lines[0].width()
+        );
+        assert!(lines[1].contains("SUM(ResolutionWidth + 0)"));
+        assert!(lines[1].contains("│ … │"));
+        assert!(lines[1].contains("SUM(ResolutionWidth + 89)"));
+
+        // Long string cells are truncated cleanly without breaking border alignment.
+        let long_result = SqlQueryResult {
+            schema: Schema::new([Field::new("url", DataType::Utf8, false)]).unwrap(),
+            rows: vec![
+                json!({"url": format!("https://example.com/{}", "a".repeat(200))})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ],
+            job_id: "job".into(),
+        };
+        out.clear();
+        table::write_with_max_width(&mut out, &long_result, 80).unwrap();
+        let rendered = std::str::from_utf8(&out).unwrap();
+        let lines: Vec<_> = rendered.lines().collect();
+        assert!(lines.iter().all(|l| l.width() == lines[0].width()));
+        assert!(lines[0].width() <= 80);
+        assert!(lines[4].contains('…'));
     }
 }
