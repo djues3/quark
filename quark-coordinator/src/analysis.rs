@@ -4,6 +4,7 @@ mod planner;
 mod scheduler;
 mod summary;
 mod validation;
+mod zone_map;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};

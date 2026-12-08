@@ -21,6 +21,7 @@ use crate::{BlockId, WorkerId};
 use super::validation::{
     CorePlan, decompose_plan, is_parquet_source, source_path, validate_supported_plan,
 };
+use super::zone_map;
 use super::{
     AnalysisError, AnalysisJobManager, DEFAULT_SHUFFLE_PARTITIONS, PreparedJob, StageState,
     TaskKind, TaskState, stage_task_id,
@@ -83,7 +84,7 @@ impl AnalysisJobManager {
         }
 
         let source_partitions = if is_parquet_source(&plan.input) {
-            self.plan_parquet_partitions(source_path, &source_blocks, blocks, cluster)
+            self.plan_parquet_partitions(source_path, &plan.input, &source_blocks, blocks, cluster)
                 .await?
         } else {
             let block_count = source_blocks.len();
@@ -140,6 +141,7 @@ impl AnalysisJobManager {
     async fn plan_parquet_partitions(
         &self,
         source_path: &str,
+        logical_plan: &LogicalPlan,
         source_blocks: &[BlockId],
         blocks: &BlockManager,
         cluster: &Registry,
@@ -168,14 +170,42 @@ impl AnalysisJobManager {
             .await?;
 
         let num_row_groups = metadata.num_row_groups();
-        let mut partitions = Vec::with_capacity(num_row_groups);
-        for rg_idx in 0..num_row_groups {
+        let filters = zone_map::extract_scan_filters(logical_plan);
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let surviving_row_groups: Vec<usize> = if filters.is_empty() {
+            (0..num_row_groups).collect()
+        } else {
+            (0..num_row_groups)
+                .filter(|&rg_idx| {
+                    zone_map::row_group_may_match(
+                        metadata.row_group(rg_idx),
+                        schema_descr,
+                        &filters,
+                    )
+                })
+                .collect()
+        };
+
+        let surviving_count = surviving_row_groups.len();
+        let pruned_row_groups = num_row_groups - surviving_count;
+        if pruned_row_groups > 0 {
+            info!(
+                source_path,
+                total_row_groups = num_row_groups,
+                surviving_row_groups = surviving_count,
+                pruned_row_groups,
+                "Pruned Parquet row groups via zone maps"
+            );
+        }
+
+        let mut partitions = Vec::with_capacity(surviving_count);
+        for (partition_idx, rg_idx) in surviving_row_groups.into_iter().enumerate() {
             let primary_block_idx =
                 select_row_group_primary_block(&metadata, rg_idx, &offsets, file_size);
             partitions.push(PlannedSourcePartition {
-                partition_index: rg_idx as u32,
+                partition_index: partition_idx as u32,
                 block_id: source_blocks[primary_block_idx],
-                is_last_block: rg_idx + 1 == num_row_groups,
+                is_last_block: partition_idx + 1 == surviving_count,
                 row_group_index: Some(rg_idx),
             });
         }
@@ -184,7 +214,9 @@ impl AnalysisJobManager {
             source_path,
             file_size,
             blocks = source_blocks.len(),
-            row_groups = num_row_groups,
+            total_row_groups = num_row_groups,
+            surviving_row_groups = surviving_count,
+            pruned_row_groups,
             "Planned Parquet row-group partitions"
         );
         Ok(partitions)
