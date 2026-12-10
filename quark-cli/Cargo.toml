@@ -14,6 +14,7 @@ jiff = { workspace = true }
 quark-client = { workspace = true }
 quark-core = { workspace = true }
 quark-sql = { workspace = true }
+rustyline = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

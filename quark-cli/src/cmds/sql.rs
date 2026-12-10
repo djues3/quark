@@ -7,6 +7,7 @@ use quark_sql::{SqlQueryResult, SqlSession};
 
 use super::ClientConfig;
 
+mod repl;
 mod table;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -50,13 +51,14 @@ pub async fn run(
 ) -> Result<()> {
     let sql = match (file, query) {
         (Some(_), Some(_)) => bail!("specify either a SQL query argument or --file, not both"),
-        (None, None) => bail!("missing SQL query: pass a query string or --file <PATH>"),
-        (Some(path), None) => std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read SQL file `{}`", path.display()))?,
-        (None, Some(q)) => q,
+        (Some(path), None) => Some(
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read SQL file `{}`", path.display()))?,
+        ),
+        (None, Some(q)) => Some(q),
+        (None, None) => None,
     };
 
-    let total_started = Instant::now();
     let mut session =
         SqlSession::connect_with_identity(config.coordinator.clone(), config.identity).await?;
 
@@ -74,7 +76,20 @@ pub async fn run(
     }
 
     let format = format.unwrap_or_else(|| Format::for_terminal(io::stdout().is_terminal()));
-    let datasets = session.prepare_all(&sql).await?;
+    match sql {
+        Some(sql) => execute_and_render(&mut session, &sql, format, verbose).await,
+        None => repl::run_repl(&mut session, &config.coordinator, format, verbose).await,
+    }
+}
+
+pub(super) async fn execute_and_render(
+    session: &mut SqlSession,
+    sql: &str,
+    format: Format,
+    verbose: bool,
+) -> Result<()> {
+    let total_started = Instant::now();
+    let datasets = session.prepare_all(sql).await?;
     let count = datasets.len();
     for (idx, dataset) in datasets.into_iter().enumerate() {
         let q_started = Instant::now();

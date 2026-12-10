@@ -41,7 +41,7 @@ enum Command {
     /// Print a remote file to stdout
     Cat { remote: String },
 
-    /// Run one or more semicolon-separated SQL queries against Parquet or registered tables
+    /// Run SQL queries or launch an interactive SQL REPL when no query/--file is given
     Sql {
         /// Register table mappings as NAME=REMOTE_PATH (repeatable)
         #[arg(short = 't', long = "table", value_name = "NAME=PATH")]
