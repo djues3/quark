@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["pyquark"]
 members = [
   "quark-cli",
   "quark-client",
