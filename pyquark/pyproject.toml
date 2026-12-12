@@ -9,3 +9,4 @@ requires-python = ">=3.10"
 
 [project.optional-dependencies]
 test = ["pytest", "pyarrow"]
+differential = ["pytest", "pyarrow", "duckdb>=1.2"]

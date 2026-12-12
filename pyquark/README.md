@@ -45,3 +45,27 @@ zero after an upload.
 Connections share one Tokio runtime and each has its own catalog. Schema tuples contain the column name,
 Quark type name and nullable flag. SQL calls on one connection run serially
 and materialize all rows as Python dictionaries.
+
+## Differential tests
+
+Use a standard CPython venv for DuckDB if your free-threaded interpreter
+has no compatible wheel. With the local cluster running, execute the
+following from this directory in the activated venv.
+
+```sh
+uv pip install maturin pytest pyarrow 'duckdb>=1.2'
+maturin develop --locked
+QUARK_TEST_COORDINATOR='http://[::1]:50000' python -m pytest -q tests/test_differential.py
+```
+
+The suite generates a small Parquet file for each layout and compares
+DuckDB's local queries with Quark's results on an uploaded copy. It includes
+selected ClickBench queries from the repository's `queries.sql`. No external
+dataset is needed. The live cases skip when DuckDB or the coordinator address
+is missing. To investigate a mismatch, use pytest's `-k` with the query and
+layout, for example `-k 'Q13 and multi-block'`.
+
+For unordered results the comparison preserves duplicate counts. Use a
+deterministic order for floating-point aggregates and for queries with a
+limit. Floating-point comparisons use relative tolerance 1e-9 and absolute
+tolerance 1e-12.
