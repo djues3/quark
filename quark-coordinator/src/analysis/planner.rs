@@ -83,22 +83,30 @@ impl AnalysisJobManager {
             (CorePlan::Scan(_), None) => {}
         }
 
-        let source_partitions = if is_parquet_source(&plan.input) {
-            self.plan_parquet_partitions(source_path, &plan.input, &source_blocks, blocks, cluster)
+        let (source_partitions, total_row_groups, pruned_row_groups) =
+            if is_parquet_source(&plan.input) {
+                self.plan_parquet_partitions(
+                    source_path,
+                    &plan.input,
+                    &source_blocks,
+                    blocks,
+                    cluster,
+                )
                 .await?
-        } else {
-            let block_count = source_blocks.len();
-            source_blocks
-                .into_iter()
-                .enumerate()
-                .map(|(partition_index, block_id)| PlannedSourcePartition {
-                    partition_index: partition_index as u32,
-                    block_id,
-                    is_last_block: partition_index + 1 == block_count,
-                    row_group_index: None,
-                })
-                .collect()
-        };
+            } else {
+                let block_count = source_blocks.len();
+                let partitions = source_blocks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(partition_index, block_id)| PlannedSourcePartition {
+                        partition_index: partition_index as u32,
+                        block_id,
+                        is_last_block: partition_index + 1 == block_count,
+                        row_group_index: None,
+                    })
+                    .collect();
+                (partitions, 0, 0)
+            };
 
         // Filesystem preparation and Parquet footer reads are async; placement is
         // synchronous. Serialize placement against other submissions and task
@@ -106,7 +114,7 @@ impl AnalysisJobManager {
         // succeeds.
         let mut loads = self.worker_loads.lock().expect("worker load lock poisoned");
         let mut planned_loads = loads.clone();
-        let prepared = plan_physical_tasks(
+        let mut prepared = plan_physical_tasks(
             job_id,
             plan,
             source_path,
@@ -115,6 +123,8 @@ impl AnalysisJobManager {
             cluster,
             &mut planned_loads,
         )?;
+        prepared.total_row_groups = total_row_groups;
+        prepared.pruned_row_groups = pruned_row_groups;
         *loads = planned_loads;
         // Do not keep the placement lock while emitting assignment logs.
         drop(loads);
@@ -145,7 +155,7 @@ impl AnalysisJobManager {
         source_blocks: &[BlockId],
         blocks: &BlockManager,
         cluster: &Registry,
-    ) -> Result<Vec<PlannedSourcePartition>, AnalysisError> {
+    ) -> Result<(Vec<PlannedSourcePartition>, u64, u64), AnalysisError> {
         if source_blocks.is_empty() {
             return Err(AnalysisError::UnsupportedSource(format!(
                 "Parquet source {source_path} is empty"
@@ -219,7 +229,7 @@ impl AnalysisJobManager {
             pruned_row_groups,
             "Planned Parquet row-group partitions"
         );
-        Ok(partitions)
+        Ok((partitions, num_row_groups as u64, pruned_row_groups as u64))
     }
 
     async fn read_parquet_metadata(
@@ -692,10 +702,14 @@ fn plan_scan_write_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
     Ok(PreparedJob {
+        total_row_groups: 0,
+        pruned_row_groups: 0,
         tasks,
         stages: vec![StageState {
             stage_id: 0,
@@ -777,6 +791,8 @@ fn plan_aggregate_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
@@ -826,10 +842,14 @@ fn plan_aggregate_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
     Ok(PreparedJob {
+        total_row_groups: 0,
+        pruned_row_groups: 0,
         tasks,
         stages: vec![
             StageState {
@@ -928,6 +948,8 @@ fn plan_scan_limit_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
@@ -972,9 +994,13 @@ fn plan_scan_limit_tasks(
         started_at: None,
         error: None,
         result_size_bytes: 0,
+        metrics: None,
+        attempts: 0,
     });
 
     Ok(PreparedJob {
+        total_row_groups: 0,
+        pruned_row_groups: 0,
         tasks,
         stages: vec![
             StageState {
@@ -1084,6 +1110,8 @@ fn plan_aggregate_limit_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
@@ -1134,6 +1162,8 @@ fn plan_aggregate_limit_tasks(
             started_at: None,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         });
     }
 
@@ -1177,9 +1207,13 @@ fn plan_aggregate_limit_tasks(
         started_at: None,
         error: None,
         result_size_bytes: 0,
+        metrics: None,
+        attempts: 0,
     });
 
     Ok(PreparedJob {
+        total_row_groups: 0,
+        pruned_row_groups: 0,
         tasks,
         stages: vec![
             StageState {

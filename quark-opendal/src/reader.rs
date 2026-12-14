@@ -63,6 +63,7 @@ impl oio::StreamRead for QuarkReader {
         range: BytesRange,
     ) -> opendal_core::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let (response, buffer) = self.read_range(range).await?;
+        crate::metrics::record_remote(buffer.len());
         Ok((response, Box::new(buffer)))
     }
 }

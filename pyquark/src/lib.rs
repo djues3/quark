@@ -330,6 +330,16 @@ impl Connection {
         rows(py, result)
     }
 
+    /// Return the rows and the coordinator profile from the same execution.
+    fn execute_with_metrics(&self, py: Python<'_>, sql: &str) -> PyResult<(Rows, Py<PyDict>)> {
+        let result = run(py, async { self.session.lock().await.execute(sql).await })?;
+        let profile = PyDict::new(py);
+        profile.set_item("job_id", &result.job_id)?;
+        profile.set_item("metrics", value(py, serde_json::json!(result.metrics))?)?;
+        profile.set_item("tasks", value(py, serde_json::json!(result.tasks))?)?;
+        Ok((rows(py, result)?, profile.unbind()))
+    }
+
     fn execute_all(&self, py: Python<'_>, sql: &str) -> PyResult<Vec<Rows>> {
         let results = run(py, async {
             self.session.lock().await.execute_all(sql).await

@@ -236,6 +236,42 @@ async fn parquet_zone_map_prunes_disjoint_zero_match_or_and_null_row_groups() {
     let base_status = wait_success(&cluster, &base_job.job_id).await;
     assert_eq!(stage0_task_count(&base_status), 6);
     assert_eq!(base_status.tasks.len(), 7);
+    let metrics = base_status.metrics.as_ref().unwrap();
+    assert_eq!(metrics.total_row_groups, 6);
+    assert_eq!(metrics.pruned_row_groups, 0);
+    assert_eq!(metrics.retries, 0);
+    assert!(metrics.elapsed_us > 0);
+    let totals = metrics.totals.unwrap();
+    assert_eq!(totals.scan_rows, 30);
+    assert_eq!(totals.output_rows, 7);
+    assert_eq!(totals.shuffle_rows_read, 6);
+    assert_eq!(totals.shuffle_rows_written, 6);
+    assert!(totals.shuffle_bytes_written > 0);
+    assert_eq!(totals.shuffle_bytes_read, totals.shuffle_bytes_written);
+    assert_eq!(
+        metrics
+            .workers
+            .iter()
+            .map(|w| w.completed_tasks)
+            .sum::<u32>(),
+        7
+    );
+    assert_eq!(
+        metrics
+            .workers
+            .iter()
+            .map(|w| w.totals.unwrap().execution_time_us)
+            .sum::<u64>(),
+        totals.execution_time_us
+    );
+    assert!(
+        base_status
+            .tasks
+            .iter()
+            .all(|t| t.attempts == 1 && t.metrics.is_some())
+    );
+    let again = wait_success(&cluster, &base_job.job_id).await;
+    assert_eq!(again.metrics, base_status.metrics);
     assert_eq!(
         read_output_lines(&cluster, &base_out, true).await,
         vec!["{\"cnt\":30}"]
@@ -265,6 +301,12 @@ async fn parquet_zone_map_prunes_disjoint_zero_match_or_and_null_row_groups() {
         and_scan_status.tasks
     );
     assert_eq!(and_scan_status.tasks.len(), 1);
+    let metrics = and_scan_status.metrics.as_ref().unwrap();
+    assert_eq!(metrics.pruned_row_groups, 5);
+    let totals = metrics.totals.unwrap();
+    assert_eq!(totals.scan_rows, 5);
+    assert_eq!(totals.output_rows, 2);
+    assert!(totals.local_bytes_read + totals.remote_bytes_read > 0);
     assert_eq!(
         read_output_lines(&cluster, &and_scan_out, true).await,
         vec![
@@ -338,6 +380,10 @@ async fn parquet_zone_map_prunes_disjoint_zero_match_or_and_null_row_groups() {
         .unwrap();
     let zero_scan_status = wait_success(&cluster, &zero_scan_job.job_id).await;
     assert_eq!(zero_scan_status.tasks.len(), 0);
+    let metrics = zero_scan_status.metrics.as_ref().unwrap();
+    assert_eq!(metrics.pruned_row_groups, 6);
+    assert_eq!(metrics.totals, Some(proto::TaskMetrics::default()));
+    assert!(metrics.workers.is_empty());
     assert!(
         read_output_lines(&cluster, &zero_scan_out, true)
             .await

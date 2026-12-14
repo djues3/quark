@@ -406,6 +406,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
             .count() as u32;
 
         Ok(Response::new(GetAnalysisJobResponse {
+            metrics: Some(job.query_metrics(&tasks)),
             job_id: job.job_id,
             status: job.status as i32,
             total_tasks: job.task_ids.len() as u32,

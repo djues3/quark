@@ -28,6 +28,12 @@ use uuid::Uuid;
 const EXTENSION_SIZE: u64 = 64 * 1024;
 const PARQUET_BATCH_SIZE: usize = 8192;
 
+#[derive(Default)]
+pub(super) struct ScanStats {
+    pub rows: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub direct_local_bytes: u64,
+}
+
 async fn fetch_parquet_ranges(
     qfs: &opendal::Operator,
     source_key: &str,
@@ -78,6 +84,7 @@ fn source_plan(plan: &LogicalPlan) -> anyhow::Result<&LogicalPlan> {
     block_id = tracing::field::Empty, source_path = tracing::field::Empty,
 ))]
 pub(super) async fn scan(
+    stats: &mut ScanStats,
     storage: &SharedStorage,
     task: &PhysicalTaskPlan,
     projection: Option<&ScanProjection>,
@@ -110,6 +117,11 @@ pub(super) async fn scan(
             .metadata()
             .row_group(row_group_index)
             .num_rows();
+        // Count candidates before pushed filters, even for metadata-only COUNT(*).
+        stats.rows.store(
+            total_rg_rows.try_into()?,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // `prepare_scan` already pruned `LogicalPlan::Parquet.schema` in-place to the
         // exact required output columns (including an empty schema for `COUNT(*)`).
         let col_names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
@@ -338,6 +350,7 @@ pub(super) async fn scan(
         local.len() as u64 == block.size,
         "Local analysis block size differs from file metadata"
     );
+    stats.direct_local_bytes = block.size;
     for chunk in local {
         buf.extend_from_slice(chunk.as_ref());
     }
@@ -370,7 +383,10 @@ pub(super) async fn scan(
                     extension_reads,
                     "Analysis scan input acquired and framed"
                 );
-                return Ok(source);
+                return Ok(Box::new(quark_compute::exec::source::CountingSource {
+                    inner: source,
+                    rows: stats.rows.clone(),
+                }));
             }
             Framing::NeedsMoreData(_) => {
                 ensure!(read_end < file_size, "Framer requested data beyond EOF");
@@ -704,10 +720,16 @@ mod tests {
             },
         };
         let proj0 = prepare_scan(&mut rg0_select_star).unwrap().unwrap();
-        let src0 = scan(&shared_storage, &rg0_select_star, Some(&proj0), &cancel)
-            .with_subscriber(dispatch.clone())
-            .await
-            .unwrap();
+        let src0 = scan(
+            &mut Default::default(),
+            &shared_storage,
+            &rg0_select_star,
+            Some(&proj0),
+            &cancel,
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
         let rows0: usize = src0.open().unwrap().map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(rows0, 0);
 
@@ -739,10 +761,16 @@ mod tests {
             },
         };
         let proj1 = prepare_scan(&mut rg1_select_star).unwrap().unwrap();
-        let src1 = scan(&shared_storage, &rg1_select_star, Some(&proj1), &cancel)
-            .with_subscriber(dispatch.clone())
-            .await
-            .unwrap();
+        let src1 = scan(
+            &mut Default::default(),
+            &shared_storage,
+            &rg1_select_star,
+            Some(&proj1),
+            &cancel,
+        )
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
         let rows1: usize = src1.open().unwrap().map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(rows1, 2);
 
@@ -776,10 +804,16 @@ mod tests {
             },
         };
         let proj2 = prepare_scan(&mut rg0_count_star).unwrap().unwrap();
-        let src2 = scan(&shared_storage, &rg0_count_star, Some(&proj2), &cancel)
-            .with_subscriber(dispatch)
-            .await
-            .unwrap();
+        let src2 = scan(
+            &mut Default::default(),
+            &shared_storage,
+            &rg0_count_star,
+            Some(&proj2),
+            &cancel,
+        )
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
         assert!(src2.schema().fields().is_empty());
         let rows2: usize = src2.open().unwrap().map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(rows2, 4);

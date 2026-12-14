@@ -69,6 +69,9 @@ pub struct JobState {
     pub error: Option<String>,
     /// Submission time for coordinator-side end-to-end job timing.
     pub submitted_at: Instant,
+    pub elapsed: Option<Duration>,
+    pub total_row_groups: u64,
+    pub pruned_row_groups: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +99,8 @@ pub struct TaskState {
     pub started_at: Option<Instant>,
     pub error: Option<String>,
     pub result_size_bytes: u64,
+    pub metrics: Option<proto::TaskMetrics>,
+    pub attempts: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +116,8 @@ pub enum TaskKind {
 #[derive(Clone, Debug)]
 pub(super) struct PreparedJob {
     pub(super) tasks: Vec<TaskState>,
+    pub(super) total_row_groups: u64,
+    pub(super) pruned_row_groups: u64,
     pub(super) stages: Vec<StageState>,
 }
 
@@ -271,6 +278,12 @@ impl AnalysisJobManager {
                         .map(|task| task.task_id.clone())
                         .collect(),
                     stages: prepared_job.stages.clone(),
+                    elapsed: prepared_job
+                        .tasks
+                        .is_empty()
+                        .then(|| submitted_at.elapsed()),
+                    total_row_groups: prepared_job.total_row_groups,
+                    pruned_row_groups: prepared_job.pruned_row_groups,
                     error: None,
                     submitted_at,
                 },
@@ -281,6 +294,9 @@ impl AnalysisJobManager {
                     status: proto::AnalysisJobStatus::Failed,
                     task_ids: Vec::new(),
                     stages: Vec::new(),
+                    elapsed: Some(submitted_at.elapsed()),
+                    total_row_groups: 0,
+                    pruned_row_groups: 0,
                     error: Some(error.to_string()),
                     submitted_at,
                 },
@@ -466,6 +482,7 @@ mod tests {
 
     pub(super) fn empty_task_result(task_id: String) -> proto::TaskResult {
         proto::TaskResult {
+            metrics: None,
             task_id,
             result_data: Vec::new(),
             result_size_bytes: 0,
@@ -508,6 +525,7 @@ mod tests {
             panic!("expected partial")
         };
         proto::TaskResult {
+            metrics: None,
             task_id: command.task_id.clone(),
             result_data: vec![],
             result_size_bytes: 16 * partitions.len() as u64,
@@ -602,6 +620,34 @@ mod tests {
             manager.get_job(&state.job_id).unwrap().status,
             proto::AnalysisJobStatus::Running
         );
+    }
+
+    #[tokio::test]
+    async fn task_metrics_ignore_replays_and_count_only_redispatches() {
+        let (manager, state, commands) = aggregate_fixture(1, true).await;
+        let mut result = partial_result(&commands[0], &[0]);
+        result.metrics = Some(proto::TaskMetrics {
+            scan_rows: 15,
+            execution_time_us: 100,
+            ..Default::default()
+        });
+        manager.handle_task_result(result.clone()).await;
+        result.metrics.as_mut().unwrap().scan_rows = 999;
+        manager.handle_task_result(result).await;
+
+        let mut summaries = manager.task_summaries(&state);
+        let metrics = state.query_metrics(&summaries);
+        assert_eq!(metrics.retries, 0);
+        assert_eq!(metrics.totals.unwrap().scan_rows, 15);
+        assert_eq!(metrics.workers.len(), 1);
+        assert_eq!(metrics.workers[0].completed_tasks, 1);
+        assert_eq!(metrics.workers[0].totals, metrics.totals);
+
+        // Model a future scheduler redispatching one logical task twice.
+        summaries[0].attempts = 3;
+        let retried = state.query_metrics(&summaries);
+        assert_eq!(retried.retries, 2);
+        assert_eq!(retried.totals, metrics.totals);
     }
 
     #[tokio::test]
@@ -1056,6 +1102,7 @@ mod tests {
 
         manager
             .handle_task_result(proto::TaskResult {
+                metrics: None,
                 task_id: initial_commands[0].task_id.clone(),
                 result_data: Vec::new(),
                 result_size_bytes: 16,
@@ -1164,6 +1211,7 @@ mod tests {
 
         manager
             .handle_task_result(proto::TaskResult {
+                metrics: None,
                 task_id: predecessor_id,
                 result_data: Vec::new(),
                 result_size_bytes: 9,
@@ -1202,6 +1250,7 @@ mod tests {
 
         manager
             .handle_task_result(proto::TaskResult {
+                metrics: None,
                 task_id: predecessor_id,
                 result_data: Vec::new(),
                 result_size_bytes: 9,
@@ -1376,6 +1425,8 @@ mod tests {
             started_at,
             error: None,
             result_size_bytes: 0,
+            metrics: None,
+            attempts: 0,
         }
     }
 
@@ -1814,6 +1865,7 @@ mod tests {
 
             manager
                 .handle_task_result(proto::TaskResult {
+                    metrics: None,
                     task_id: cmd.task_id.clone(),
                     result_data: vec![],
                     result_size_bytes: 16,
@@ -1956,6 +2008,7 @@ mod tests {
             };
             manager
                 .handle_task_result(proto::TaskResult {
+                    metrics: None,
                     task_id: cmd.task_id.clone(),
                     result_data: vec![],
                     result_size_bytes: if shuffle_artifacts.is_empty() { 0 } else { 24 },

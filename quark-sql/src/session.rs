@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use quark_client::{BlockReader, ClientIdentity, Dataset, QuarkContext};
-use quark_core::proto::AnalysisJobStatus;
+use quark_core::proto::{AnalysisJobStatus, AnalysisTaskSummary, QueryMetrics};
 use quark_plan::{OutputFormat, Schema};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -17,6 +17,8 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug)]
 pub struct SqlQueryResult {
     pub job_id: String,
+    pub metrics: Option<QueryMetrics>,
+    pub tasks: Vec<AnalysisTaskSummary>,
     pub schema: Schema,
     pub rows: Vec<Map<String, Value>>,
 }
@@ -183,10 +185,10 @@ impl SqlSession {
         schema: Schema,
     ) -> Result<SqlQueryResult> {
         let mut client = self.ctx.coordinator().clone();
-        loop {
+        let completed = loop {
             let state = client.get_analysis_job(job_id).await?;
             match AnalysisJobStatus::try_from(state.status).unwrap_or_default() {
-                AnalysisJobStatus::Succeeded => break,
+                AnalysisJobStatus::Succeeded => break state,
                 AnalysisJobStatus::Failed => {
                     return Err(SqlError::JobFailed {
                         job_id: job_id.to_string(),
@@ -201,7 +203,7 @@ impl SqlSession {
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 }
             }
-        }
+        };
 
         let mut entries = client.list_directory(out_dir).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -231,6 +233,8 @@ impl SqlSession {
         }
 
         Ok(SqlQueryResult {
+            metrics: completed.metrics,
+            tasks: completed.tasks,
             job_id: job_id.to_string(),
             schema,
             rows,

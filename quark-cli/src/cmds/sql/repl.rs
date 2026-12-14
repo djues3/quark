@@ -163,6 +163,8 @@ async fn handle_dot_command(
                     })
                     .collect();
                 let res = SqlQueryResult {
+                    metrics: None,
+                    tasks: Vec::new(),
                     job_id: String::new(),
                     schema,
                     rows,
@@ -196,6 +198,8 @@ async fn handle_dot_command(
                 })
                 .collect();
             let res = SqlQueryResult {
+                metrics: None,
+                tasks: Vec::new(),
                 job_id: String::new(),
                 schema,
                 rows,

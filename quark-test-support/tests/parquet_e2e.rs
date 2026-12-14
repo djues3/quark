@@ -650,6 +650,13 @@ async fn parquet_rf1_straddling_row_groups_across_two_workers_locality_and_fallb
     let pq_status = wait_success(&cluster, &pq_job.job_id).await;
     wait_success(&cluster, &csv_job.job_id).await;
 
+    let totals = pq_status.metrics.as_ref().unwrap().totals.unwrap();
+    assert!(totals.local_bytes_read > 0);
+    assert!(totals.remote_bytes_read > 0);
+    assert_eq!(totals.scan_rows, 8 * 80);
+    assert_eq!(totals.shuffle_bytes_read, totals.shuffle_bytes_written);
+    assert_eq!(totals.shuffle_rows_read, totals.shuffle_rows_written);
+
     // Verify locality: every stage-0 Parquet task was scheduled on the worker holding its
     // row group's largest-overlap primary block.
     let offsets = BlockOffsetIndex::new(file_blocks.iter().map(|b| b.size));

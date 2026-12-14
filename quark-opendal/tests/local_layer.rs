@@ -498,7 +498,10 @@ async fn falls_back_to_remote_when_local_block_missing_or_truncated() {
 
     // Streaming read falls back for block 0 and the truncated tail of block 1,
     // while still serving block 2 directly from worker0's local disk.
-    assert_eq!(op.read("replicated.bin").await.unwrap().to_vec(), content);
+    let (result, stats) = quark_opendal::metrics::measure_reads(op.read("replicated.bin")).await;
+    assert_eq!(result.unwrap().to_vec(), content);
+    assert_eq!(stats.remote_bytes, 13);
+    assert_eq!(stats.local_bytes, content.len() as u64 - 13);
     let stream_fallbacks = spy.take_reads();
     assert_eq!(
         stream_fallbacks,
@@ -509,7 +512,11 @@ async fn falls_back_to_remote_when_local_block_missing_or_truncated() {
     // and falls back for the whole block 0 and block 1, never hitting remote for block 2.
     let reader = op.reader("replicated.bin").await.unwrap();
     let full_range = 0..content.len() as u64;
-    let fetched = reader.fetch(vec![full_range]).await.unwrap();
+    let (result, stats) =
+        quark_opendal::metrics::measure_reads(reader.fetch(vec![full_range])).await;
+    let fetched = result.unwrap();
+    assert_eq!(stats.remote_bytes, 16);
+    assert_eq!(stats.local_bytes, content.len() as u64 - 16);
     assert_eq!(fetched[0].to_vec(), content);
     let fetch_fallbacks = spy.take_reads();
     assert_eq!(

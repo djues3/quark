@@ -220,6 +220,7 @@ impl oio::Read for LocalBlockReader {
                     let expected = file_range.end - file_range.start;
                     match self.read_local_segment(&block_uuid, local_range).await {
                         Ok(buf) => {
+                            crate::metrics::record_local(buf.len());
                             debug!(
                                 block_id = %block_uuid,
                                 range_start = file_range.start,

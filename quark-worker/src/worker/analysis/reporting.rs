@@ -17,10 +17,16 @@ pub(super) fn failed(outbound: &SharedOutbound, task_id: &str, error: anyhow::Er
         Some(format!("{error:#}")),
     );
 }
-pub(super) fn succeeded(outbound: &SharedOutbound, task_id: String, output: UploadedArtifacts) {
+pub(super) fn succeeded(
+    outbound: &SharedOutbound,
+    task_id: String,
+    output: UploadedArtifacts,
+    metrics: proto::TaskMetrics,
+) {
     outbound.push(worker_message(
         proto::worker_to_coordinator::Message::TaskResult(proto::TaskResult {
             task_id,
+            metrics: Some(metrics),
             result_data: Vec::new(),
             result_size_bytes: output.size_bytes,
             shuffle_artifacts: output.shuffle_artifacts,

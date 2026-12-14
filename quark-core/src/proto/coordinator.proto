@@ -195,6 +195,7 @@ message GetAnalysisJobResponse {
   uint32 completed_tasks = 4;
   uint32 failed_tasks = 5;
   repeated AnalysisTaskSummary tasks = 6;
+  QueryMetrics metrics = 8;
   optional string error = 7;
 }
 
@@ -204,6 +205,38 @@ message AnalysisTaskSummary {
   optional uint64 assigned_worker_id = 3;
   optional string error = 4;
   uint64 result_size_bytes = 5;
+  uint32 stage_id = 6;
+  uint32 attempts = 7;
+  TaskMetrics metrics = 8;
+}
+
+// Only accepted, successful task results contribute to totals.
+message TaskMetrics {
+  uint64 execution_time_us = 1;
+  uint64 scan_rows = 2;
+  uint64 output_rows = 3;
+  uint64 local_bytes_read = 4;
+  uint64 remote_bytes_read = 5;
+  // Logical Arrow IPC payloads, including inline artifacts.
+  uint64 shuffle_bytes_read = 6;
+  uint64 shuffle_bytes_written = 7;
+  uint64 shuffle_rows_read = 8;
+  uint64 shuffle_rows_written = 9;
+}
+
+message WorkerMetrics {
+  uint64 worker_id = 1;
+  uint32 completed_tasks = 2;
+  TaskMetrics totals = 3;
+}
+
+message QueryMetrics {
+  uint64 elapsed_us = 1;
+  uint64 total_row_groups = 2;
+  uint64 pruned_row_groups = 3;
+  uint32 retries = 4;
+  TaskMetrics totals = 5;
+  repeated WorkerMetrics workers = 6;
 }
 
 message BlockId {
@@ -310,6 +343,7 @@ message TaskResult {
   bytes result_data = 2;
   uint64 result_size_bytes = 3;
   repeated ShuffleArtifact shuffle_artifacts = 4;
+  TaskMetrics metrics = 8;
   reserved 5, 6, 7; // retired head/tail reconstruction protocol
 }
 

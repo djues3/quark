@@ -297,17 +297,17 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
                     job.job_id,
                     if warmup { "warmup" } else { "run" }
                 );
-                loop {
+                let metrics = loop {
                     let status = client.get_analysis_job(&job.job_id).await?;
                     match proto::AnalysisJobStatus::try_from(status.status)? {
-                        proto::AnalysisJobStatus::Succeeded => break,
+                        proto::AnalysisJobStatus::Succeeded => break status.metrics,
                         proto::AnalysisJobStatus::Failed => anyhow::bail!(
                             "query {query} failed: {} (remote data preserved at {root})",
                             status.error.unwrap_or_default()
                         ),
                         _ => tokio::time::sleep(Duration::from_millis(options.poll_ms.get())).await,
                     }
-                }
+                };
                 let query_seconds = start.elapsed().as_secs_f64();
                 let download = Instant::now();
                 let rows = read_results(&mut client, &mut reader, &output).await?;
@@ -318,6 +318,7 @@ async fn analyze(args: &Args, options: &AnalyzeArgs) -> Result<()> {
                         "input": options.input, "output": output,
                         "coordinator": args.coordinator, "poll_ms": options.poll_ms.get(),
                         "query_seconds": query_seconds, "download_seconds": download_seconds,
+                        "metrics": metrics,
                         "result_rows": rows.len(), "results": rows,
                     });
                     let json = serde_json::to_string(&measurement)?;

@@ -102,3 +102,37 @@ Warmups run before measured repetitions **for each query**, are downloaded to
 check readable output, and are not included in measurement JSONL. This runner
 does not flush caches or verify results against another engine; use the emitted
 results for that comparison. Floating-point averages need tolerance.
+
+### Query metrics
+
+Each measured JSONL record includes the coordinator's `metrics` object.
+The same summary is available on `GetAnalysisJobResponse` and
+`SqlQueryResult`, alongside individual task reports.
+
+- `elapsed_us` measures coordinator wall time from submission through planning
+  and the terminal transition. Later polls return the same value.
+- `total_row_groups` and `pruned_row_groups` count Parquet row groups before
+  and eliminated by zone-map pruning. Both are zero for other formats.
+- `totals` sums accepted successful task reports. Each entry in `workers`
+  carries a worker ID, completed task count and the same counters for that
+  worker. Failed or cancelled work contributes no counters.
+- `retries` counts task dispatch attempts beyond the first. The current
+  scheduler fails lost tasks. Stream reconnections and replayed results do
+  not create new attempts.
+
+Task counters have the following meanings.
+
+- `execution_time_us` includes worker permit waits, input, computation and
+  upload. Concurrent tasks overlap, so the sum can exceed elapsed time.
+- `scan_rows` counts rows in surviving Parquet row groups before pushed
+  filters, including metadata-only counts. For text and structured scans it
+  counts rows in source batches consumed by the execution tree.
+- `output_rows` includes intermediate artifacts. Use `result_rows` for the
+  final query cardinality.
+- `local_bytes_read` and `remote_bytes_read` count scan bytes delivered by
+  the worker's local store and the QuarkFS client respectively. They include
+  framing and worker metadata reads on cache misses. Coordinator planning
+  reads, shuffle, output replication and protocol overhead are excluded.
+- `shuffle_bytes_read`, `shuffle_bytes_written`, `shuffle_rows_read` and
+  `shuffle_rows_written` count logical Arrow IPC transfers, both inline and
+  persisted. They do not measure network traffic.

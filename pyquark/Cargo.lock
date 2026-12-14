@@ -1549,6 +1549,7 @@ dependencies = [
  "opentelemetry-stdout",
  "opentelemetry_sdk",
  "prost",
+ "serde",
  "smallvec",
  "thiserror",
  "tokio",

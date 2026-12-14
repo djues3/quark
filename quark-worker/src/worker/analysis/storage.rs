@@ -850,7 +850,7 @@ mod tests {
                     },
                 };
                 barrier.wait().await;
-                let source = scan(&shared, &task, None, &cancel).await?;
+                let source = scan(&mut Default::default(), &shared, &task, None, &cancel).await?;
                 let mut rows = 0usize;
                 for batch in source.open()? {
                     rows += batch?.num_rows();
@@ -890,7 +890,9 @@ mod tests {
                 },
             },
         };
-        let source = scan(&shared, &task, None, &cancel).await.unwrap();
+        let source = scan(&mut Default::default(), &shared, &task, None, &cancel)
+            .await
+            .unwrap();
         let mut fallback_rows = 0usize;
         for batch in source.open().unwrap() {
             fallback_rows += batch.unwrap().num_rows();

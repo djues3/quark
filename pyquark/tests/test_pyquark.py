@@ -70,6 +70,17 @@ def test_live_cluster(tmp_path, monkeypatch):
         ]
         assert con.tables() == ["hits"]
         assert con.execute("SELECT COUNT(*) FROM hits")[0] == {"count": 3}
+        rows, profile = con.execute_with_metrics("SELECT COUNT(*) FROM hits")
+        assert rows == [{"count": 3}]
+        assert profile["job_id"]
+        metrics = profile["metrics"]
+        assert metrics["elapsed_us"] > 0
+        assert metrics["totals"]["scan_rows"] == 3
+        assert metrics["total_row_groups"] == 1
+        assert metrics["retries"] == 0
+        assert sum(w["completed_tasks"] for w in metrics["workers"]) == 2
+        assert sorted(t["stage_id"] for t in profile["tasks"]) == [0, 1]
+        assert all(t["metrics"]["execution_time_us"] > 0 for t in profile["tasks"])
         assert con.execute_all(
             f"SELECT * FROM hits WHERE id = 2; SELECT COUNT(*) AS n FROM '{remote}';"
         ) == [[{"id": 2, "url": None, "score": 2.5, "active": False}], [{"n": 3}]]

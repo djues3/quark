@@ -69,3 +69,20 @@ For unordered results the comparison preserves duplicate counts. Use a
 deterministic order for floating-point aggregates and for queries with a
 limit. Floating-point comparisons use relative tolerance 1e-9 and absolute
 tolerance 1e-12.
+
+## Query metrics
+
+`execute_with_metrics` returns the usual rows plus a profile from the same
+execution. The profile includes the job ID, coordinator summary and individual
+task reports. Ordinary `execute` still returns just the rows.
+
+```python
+rows, profile = con.execute_with_metrics("SELECT COUNT(*) FROM hits")
+metrics = profile["metrics"]
+print(metrics["elapsed_us"], metrics["totals"]["scan_rows"])
+for task in profile["tasks"]:
+    print(task["stage_id"], task["assigned_worker_id"], task["metrics"])
+```
+
+See the [measurement definitions](../quark-cli/HITS.md#query-metrics) for
+timing, byte accounting and aggregation across stages.

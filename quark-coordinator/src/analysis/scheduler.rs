@@ -162,6 +162,7 @@ impl AnalysisJobManager {
             self.release_assignment(task.assigned_worker);
             task.error = None;
             task.result_size_bytes = result.result_size_bytes;
+            task.metrics = result.metrics;
             task.shuffle_artifacts = result
                 .shuffle_artifacts
                 .into_iter()
@@ -662,6 +663,7 @@ impl AnalysisJobManager {
             return None;
         }
         task.queued = true;
+        task.attempts += 1;
         task.started_at = Some(Instant::now());
         debug!(job_id = %task.job_id, %task_id, stage_id = task.stage_id,
             worker_id = ?task.assigned_worker.map(|id| id.0), task_kind = ?task.kind,
@@ -768,6 +770,13 @@ impl AnalysisJobManager {
         } else {
             job.status = proto::AnalysisJobStatus::Running;
             job.error = None;
+        }
+        if matches!(
+            job.status,
+            proto::AnalysisJobStatus::Succeeded | proto::AnalysisJobStatus::Failed
+        ) && job.elapsed.is_none()
+        {
+            job.elapsed = Some(job.submitted_at.elapsed());
         }
         if job.status != previous_status {
             let elapsed_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;

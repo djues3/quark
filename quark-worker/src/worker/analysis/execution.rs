@@ -28,17 +28,17 @@ pub(super) async fn execute(
     async move {
         let started = Instant::now();
         reporting::started(&outbound, &command.task_id);
-        let result: Result<artifacts::UploadedArtifacts, anyhow::Error> =
-            execute_inner(&storage, &command, &permits, &io_permits, &cancel).await;
+        let result = execute_inner(&storage, &command, &permits, &io_permits, &cancel).await;
         match result {
-            Ok(output) if !cancel.is_cancelled() => {
+            Ok((output, mut metrics)) if !cancel.is_cancelled() => {
+                metrics.execution_time_us = started.elapsed().as_micros() as u64;
                 info!(
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                     output_bytes = output.size_bytes,
                     shuffle_artifacts = output.shuffle_artifacts.len(),
                     "Analysis task completed"
                 );
-                reporting::succeeded(&outbound, command.task_id, output)
+                reporting::succeeded(&outbound, command.task_id, output, metrics)
             }
             Ok(_) => {
                 info!(
@@ -86,7 +86,8 @@ async fn execute_inner(
     permits: &Arc<Semaphore>,
     io_permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
-) -> anyhow::Result<artifacts::UploadedArtifacts> {
+) -> anyhow::Result<(artifacts::UploadedArtifacts, proto::TaskMetrics)> {
+    let mut metrics = proto::TaskMetrics::default();
     let mut plan = decode_physical_task_plan(&command.execution_plan)?;
     ensure!(
         plan.task_id == command.task_id && plan.job_id == command.job_id,
@@ -113,6 +114,10 @@ async fn execute_inner(
         | PhysicalTaskKind::FinalAggregateLimit { inputs, .. }
         | PhysicalTaskKind::MergeLimit { inputs, .. } => {
             let bytes = input::shuffle(storage, inputs, cancel).await?;
+            for input in inputs {
+                metrics.shuffle_bytes_read += input.size_bytes;
+                metrics.shuffle_rows_read += input.row_count;
+            }
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::FinalAggregate { .. } => {
@@ -142,7 +147,18 @@ async fn execute_inner(
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
                 permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
             };
-            let source = input::scan(storage, &plan, projection.as_ref(), cancel).await?;
+            let mut stats = input::ScanStats::default();
+            let (source, reads) = quark_opendal::metrics::measure_reads(input::scan(
+                &mut stats,
+                storage,
+                &plan,
+                projection.as_ref(),
+                cancel,
+            ))
+            .await;
+            let source = source?;
+            metrics.local_bytes_read = reads.local_bytes + stats.direct_local_bytes;
+            metrics.remote_bytes_read = reads.remote_bytes;
             let started = Instant::now();
             let outputs = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::ScanWrite { .. } => {
@@ -163,11 +179,18 @@ async fn execute_inner(
                 artifacts = outputs.len(),
                 "Analysis compute completed (including permit wait)"
             );
+            metrics.scan_rows = stats.rows.load(std::sync::atomic::Ordering::Relaxed);
             (Some(io_permit), outputs)
         }
     };
     ensure!(!cancel.is_cancelled(), "Task cancelled before upload");
-    artifacts::upload(storage, stage, outputs, cancel).await
+    metrics.output_rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+    let uploaded = artifacts::upload(storage, stage, outputs, cancel).await?;
+    for artifact in &uploaded.shuffle_artifacts {
+        metrics.shuffle_bytes_written += artifact.size_bytes;
+        metrics.shuffle_rows_written += artifact.row_count;
+    }
+    Ok((uploaded, metrics))
 }
 
 #[instrument(name = "analysis_blocking", level = "debug", skip_all)]

@@ -150,6 +150,7 @@ impl oio::ReadStream for LocalBlockReadStream {
                                     buf
                                 };
                                 *yielded += buf.len() as u64;
+                                crate::metrics::record_local(buf.len());
                                 return Ok(buf);
                             }
                             Ok(_) => {

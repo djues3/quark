@@ -17,6 +17,7 @@ mod deleter;
 mod error;
 mod lister;
 mod local_layer;
+pub mod metrics;
 mod reader;
 mod writer;
 

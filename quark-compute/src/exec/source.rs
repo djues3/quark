@@ -1,4 +1,8 @@
 use std::fmt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::physical_expr::fmt_identifier;
 use crate::{
@@ -95,5 +99,49 @@ pub mod empty {
         fn schema(&self) -> Schema {
             self.schema.clone()
         }
+    }
+}
+
+/// Count rows as the driver consumes batches, including rows later filtered
+/// out. Keep the counter outside the execution tree so it survives the sink.
+pub struct CountingSource {
+    pub inner: Box<dyn BatchSource>,
+    pub rows: Arc<AtomicU64>,
+}
+
+impl BatchSource for CountingSource {
+    fn schema(&self) -> Schema {
+        self.inner.schema()
+    }
+
+    fn open(&self) -> Result<BatchIter> {
+        Ok(Box::new(CountingIter {
+            inner: self.inner.open()?,
+            rows: self.rows.clone(),
+        }))
+    }
+}
+
+struct CountingIter {
+    inner: BatchIter,
+    rows: Arc<AtomicU64>,
+}
+
+impl Iterator for CountingIter {
+    type Item = Result<arrow::array::RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = self.inner.next()?;
+        if let Ok(batch) = &batch {
+            self.rows
+                .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+        }
+        Some(batch)
+    }
+}
+
+impl super::RecordBatchIterator for CountingIter {
+    fn schema(&self) -> Schema {
+        self.inner.schema()
     }
 }

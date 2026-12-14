@@ -161,7 +161,10 @@ async fn csv_scan_prunes_unused_columns_before_decoding() {
                 .save(format!("/out/{name}"), OutputFormat::JsonLines)
                 .await
                 .unwrap();
-            success(&cluster, &job.job_id).await;
+            let status = success(&cluster, &job.job_id).await;
+            let totals = status.metrics.unwrap().totals.unwrap();
+            assert_eq!(totals.scan_rows, 3);
+            assert!(totals.local_bytes_read >= data.len() as u64);
             assert_eq!(output(&cluster, &name).await, expected);
         }
     }
@@ -548,7 +551,12 @@ async fn large_spilled_shuffle_uses_replication_one_and_is_not_re_replicated() {
         .save("/out/spilled-shuffle", OutputFormat::JsonLines)
         .await
         .unwrap();
-    success(&cluster, &job.job_id).await;
+    let status = success(&cluster, &job.job_id).await;
+    let totals = status.metrics.unwrap().totals.unwrap();
+    assert_eq!(totals.scan_rows, group_count as u64);
+    assert_eq!(totals.shuffle_rows_read, group_count as u64);
+    assert_eq!(totals.shuffle_bytes_read, totals.shuffle_bytes_written);
+    assert!(totals.shuffle_bytes_read > 64 * 1024);
 
     let rows = output(&cluster, "spilled-shuffle").await;
     let expected: Vec<String> = (0..group_count)

@@ -143,6 +143,8 @@ mod tests {
         .unwrap();
         let record = json!({"label": "a\nb", "n": 7, "時刻": "2013-07-15T12:40:00"});
         let mut result = SqlQueryResult {
+            metrics: None,
+            tasks: Vec::new(),
             schema,
             rows: vec![record.as_object().unwrap().clone()],
             job_id: "job".into(),
@@ -193,6 +195,8 @@ mod tests {
             );
         }
         let result = SqlQueryResult {
+            metrics: None,
+            tasks: Vec::new(),
             schema: Schema::new(fields).unwrap(),
             rows: vec![row],
             job_id: "job".into(),
@@ -218,6 +222,8 @@ mod tests {
 
         // Long string cells are truncated cleanly without breaking border alignment.
         let long_result = SqlQueryResult {
+            metrics: None,
+            tasks: Vec::new(),
             schema: Schema::new([Field::new("url", DataType::Utf8, false)]).unwrap(),
             rows: vec![
                 json!({"url": format!("https://example.com/{}", "a".repeat(200))})
