@@ -656,8 +656,10 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
             },
         },
     };
-    let merged =
-        run_merge_limit(&merge, vec![a0[0].bytes.clone(), a1[0].bytes.clone()], 16).unwrap();
+    let merged = run_merge_limit(&merge, vec![a0[0].bytes.clone(), a1[0].bytes.clone()], 16)
+        .unwrap()
+        .into_artifact()
+        .unwrap();
     let lines: Vec<serde_json::Value> = std::str::from_utf8(&merged.bytes)
         .unwrap()
         .lines()
@@ -778,6 +780,8 @@ fn partial_limit_final_aggregate_limit_and_merge_limit_local_pipeline() {
         stage1_artifacts,
         16,
     )
+    .unwrap()
+    .into_artifact()
     .unwrap();
     let rows: Vec<serde_json::Value> = std::str::from_utf8(&final_out.bytes)
         .unwrap()
@@ -1010,6 +1014,8 @@ fn final_aggregate_limit_applies_having_and_merge_limit_applies_post_project() {
         fal.into_iter().map(|a| a.bytes).collect(),
         16,
     )
+    .unwrap()
+    .into_artifact()
     .unwrap();
 
     let rows: Vec<serde_json::Value> = std::str::from_utf8(&merged.bytes)

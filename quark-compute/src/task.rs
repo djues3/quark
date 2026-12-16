@@ -10,7 +10,7 @@ use crate::{
     exec::{ExecutionPlan, source::BatchSource},
     input::concat::ConcatSource,
     ipc::{IpcBatchSource, encode_stream},
-    output::encode_batches,
+    output::{discard_batches, encode_batches},
     physical::{
         TaskInput, TaskOutput, lower_final_aggregate_limit_task, lower_final_task, lower_task,
     },
@@ -46,6 +46,31 @@ pub struct ArtifactMetadata {
 pub struct TaskArtifact {
     pub metadata: ArtifactMetadata,
     pub bytes: Bytes,
+}
+
+/// Result of executing a terminal sink task (`ScanWrite`, `FinalAggregate`, `MergeLimit`).
+#[derive(Clone, Debug)]
+pub enum SinkOutput {
+    Saved(TaskArtifact),
+    Discarded { row_count: usize },
+}
+
+impl SinkOutput {
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        match self {
+            Self::Saved(artifact) => artifact.metadata.row_count,
+            Self::Discarded { row_count } => *row_count,
+        }
+    }
+
+    #[must_use]
+    pub fn into_artifact(self) -> Option<TaskArtifact> {
+        match self {
+            Self::Saved(artifact) => Some(artifact),
+            Self::Discarded { .. } => None,
+        }
+    }
 }
 
 impl TaskArtifact {
@@ -130,7 +155,7 @@ pub fn run_final(
     task: &PhysicalTaskPlan,
     artifacts: Vec<Bytes>,
     batch_size: usize,
-) -> Result<TaskArtifact> {
+) -> Result<SinkOutput> {
     let compiled = lower_final_task(
         task,
         |schema| {
@@ -142,7 +167,7 @@ pub fn run_final(
         },
         batch_size,
     )?;
-    encode_task_sink(task, compiled)
+    execute_task_sink(task, compiled)
 }
 
 /// Runs a scan/write task with the same batch sink used by Final tasks.
@@ -150,11 +175,11 @@ pub fn run_scan(
     task: &PhysicalTaskPlan,
     source: Box<dyn BatchSource>,
     batch_size: usize,
-) -> Result<TaskArtifact> {
+) -> Result<SinkOutput> {
     if !matches!(task.kind, PhysicalTaskKind::ScanWrite { .. }) {
         return Err(ComputeError::PlanError("Expected a ScanWrite task".into()));
     }
-    encode_task_sink(task, lower_task(task, TaskInput::Scan(source), batch_size)?)
+    execute_task_sink(task, lower_task(task, TaskInput::Scan(source), batch_size)?)
 }
 
 /// Runs a Stage 0 PartialLimit task (scan + local TopK or Limit), emitting 0 or 1
@@ -200,7 +225,7 @@ pub fn run_merge_limit(
     task: &PhysicalTaskPlan,
     artifacts: Vec<Bytes>,
     batch_size: usize,
-) -> Result<TaskArtifact> {
+) -> Result<SinkOutput> {
     let PhysicalTaskKind::MergeLimit { input_schema, .. } = &task.kind else {
         return Err(ComputeError::PlanError("Expected a MergeLimit task".into()));
     };
@@ -211,7 +236,7 @@ pub fn run_merge_limit(
         .collect::<Result<Vec<_>>>()?;
     let concat = ConcatSource::try_new(schema, sources)?;
     let compiled = lower_task(task, TaskInput::PartialStates(Box::new(concat)), batch_size)?;
-    encode_task_sink(task, compiled)
+    execute_task_sink(task, compiled)
 }
 
 fn encode_single_partition_shuffle(
@@ -253,30 +278,39 @@ fn encode_single_partition_shuffle(
     )])
 }
 
-fn encode_task_sink(
+fn execute_task_sink(
     task: &PhysicalTaskPlan,
     compiled: crate::physical::ExecutionTask,
-) -> Result<TaskArtifact> {
-    let TaskOutput::Sink(Sink::Save { path, format }) = &compiled.output else {
+) -> Result<SinkOutput> {
+    let TaskOutput::Sink(sink) = &compiled.output else {
         return Err(ComputeError::PlanError("Expected a sink task".into()));
     };
-    let encoded = encode_batches(compiled.root.schema(), compiled.root.execute()?, *format)?;
-    let (artifact_format, extension) = match format {
-        quark_plan::OutputFormat::JsonLines => (ArtifactFormat::JsonLines, "jsonl"),
-        quark_plan::OutputFormat::Csv => (ArtifactFormat::Csv, "csv"),
-        quark_plan::OutputFormat::Text => (ArtifactFormat::Text, "txt"),
-    };
-    Ok(TaskArtifact::new(
-        format!(
-            "{}/stage-{}-{}.{}",
-            path.trim_end_matches('/'),
-            task.stage_id,
-            task.task_id,
-            extension
-        ),
-        artifact_format,
-        encoded.bytes,
-        encoded.row_count,
-        None,
-    ))
+    match sink {
+        Sink::Save { path, format } => {
+            let encoded =
+                encode_batches(compiled.root.schema(), compiled.root.execute()?, *format)?;
+            let (artifact_format, extension) = match format {
+                quark_plan::OutputFormat::JsonLines => (ArtifactFormat::JsonLines, "jsonl"),
+                quark_plan::OutputFormat::Csv => (ArtifactFormat::Csv, "csv"),
+                quark_plan::OutputFormat::Text => (ArtifactFormat::Text, "txt"),
+            };
+            Ok(SinkOutput::Saved(TaskArtifact::new(
+                format!(
+                    "{}/stage-{}-{}.{}",
+                    path.trim_end_matches('/'),
+                    task.stage_id,
+                    task.task_id,
+                    extension
+                ),
+                artifact_format,
+                encoded.bytes,
+                encoded.row_count,
+                None,
+            )))
+        }
+        Sink::Discard => {
+            let row_count = discard_batches(compiled.root.schema(), compiled.root.execute()?)?;
+            Ok(SinkOutput::Discarded { row_count })
+        }
+    }
 }

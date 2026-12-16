@@ -7,8 +7,8 @@ mod schema;
 mod validate;
 
 pub use codec::{
-    CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_logical_plan, decode_physical_task_plan,
-    decode_plan, encode_logical_plan, encode_physical_task_plan, encode_plan,
+    CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_physical_task_plan, decode_plan,
+    encode_physical_task_plan, encode_plan,
 };
 pub use explain::Ident;
 pub use expr::{

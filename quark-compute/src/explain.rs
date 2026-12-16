@@ -91,9 +91,7 @@ pub fn physical(task: &PhysicalTaskPlan) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quark_plan::{
-        DataType, Field, OutputFormat, ShuffleSpec, Sink, SourcePartition, col, count, desc,
-    };
+    use quark_plan::{DataType, Field, ShuffleSpec, Sink, SourcePartition, col, count, desc};
 
     fn task(kind: PhysicalTaskKind) -> PhysicalTaskPlan {
         PhysicalTaskPlan {
@@ -181,10 +179,7 @@ mod tests {
             offset: 2,
             project: Some(vec![col("x")]),
             inputs: vec![],
-            sink: Sink::Save {
-                path: "/unused".into(),
-                format: OutputFormat::JsonLines,
-            },
+            sink: Sink::Discard,
         });
         let tree = physical(&task).unwrap();
         assert!(

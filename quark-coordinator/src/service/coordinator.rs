@@ -364,7 +364,7 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         request: Request<proto::ExplainAnalysisJobRequest>,
     ) -> Result<Response<proto::ExplainAnalysisJobResponse>, Status> {
         use crate::analysis::AnalysisError;
-        let plan = quark_plan::decode_logical_plan(&request.into_inner().encoded_plan)
+        let plan = quark_plan::decode_plan(&request.into_inner().encoded_plan)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let plan = self
             .state

@@ -108,7 +108,7 @@ async fn execute_inner(
     // Hold scan I/O permit across scan -> compute -> artifact upload so high-cardinality
     // partial tasks backpressure instead of buffering every partition's IPC output in RAM
     // while waiting on the worker-wide upload semaphore.
-    let (_io_permit, outputs) = match &plan.kind {
+    let (_io_permit, output_rows, outputs) = match &plan.kind {
         PhysicalTaskKind::FinalAggregate { inputs, .. }
         | PhysicalTaskKind::FinalAggregateLimit { inputs, .. }
         | PhysicalTaskKind::MergeLimit { inputs, .. } => {
@@ -118,15 +118,25 @@ async fn execute_inner(
                 metrics.shuffle_rows_read += input.row_count;
             }
             let started = Instant::now();
-            let outputs = run_blocking(permits, cancel, move || match &plan.kind {
+            let (output_rows, outputs) = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::FinalAggregate { .. } => {
-                    Ok(vec![run_final(&plan, bytes, BATCH_SIZE)?])
+                    let output = run_final(&plan, bytes, BATCH_SIZE)?;
+                    Ok((
+                        output.row_count() as u64,
+                        output.into_artifact().into_iter().collect(),
+                    ))
                 }
                 PhysicalTaskKind::FinalAggregateLimit { .. } => {
-                    Ok(run_final_aggregate_limit(&plan, bytes, BATCH_SIZE)?)
+                    let outputs = run_final_aggregate_limit(&plan, bytes, BATCH_SIZE)?;
+                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                    Ok((rows, outputs))
                 }
                 PhysicalTaskKind::MergeLimit { .. } => {
-                    Ok(vec![run_merge_limit(&plan, bytes, BATCH_SIZE)?])
+                    let output = run_merge_limit(&plan, bytes, BATCH_SIZE)?;
+                    Ok((
+                        output.row_count() as u64,
+                        output.into_artifact().into_iter().collect(),
+                    ))
                 }
                 _ => unreachable!(),
             })
@@ -135,9 +145,10 @@ async fn execute_inner(
             info!(
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 artifacts = outputs.len(),
+                output_rows,
                 "Analysis compute completed (including permit wait)"
             );
-            (None, outputs)
+            (None, output_rows, outputs)
         }
         PhysicalTaskKind::ScanWrite { .. }
         | PhysicalTaskKind::PartialAggregate { .. }
@@ -159,15 +170,23 @@ async fn execute_inner(
             metrics.local_bytes_read = reads.local_bytes + stats.direct_local_bytes;
             metrics.remote_bytes_read = reads.remote_bytes;
             let started = Instant::now();
-            let outputs = run_blocking(permits, cancel, move || match &plan.kind {
+            let (output_rows, outputs) = run_blocking(permits, cancel, move || match &plan.kind {
                 PhysicalTaskKind::ScanWrite { .. } => {
-                    Ok(vec![run_scan(&plan, source, BATCH_SIZE)?])
+                    let output = run_scan(&plan, source, BATCH_SIZE)?;
+                    Ok((
+                        output.row_count() as u64,
+                        output.into_artifact().into_iter().collect(),
+                    ))
                 }
                 PhysicalTaskKind::PartialAggregate { .. } => {
-                    Ok(run_partial(&plan, source, BATCH_SIZE)?)
+                    let outputs = run_partial(&plan, source, BATCH_SIZE)?;
+                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                    Ok((rows, outputs))
                 }
                 PhysicalTaskKind::PartialLimit { .. } => {
-                    Ok(run_partial_limit(&plan, source, BATCH_SIZE)?)
+                    let outputs = run_partial_limit(&plan, source, BATCH_SIZE)?;
+                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                    Ok((rows, outputs))
                 }
                 _ => unreachable!(),
             })
@@ -176,14 +195,15 @@ async fn execute_inner(
             info!(
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 artifacts = outputs.len(),
+                output_rows,
                 "Analysis compute completed (including permit wait)"
             );
             metrics.scan_rows = stats.rows.load(std::sync::atomic::Ordering::Relaxed);
-            (Some(io_permit), outputs)
+            (Some(io_permit), output_rows, outputs)
         }
     };
     ensure!(!cancel.is_cancelled(), "Task cancelled before upload");
-    metrics.output_rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+    metrics.output_rows = output_rows;
     let uploaded = artifacts::upload(storage, stage, outputs, cancel).await?;
     for artifact in &uploaded.shuffle_artifacts {
         metrics.shuffle_bytes_written += artifact.size_bytes;

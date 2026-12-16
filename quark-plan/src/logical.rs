@@ -89,7 +89,12 @@ pub enum LogicalPlan {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Sink {
-    Save { path: String, format: OutputFormat },
+    Save {
+        path: String,
+        format: OutputFormat,
+    },
+    /// Execute the plan and count output rows without serializing or writing files.
+    Discard,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

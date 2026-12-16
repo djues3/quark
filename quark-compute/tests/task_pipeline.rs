@@ -17,7 +17,7 @@ use quark_compute::{
     output::encode_batches,
     physical::lower_physical_expr,
     schema::{Schema, to_arrow_schema},
-    task::{ArtifactFormat, TaskArtifact, run_final, run_partial},
+    task::{ArtifactFormat, SinkOutput, TaskArtifact, run_final, run_partial, run_scan},
 };
 use quark_plan::{self as plan, col, lit};
 use std::{
@@ -264,7 +264,9 @@ fn multi_producer_multi_destination_pipeline_matches_single() -> Result<()> {
                                 ),
                                 bytes,
                                 batch_size,
-                            )?;
+                            )?
+                            .into_artifact()
+                            .unwrap();
                             assert_metadata(&output);
                             assert_eq!(output.metadata.path, format!("/out/stage-1-{id}.jsonl"));
                             assert_eq!(output.metadata.shuffle_partition, None);
@@ -310,7 +312,9 @@ fn empty_tasks_emit_only_one_neutral_global_artifact() -> Result<()> {
                 &final_plan("final", vec![], aggregates(), plan::OutputFormat::JsonLines),
                 outputs.into_iter().map(|a| a.bytes).collect(),
                 1,
-            )?;
+            )?
+            .into_artifact()
+            .unwrap();
             assert_eq!(output.metadata.row_count, 1);
             assert_eq!(
                 json_rows(&output.bytes),
@@ -337,7 +341,9 @@ fn empty_tasks_emit_only_one_neutral_global_artifact() -> Result<()> {
         ),
         vec![],
         1,
-    )?;
+    )?
+    .into_artifact()
+    .unwrap();
     assert_eq!(grouped.metadata.row_count, 0);
     assert!(grouped.bytes.is_empty());
     let global = run_final(
@@ -349,7 +355,9 @@ fn empty_tasks_emit_only_one_neutral_global_artifact() -> Result<()> {
         ),
         vec![],
         1,
-    )?;
+    )?
+    .into_artifact()
+    .unwrap();
     assert_eq!(global.metadata.row_count, 1);
     assert_eq!(json_rows(&global.bytes)[0]["count"], 0);
     Ok(())
@@ -405,7 +413,9 @@ fn zero_column_chunks_keep_rows_through_projection_aggregation_and_ipc() -> Resu
         &final_description,
         outputs.into_iter().map(|a| a.bytes).collect(),
         1,
-    )?;
+    )?
+    .into_artifact()
+    .unwrap();
     assert_eq!(
         json_rows(&output.bytes),
         vec![serde_json::json!({"count": 5})]
@@ -422,7 +432,9 @@ fn zero_column_chunks_keep_rows_through_projection_aggregation_and_ipc() -> Resu
         &final_description,
         outputs.into_iter().map(|a| a.bytes).collect(),
         1,
-    )?;
+    )?
+    .into_artifact()
+    .unwrap();
     assert_eq!(output.metadata.row_count, 1);
     assert_eq!(output.bytes.as_ref(), b"{}\n");
     Ok(())
@@ -720,7 +732,9 @@ fn filtered_empty_inputs_and_preexecution_failures_do_not_emit_extra_outputs() -
         ),
         outputs.into_iter().map(|a| a.bytes).collect(),
         1,
-    )?;
+    )?
+    .into_artifact()
+    .unwrap();
     assert_eq!(output.metadata.row_count, 1);
     assert_eq!(json_rows(&output.bytes)[0]["count"], 0);
     let opens = Arc::new(AtomicUsize::new(0));
@@ -778,7 +792,9 @@ fn final_csv_and_text_sinks_report_their_formats() -> Result<()> {
             ),
             outputs.iter().map(|a| a.bytes.clone()).collect(),
             1,
-        )?;
+        )?
+        .into_artifact()
+        .unwrap();
         assert_metadata(&output);
         assert_eq!(output.metadata.format, artifact_format);
         assert_eq!(
@@ -793,5 +809,52 @@ fn final_csv_and_text_sinks_report_their_formats() -> Result<()> {
         };
         assert_eq!(output.bytes.as_ref(), expected);
     }
+
+    let mut discard_final = final_plan(
+        "final-discard",
+        vec![col("key")],
+        vec![plan::count().alias("count")],
+        plan::OutputFormat::JsonLines,
+    );
+    if let plan::PhysicalTaskKind::FinalAggregate { sink, .. } = &mut discard_final.kind {
+        *sink = plan::Sink::Discard;
+    }
+    let discarded = run_final(
+        &discard_final,
+        outputs.iter().map(|a| a.bytes.clone()).collect(),
+        1,
+    )?;
+    assert!(matches!(discarded, SinkOutput::Discarded { row_count: 2 }));
+    assert_eq!(discarded.row_count(), 2);
+    assert!(discarded.into_artifact().is_none());
+
+    let scan_batch = batch(
+        vec![Some("a"), Some("b"), Some("c")],
+        vec![Some(1), Some(2), Some(3)],
+    );
+    let scan_task = plan::PhysicalTaskPlan {
+        job_id: "job".into(),
+        stage_id: 0,
+        task_id: "scan-discard".into(),
+        kind: plan::PhysicalTaskKind::ScanWrite {
+            input: plan::LogicalPlan::JsonLines {
+                path: "/source".into(),
+                schema: raw_schema(),
+            },
+            sink: plan::Sink::Discard,
+            source: plan::SourcePartition {
+                partition_index: 0,
+                source_path: "/source".into(),
+                block_id: "b-0".into(),
+                is_last_block: true,
+                row_group_index: None,
+            },
+        },
+    };
+    let scan_discarded = run_scan(&scan_task, source(scan_batch.schema(), vec![scan_batch]), 2)?;
+    assert!(matches!(
+        scan_discarded,
+        SinkOutput::Discarded { row_count: 3 }
+    ));
     Ok(())
 }

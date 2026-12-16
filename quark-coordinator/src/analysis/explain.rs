@@ -4,8 +4,7 @@
 //! depend on `quark-compute`.
 use quark_client::ClientError;
 use quark_plan::{
-    LogicalPlan, OutputFormat, PhysicalTaskKind, PhysicalTaskPlan, Sink, encode_physical_task_plan,
-    explain,
+    JobPlan, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, encode_physical_task_plan, explain,
 };
 use tracing::{instrument, warn};
 
@@ -13,7 +12,7 @@ use super::{
     AnalysisError, AnalysisJobManager, TaskKind,
     planner::{StageTemplate, build_stage_specs, source_partition},
     stage_task_id,
-    validation::{is_parquet_source, validate_supported_logical_plan},
+    validation::{is_parquet_source, validate_supported_plan},
 };
 use crate::{
     cluster::{Registry, WorkerStatus, worker_advertise_endpoint},
@@ -40,12 +39,12 @@ impl AnalysisJobManager {
     #[instrument(name = "analysis_explain", skip_all)]
     pub(crate) async fn explain_job(
         &self,
-        plan: &LogicalPlan,
+        plan: &JobPlan,
         fs: &FsManager,
         blocks: &BlockManager,
         cluster: &Registry,
     ) -> Result<String, AnalysisError> {
-        validate_supported_logical_plan(plan)?;
+        validate_supported_plan(plan)?;
         let worker_addrs = live_worker_endpoints(cluster);
         if worker_addrs.is_empty() {
             return Err(AnalysisError::NoAvailableStageWorker);
@@ -69,28 +68,27 @@ impl AnalysisJobManager {
                 .await?
         };
 
-        format_plan(plan, &explained, &physical_trees)
+        format_plan(&plan.input, &explained, &physical_trees)
     }
 
     async fn plan_explain_stages(
         &self,
-        plan: &LogicalPlan,
+        plan: &JobPlan,
         fs: &FsManager,
         blocks: &BlockManager,
         cluster: &Registry,
     ) -> Result<ExplainedJob, AnalysisError> {
-        validate_supported_logical_plan(plan)?;
+        validate_supported_plan(plan)?;
         let resolved = self
-            .resolve_source_partitions(plan, fs, blocks, cluster)
+            .resolve_source_partitions(&plan.input, fs, blocks, cluster)
             .await?;
 
-        let sink = Sink::Save {
-            path: String::new(),
-            format: OutputFormat::JsonLines,
-        };
-
-        let specs =
-            build_stage_specs(EXPLAIN_JOB_ID, plan, &sink, !resolved.partitions.is_empty())?;
+        let specs = build_stage_specs(
+            EXPLAIN_JOB_ID,
+            &plan.input,
+            &plan.sink,
+            !resolved.partitions.is_empty(),
+        )?;
 
         let first_source = resolved
             .partitions
@@ -271,19 +269,22 @@ fn format_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::tests::fixture_with_file;
-    use quark_plan::{LogicalPlan, col, count};
+    use crate::analysis::tests::{fixture_with_file, job_plan};
+    use quark_plan::{LogicalPlan, Sink, col, count};
 
     #[tokio::test]
     async fn explain_planning_never_publishes_or_reserves_a_job() {
         let (fs, blocks, cluster, path) = fixture_with_file(3).await;
         let manager = AnalysisJobManager::new();
-        let plan = LogicalPlan::Aggregate {
-            input: Box::new(LogicalPlan::Lines {
-                input: Box::new(LogicalPlan::TextFile { path }),
-            }),
-            group_exprs: vec![col("line")],
-            aggr_exprs: vec![count().alias("n")],
+        let plan = JobPlan {
+            sink: Sink::Discard,
+            ..job_plan(LogicalPlan::Aggregate {
+                input: Box::new(LogicalPlan::Lines {
+                    input: Box::new(LogicalPlan::TextFile { path }),
+                }),
+                group_exprs: vec![col("line")],
+                aggr_exprs: vec![count().alias("n")],
+            })
         };
         let before = manager.worker_loads.lock().unwrap().clone();
         let explained = manager
@@ -298,7 +299,12 @@ mod tests {
         assert_eq!(explained.stages[1].partition_count, 4);
         assert_eq!(explained.stages[1].depends_on, vec![0]);
 
-        let text = format_plan(&plan, &explained, &["<partial>".into(), "<final>".into()]).unwrap();
+        let text = format_plan(
+            &plan.input,
+            &explained,
+            &["<partial>".into(), "<final>".into()],
+        )
+        .unwrap();
         assert!(
             text.contains("Stage 0 PartialAggregate (partitions=3)"),
             "{text}"
@@ -324,8 +330,11 @@ mod tests {
         let (fs, blocks, _cluster, path) = fixture_with_file(2).await;
         let empty_cluster = Registry::new();
         let manager = AnalysisJobManager::new();
-        let plan = LogicalPlan::Lines {
-            input: Box::new(LogicalPlan::TextFile { path }),
+        let plan = JobPlan {
+            sink: Sink::Discard,
+            ..job_plan(LogicalPlan::Lines {
+                input: Box::new(LogicalPlan::TextFile { path }),
+            })
         };
         let err = manager
             .explain_job(&plan, &fs, &blocks, &empty_cluster)

@@ -263,10 +263,11 @@ impl Dataset {
 
     /// Explain logical operators, distributed stages and worker execution trees.
     pub async fn explain(&self) -> crate::Result<String> {
+        let plan = self.clone().discard_plan();
         self.ctx
             .coordinator
             .clone()
-            .explain_analysis_job(quark_plan::encode_logical_plan(&self.plan)?)
+            .explain_analysis_job(quark_plan::encode_plan(&plan)?)
             .await
     }
 
@@ -285,6 +286,14 @@ impl Dataset {
         })
     }
 
+    pub fn discard_plan(self) -> JobPlan {
+        JobPlan {
+            input: self.plan,
+            input_schema: self.schema,
+            sink: Sink::Discard,
+        }
+    }
+
     pub async fn save(
         self,
         path: impl Into<String>,
@@ -292,13 +301,24 @@ impl Dataset {
     ) -> crate::Result<JobSubmission> {
         let ctx = self.ctx.clone();
         let plan = self.save_plan(path, format)?;
-        let encoded_plan = quark_plan::encode_plan(&plan)?;
-        let mut coordinator = ctx.coordinator.clone();
-        let response = coordinator.submit_analysis_job(encoded_plan).await?;
-
-        Ok(JobSubmission {
-            job_id: response.job_id,
-            status: AnalysisJobStatus::try_from(response.status).unwrap_or_default(),
-        })
+        submit_job_plan(&ctx, &plan).await
     }
+
+    /// Execute the plan on the cluster and discard its output rows without writing files.
+    pub async fn discard(self) -> crate::Result<JobSubmission> {
+        let ctx = self.ctx.clone();
+        let plan = self.discard_plan();
+        submit_job_plan(&ctx, &plan).await
+    }
+}
+
+async fn submit_job_plan(ctx: &QuarkContext, plan: &JobPlan) -> crate::Result<JobSubmission> {
+    let encoded_plan = quark_plan::encode_plan(plan)?;
+    let mut coordinator = ctx.coordinator.clone();
+    let response = coordinator.submit_analysis_job(encoded_plan).await?;
+
+    Ok(JobSubmission {
+        job_id: response.job_id,
+        status: AnalysisJobStatus::try_from(response.status).unwrap_or_default(),
+    })
 }

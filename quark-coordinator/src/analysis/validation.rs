@@ -141,13 +141,10 @@ pub(super) fn validate_supported_plan(plan: &JobPlan) -> Result<(), AnalysisErro
         Sink::Save { format, .. } => match format {
             OutputFormat::JsonLines | OutputFormat::Csv | OutputFormat::Text => {}
         },
+        Sink::Discard => {}
     }
 
-    validate_supported_logical_plan(&plan.input)
-}
-
-pub(super) fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisError> {
-    let decomposed = decompose_plan(plan)?;
+    let decomposed = decompose_plan(&plan.input)?;
     let core_schema = match &decomposed.core {
         CorePlan::Scan(scan) => {
             validate_scan_logical_plan(scan)?;

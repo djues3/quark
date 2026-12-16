@@ -20,13 +20,7 @@ pub struct EncodedOutput {
     pub row_count: usize,
 }
 
-/// Returns output only after the whole stream has succeeded. Null JSON fields
-/// are explicit, and zero-column batches retain their number of output records.
-pub fn encode_batches(
-    schema: Schema,
-    batches: impl IntoIterator<Item = Result<RecordBatch>>,
-    format: OutputFormat,
-) -> Result<EncodedOutput> {
+fn validate_output_schema(schema: &Schema) -> Result<()> {
     for field in schema.fields() {
         if !matches!(
             field.data_type(),
@@ -36,6 +30,31 @@ pub fn encode_batches(
             return Err(ComputeError::UnsupportedDataType(field.data_type().clone()));
         }
     }
+    Ok(())
+}
+
+/// Drains the entire batch stream without serializing rows, returning the total
+/// row count only after every batch has succeeded.
+pub fn discard_batches(
+    schema: Schema,
+    batches: impl IntoIterator<Item = Result<RecordBatch>>,
+) -> Result<usize> {
+    validate_output_schema(&schema)?;
+    let mut row_count = 0usize;
+    for batch in batches {
+        check_batch(&schema, batch?, &mut row_count)?;
+    }
+    Ok(row_count)
+}
+
+/// Returns output only after the whole stream has succeeded. Null JSON fields
+/// are explicit, and zero-column batches retain their number of output records.
+pub fn encode_batches(
+    schema: Schema,
+    batches: impl IntoIterator<Item = Result<RecordBatch>>,
+    format: OutputFormat,
+) -> Result<EncodedOutput> {
+    validate_output_schema(&schema)?;
     let mut bytes = Vec::new();
     let mut row_count = 0usize;
     match format {

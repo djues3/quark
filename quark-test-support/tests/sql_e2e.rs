@@ -352,3 +352,89 @@ async fn explain_returns_unavailable_when_no_workers_are_live() {
     );
     cluster.coordinator_server.abort();
 }
+
+#[tokio::test]
+async fn discard_sink_executes_query_and_reports_rows_without_writing_output() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(920))
+        .await
+        .unwrap();
+    let mut writer = BlockWriter::new(
+        BlockWriterConfig::default().with_coordinator(cluster.coordinator_uri.clone()),
+        ClientIdentity::new_client(921),
+    )
+    .await
+    .unwrap();
+    writer
+        .upload_data(Bytes::from(build_sample_parquet()), "/events.parquet")
+        .await
+        .unwrap();
+
+    let mut session = SqlSession::connect(cluster.coordinator_uri.clone())
+        .await
+        .unwrap();
+    session.register("events", "/events.parquet").await.unwrap();
+
+    // Multi-stage aggregate + top-K executed with Sink::Discard
+    let dataset = session
+        .plan(
+            r#"SELECT "URL", COUNT(*) AS n FROM events WHERE "CounterID" = 62 GROUP BY "URL" ORDER BY n DESC LIMIT 2"#,
+        )
+        .unwrap();
+    let submission = dataset.discard().await.unwrap();
+    let completed = quark_test_support::wait_for_terminal_job(&cluster, &submission.job_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        completed.status,
+        quark_core::proto::AnalysisJobStatus::Succeeded as i32
+    );
+    let merge_task = completed
+        .tasks
+        .iter()
+        .find(|t| t.stage_id == 2)
+        .expect("merge stage task");
+    assert_eq!(merge_task.result_size_bytes, 0);
+    assert_eq!(merge_task.metrics.as_ref().unwrap().output_rows, 2);
+
+    // Single-stage scan executed with Sink::Discard
+    let scan_dataset = session
+        .plan(r#"SELECT "URL" FROM events WHERE "CounterID" = 62"#)
+        .unwrap();
+    let scan_submission = scan_dataset.discard().await.unwrap();
+    let scan_completed =
+        quark_test_support::wait_for_terminal_job(&cluster, &scan_submission.job_id)
+            .await
+            .unwrap();
+    assert_eq!(
+        scan_completed.status,
+        quark_core::proto::AnalysisJobStatus::Succeeded as i32
+    );
+    let scan_rows: u64 = scan_completed
+        .tasks
+        .iter()
+        .map(|t| t.metrics.as_ref().unwrap().output_rows)
+        .sum();
+    let scan_bytes: u64 = scan_completed
+        .tasks
+        .iter()
+        .map(|t| t.result_size_bytes)
+        .sum();
+    assert_eq!(scan_rows, 4);
+    assert_eq!(scan_bytes, 0);
+
+    // No SQL output directory or user output files were written.
+    let root = client.list_directory("/").await.unwrap();
+    let user_entries: Vec<_> = root
+        .iter()
+        .filter(|node| node.name != "_quark")
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(user_entries, vec!["events.parquet"]);
+    assert!(client.list_directory("/_quark/sql").await.is_err());
+
+    cluster.coordinator_server.abort();
+}
