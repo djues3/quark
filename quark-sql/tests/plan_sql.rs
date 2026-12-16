@@ -7,7 +7,8 @@ use quark_plan::{
     AggregateFunction, BinaryOp, DataType, Expr, Field, Literal, LogicalPlan, Schema, UnaryOp,
 };
 use quark_sql::{
-    Catalog, SqlError, normalize_remote_path, plan_sql, plan_sql_all, quark_schema_from_arrow,
+    Catalog, SqlError, extract_table_names, normalize_remote_path, plan_sql, plan_sql_all,
+    quark_schema_from_arrow,
 };
 
 fn hits_schema() -> Schema {
@@ -424,5 +425,37 @@ fn repo_root_queries_sql_plans_all_34_queries() {
             "query #{} produced empty schema",
             idx + 1
         );
+    }
+}
+
+#[test]
+fn explain_recognizes_inline_paths_and_mixed_statements() {
+    let sql = "-- inspect first\neXpLaIn /* query */ SELECT COUNT(*) FROM 'qfs:///a;b.parquet'; SELECT * FROM hits";
+    assert_eq!(
+        extract_table_names(sql).unwrap(),
+        ["qfs:///a;b.parquet", "hits"]
+    );
+    // Dataset-only entry points must never discard EXPLAIN and return a runnable plan.
+    assert!(matches!(
+        plan_sql(&hits_catalog(), "EXPLAIN SELECT * FROM hits"),
+        Err(SqlError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn only_plain_explain_select_is_supported() {
+    for statement in [
+        "EXPLAIN ANALYZE SELECT * FROM hits",
+        "EXPLAIN VERBOSE SELECT * FROM hits",
+        "EXPLAIN FORMAT JSON SELECT * FROM hits",
+        "EXPLAIN QUERY PLAN SELECT * FROM hits",
+        "EXPLAIN ESTIMATE SELECT * FROM hits",
+        "EXPLAIN (ANALYZE) SELECT * FROM hits",
+        "EXPLAIN DELETE FROM hits",
+        "EXPLAIN hits",
+        "DESCRIBE SELECT * FROM hits",
+        "EXPLAIN EXPLAIN SELECT * FROM hits",
+    ] {
+        assert!(extract_table_names(statement).is_err(), "{statement}");
     }
 }

@@ -7,6 +7,16 @@ import "coordinator.proto";
 service WorkerService {
   rpc UploadBlock(stream UploadBlockRequest) returns (UploadBlockResponse) {}
   rpc DownloadBlock(DownloadBlockRequest) returns (stream DownloadBlockResponse) {}
+  // Lower and format representative physical task plans without opening inputs or sinks.
+  rpc ExplainTasks(ExplainTasksRequest) returns (ExplainTasksResponse) {}
+}
+
+message ExplainTasksRequest {
+  repeated bytes execution_plans = 1;
+}
+
+message ExplainTasksResponse {
+  repeated string plans = 1;
 }
 
 message DownloadBlockRequest {

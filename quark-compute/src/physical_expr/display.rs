@@ -1,6 +1,6 @@
 use std::fmt;
 
-use quark_plan::{DatePartUnit, ScalarFunction};
+use quark_plan::ScalarFunction;
 
 use super::{BinaryOp, PhysicalExpr, UnaryOp};
 
@@ -24,18 +24,13 @@ impl fmt::Display for PhysicalExpr {
                 write!(f, "({} {} {})", binary.left(), binary.op(), binary.right())
             }
             Self::ScalarFunction(func) => {
-                let name = match func.func() {
-                    ScalarFunction::ToTimestampSeconds => "to_timestamp_seconds".to_string(),
-                    ScalarFunction::DatePart(unit) => {
-                        format!("date_part({})", fmt_date_part_unit(unit))
-                    }
-                    ScalarFunction::DateTrunc(unit) => {
-                        format!("date_trunc({})", fmt_date_part_unit(unit))
-                    }
-                    ScalarFunction::OctetLength => "octet_length".to_string(),
-                    ScalarFunction::RegexpReplace => "regexp_replace".to_string(),
-                };
-                write!(f, "{name}(")?;
+                match func.func() {
+                    ScalarFunction::ToTimestampSeconds => f.write_str("to_timestamp_seconds(")?,
+                    ScalarFunction::DatePart(unit) => write!(f, "date_part({unit})(")?,
+                    ScalarFunction::DateTrunc(unit) => write!(f, "date_trunc({unit})(")?,
+                    ScalarFunction::OctetLength => f.write_str("octet_length(")?,
+                    ScalarFunction::RegexpReplace => f.write_str("regexp_replace(")?,
+                }
                 for (index, arg) in func.args().iter().enumerate() {
                     if index != 0 {
                         f.write_str(", ")?;
@@ -52,17 +47,6 @@ impl fmt::Display for PhysicalExpr {
                 case.else_expr()
             ),
         }
-    }
-}
-
-fn fmt_date_part_unit(unit: DatePartUnit) -> &'static str {
-    match unit {
-        DatePartUnit::Year => "year",
-        DatePartUnit::Month => "month",
-        DatePartUnit::Day => "day",
-        DatePartUnit::Hour => "hour",
-        DatePartUnit::Minute => "minute",
-        DatePartUnit::Second => "second",
     }
 }
 
@@ -83,19 +67,6 @@ impl fmt::Display for BinaryOp {
             Self::Multiply => "*",
             Self::Divide => "/",
         })
-    }
-}
-
-/// Keep ordinary names readable while escaping names that could introduce
-/// extra lines or be confused with expression syntax.
-pub(crate) fn fmt_identifier(name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut chars = name.chars();
-    if chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_')
-    {
-        f.write_str(name)
-    } else {
-        write!(f, "{name:?}")
     }
 }
 

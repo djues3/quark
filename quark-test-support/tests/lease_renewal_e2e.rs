@@ -99,6 +99,13 @@ impl proto::worker_service_server::WorkerService for SlowWorker {
     ) -> Result<Response<Self::DownloadBlockStream>, Status> {
         self.inner.download_block(request).await
     }
+
+    async fn explain_tasks(
+        &self,
+        request: Request<proto::ExplainTasksRequest>,
+    ) -> Result<Response<proto::ExplainTasksResponse>, Status> {
+        self.inner.explain_tasks(request).await
+    }
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@ use parquet::file::metadata::{FooterTail, ParquetMetaData, ParquetMetaDataReader
 use quark_core::block_offset::BlockOffsetIndex;
 use quark_core::proto;
 use quark_plan::{
-    JobPlan, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleSpec, SourcePartition,
-    encode_physical_task_plan,
+    AggregateExpr, Expr, JobPlan, LogicalPlan, PhysicalTaskKind, PhysicalTaskPlan, ShuffleSpec,
+    Sink, SortExpr, SourcePartition, encode_physical_task_plan,
 };
 use tokio_stream::StreamExt;
 use tracing::{debug, info, instrument, warn};
@@ -32,25 +32,29 @@ const PARQUET_FOOTER_SIZE: u64 = 8;
 const BLOCK_SIZE_WAIT_ATTEMPTS: usize = 50;
 const BLOCK_SIZE_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 
-struct PlannedSourcePartition {
-    partition_index: u32,
-    block_id: BlockId,
-    is_last_block: bool,
-    row_group_index: Option<usize>,
+pub(super) struct PlannedSourcePartition {
+    pub(super) partition_index: u32,
+    pub(super) block_id: BlockId,
+    pub(super) is_last_block: bool,
+    pub(super) row_group_index: Option<usize>,
+}
+
+pub(super) struct ResolvedSource {
+    pub(super) source_path: String,
+    pub(super) partitions: Vec<PlannedSourcePartition>,
+    pub(super) total_row_groups: u64,
+    pub(super) pruned_row_groups: u64,
 }
 
 impl AnalysisJobManager {
-    #[instrument(name = "analysis_planning", skip_all, fields(job_id))]
-    pub(super) async fn prepare_physical_job(
+    pub(super) async fn resolve_source_partitions(
         &self,
-        job_id: &str,
-        plan: &JobPlan,
+        plan: &LogicalPlan,
         fs: &FsManager,
         blocks: &BlockManager,
         cluster: &Registry,
-    ) -> Result<PreparedJob, AnalysisError> {
-        validate_supported_plan(plan)?;
-        let source_path = source_path(&plan.input)?;
+    ) -> Result<ResolvedSource, AnalysisError> {
+        let source_path = source_path(plan)?;
         let entry = fs
             .stat(source_path)
             .await
@@ -66,47 +70,53 @@ impl AnalysisJobManager {
             )));
         };
 
-        let decomposed = decompose_plan(&plan.input)?;
-        match (&decomposed.core, &decomposed.limit) {
-            (CorePlan::Aggregate { group_exprs, .. }, None) => {
-                ensure_shuffle_directories(fs, job_id, 0, aggregate_partition_count(group_exprs))
-                    .await?;
-            }
-            (CorePlan::Aggregate { group_exprs, .. }, Some(_)) => {
-                ensure_shuffle_directories(fs, job_id, 0, aggregate_partition_count(group_exprs))
-                    .await?;
-                ensure_shuffle_directories(fs, job_id, 1, 1).await?;
-            }
-            (CorePlan::Scan(_), Some(_)) => {
-                ensure_shuffle_directories(fs, job_id, 0, 1).await?;
-            }
-            (CorePlan::Scan(_), None) => {}
-        }
-
-        let (source_partitions, total_row_groups, pruned_row_groups) =
-            if is_parquet_source(&plan.input) {
-                self.plan_parquet_partitions(
-                    source_path,
-                    &plan.input,
-                    &source_blocks,
-                    blocks,
-                    cluster,
-                )
+        let (partitions, total_row_groups, pruned_row_groups) = if is_parquet_source(plan) {
+            self.plan_parquet_partitions(source_path, plan, &source_blocks, blocks, cluster)
                 .await?
-            } else {
-                let block_count = source_blocks.len();
-                let partitions = source_blocks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(partition_index, block_id)| PlannedSourcePartition {
-                        partition_index: partition_index as u32,
-                        block_id,
-                        is_last_block: partition_index + 1 == block_count,
-                        row_group_index: None,
-                    })
-                    .collect();
-                (partitions, 0, 0)
-            };
+        } else {
+            let block_count = source_blocks.len();
+            let partitions = source_blocks
+                .into_iter()
+                .enumerate()
+                .map(|(partition_index, block_id)| PlannedSourcePartition {
+                    partition_index: partition_index as u32,
+                    block_id,
+                    is_last_block: partition_index + 1 == block_count,
+                    row_group_index: None,
+                })
+                .collect();
+            (partitions, 0, 0)
+        };
+
+        Ok(ResolvedSource {
+            source_path: source_path.to_string(),
+            partitions,
+            total_row_groups,
+            pruned_row_groups,
+        })
+    }
+
+    #[instrument(name = "analysis_planning", skip_all, fields(job_id))]
+    pub(super) async fn prepare_physical_job(
+        &self,
+        job_id: &str,
+        plan: &JobPlan,
+        fs: &FsManager,
+        blocks: &BlockManager,
+        cluster: &Registry,
+    ) -> Result<PreparedJob, AnalysisError> {
+        validate_supported_plan(plan)?;
+        let resolved = self
+            .resolve_source_partitions(&plan.input, fs, blocks, cluster)
+            .await?;
+
+        let stage_specs = build_stage_specs(
+            job_id,
+            &plan.input,
+            &plan.sink,
+            !resolved.partitions.is_empty(),
+        )?;
+        prepare_shuffle(fs, job_id, &stage_specs).await?;
 
         // Filesystem preparation and Parquet footer reads are async; placement is
         // synchronous. Serialize placement against other submissions and task
@@ -114,17 +124,17 @@ impl AnalysisJobManager {
         // succeeds.
         let mut loads = self.worker_loads.lock().expect("worker load lock poisoned");
         let mut planned_loads = loads.clone();
-        let mut prepared = plan_physical_tasks(
+        let mut prepared = materialize_physical_tasks(
             job_id,
-            plan,
-            source_path,
-            source_partitions,
+            &stage_specs,
+            &resolved.source_path,
+            resolved.partitions,
             blocks,
             cluster,
             &mut planned_loads,
         )?;
-        prepared.total_row_groups = total_row_groups;
-        prepared.pruned_row_groups = pruned_row_groups;
+        prepared.total_row_groups = resolved.total_row_groups;
+        prepared.pruned_row_groups = resolved.pruned_row_groups;
         *loads = planned_loads;
         // Do not keep the placement lock while emitting assignment logs.
         drop(loads);
@@ -389,7 +399,7 @@ impl AnalysisJobManager {
             }
 
             let bytes = downloaded.ok_or_else(|| {
-                AnalysisError::UnsupportedSource(format!(
+                AnalysisError::WorkerRpc(format!(
                     "Failed to read Parquet footer from block {block_id} for {source_path}: {}",
                     last_error.unwrap_or_else(|| "no live replicas succeeded".to_string())
                 ))
@@ -398,7 +408,7 @@ impl AnalysisJobManager {
         }
 
         if output.len() != expected_total {
-            return Err(AnalysisError::UnsupportedSource(format!(
+            return Err(AnalysisError::WorkerRpc(format!(
                 "Parquet footer read for {source_path} returned {} bytes, expected {expected_total}",
                 output.len()
             )));
@@ -466,7 +476,7 @@ async fn resolve_block_sizes(
             tokio::time::sleep(BLOCK_SIZE_WAIT_INTERVAL).await;
         }
     }
-    Err(AnalysisError::UnsupportedSource(format!(
+    Err(AnalysisError::WorkerRpc(format!(
         "Finalized block sizes for Parquet source {source_path} were not published"
     )))
 }
@@ -541,7 +551,7 @@ fn reserve_least_loaded(
     Some(worker)
 }
 
-fn aggregate_partition_count(group_exprs: &[quark_plan::Expr]) -> u32 {
+fn aggregate_partition_count(group_exprs: &[Expr]) -> u32 {
     if group_exprs.is_empty() {
         1
     } else {
@@ -562,56 +572,182 @@ fn select_reduce_workers(cluster: &Registry) -> Result<Vec<WorkerId>, AnalysisEr
     Ok(workers)
 }
 
-fn plan_physical_tasks(
-    job_id: &str,
-    plan: &JobPlan,
-    source_path: &str,
-    source_partitions: Vec<PlannedSourcePartition>,
-    blocks: &BlockManager,
-    cluster: &Registry,
-    loads: &mut HashMap<WorkerId, usize>,
-) -> Result<PreparedJob, AnalysisError> {
-    let decomposed = decompose_plan(&plan.input)?;
-    match (decomposed.core, decomposed.limit) {
-        (
-            CorePlan::Aggregate {
-                input: scan_input,
+pub(super) enum ScanTaskTemplate {
+    ScanWrite {
+        input: LogicalPlan,
+        sink: Sink,
+    },
+    PartialLimit {
+        input: LogicalPlan,
+        order_by: Vec<SortExpr>,
+        limit: usize,
+        shuffle: ShuffleSpec,
+    },
+    PartialAggregate {
+        input: LogicalPlan,
+        group_exprs: Vec<Expr>,
+        aggr_exprs: Vec<AggregateExpr>,
+        shuffle: ShuffleSpec,
+    },
+}
+
+impl ScanTaskTemplate {
+    pub(super) fn task_kind(&self) -> TaskKind {
+        match self {
+            Self::ScanWrite { .. } => TaskKind::ScanWrite,
+            Self::PartialLimit { .. } => TaskKind::PartialLimit,
+            Self::PartialAggregate { .. } => TaskKind::PartialAggregate,
+        }
+    }
+
+    pub(super) fn to_physical_kind(&self, source: SourcePartition) -> PhysicalTaskKind {
+        match self {
+            Self::ScanWrite { input, sink } => PhysicalTaskKind::ScanWrite {
+                input: input.clone(),
+                sink: sink.clone(),
+                source,
+            },
+            Self::PartialLimit {
+                input,
+                order_by,
+                limit,
+                shuffle,
+            } => PhysicalTaskKind::PartialLimit {
+                input: input.clone(),
+                order_by: order_by.clone(),
+                limit: *limit,
+                source,
+                shuffle: shuffle.clone(),
+            },
+            Self::PartialAggregate {
+                input,
                 group_exprs,
                 aggr_exprs,
-                having,
+                shuffle,
+            } => PhysicalTaskKind::PartialAggregate {
+                input: input.clone(),
+                group_exprs: group_exprs.clone(),
+                aggr_exprs: aggr_exprs.clone(),
+                source,
+                shuffle: shuffle.clone(),
             },
-            Some(limit),
-        ) => plan_aggregate_limit_tasks(
-            job_id,
-            plan,
-            scan_input,
-            group_exprs,
-            aggr_exprs,
-            having,
-            limit.order_by,
-            limit.limit,
-            limit.offset,
-            decomposed.post_project,
-            source_path,
-            source_partitions,
-            blocks,
-            cluster,
-            loads,
-        ),
-        (CorePlan::Scan(scan_input), Some(limit)) => plan_scan_limit_tasks(
-            job_id,
-            plan,
-            scan_input,
-            limit.order_by,
-            limit.limit,
-            limit.offset,
-            decomposed.post_project,
-            source_path,
-            source_partitions,
-            blocks,
-            cluster,
-            loads,
-        ),
+        }
+    }
+
+    fn outbound_shuffle_partitions(&self) -> Option<u32> {
+        match self {
+            Self::ScanWrite { .. } => None,
+            Self::PartialLimit { shuffle, .. } | Self::PartialAggregate { shuffle, .. } => {
+                Some(shuffle.partition_count)
+            }
+        }
+    }
+}
+
+pub(super) enum StageTemplate {
+    Scan(ScanTaskTemplate),
+    Reduce {
+        kind: TaskKind,
+        partition_count: u32,
+        input_shuffle_base: String,
+        task_kind: PhysicalTaskKind,
+    },
+}
+
+impl StageTemplate {
+    fn outbound_shuffle_partitions(&self) -> Option<u32> {
+        match self {
+            Self::Scan(scan) => scan.outbound_shuffle_partitions(),
+            Self::Reduce {
+                task_kind: PhysicalTaskKind::FinalAggregateLimit { shuffle, .. },
+                ..
+            } => Some(shuffle.partition_count),
+            Self::Reduce { .. } => None,
+        }
+    }
+}
+
+pub(super) struct StageSpec {
+    pub(super) stage_id: u32,
+    pub(super) depends_on: Vec<u32>,
+    pub(super) template: StageTemplate,
+}
+
+pub(super) fn source_partition(
+    source_path: &str,
+    partition: &PlannedSourcePartition,
+) -> SourcePartition {
+    SourcePartition {
+        partition_index: partition.partition_index,
+        source_path: source_path.to_string(),
+        block_id: partition.block_id.to_string(),
+        is_last_block: partition.is_last_block,
+        row_group_index: partition.row_group_index,
+    }
+}
+
+/// Build the distributed stage graph once for both job submission and EXPLAIN.
+pub(super) fn build_stage_specs(
+    job_id: &str,
+    plan: &LogicalPlan,
+    sink: &Sink,
+    has_source_partitions: bool,
+) -> Result<Vec<StageSpec>, AnalysisError> {
+    let decomposed = decompose_plan(plan)?;
+    let stage1_depends = if has_source_partitions {
+        vec![0]
+    } else {
+        Vec::new()
+    };
+
+    let stages = match (decomposed.core, decomposed.limit) {
+        (CorePlan::Scan(_), None) => vec![StageSpec {
+            stage_id: 0,
+            depends_on: Vec::new(),
+            template: StageTemplate::Scan(ScanTaskTemplate::ScanWrite {
+                input: plan.clone(),
+                sink: sink.clone(),
+            }),
+        }],
+        (CorePlan::Scan(scan_input), Some(limit)) => {
+            let fetch = limit_fetch(limit.limit, limit.offset)?;
+            let input_schema = quark_plan::scan_schema(scan_input)
+                .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+            let shuffle = ShuffleSpec {
+                partition_count: 1,
+                base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
+            };
+            vec![
+                StageSpec {
+                    stage_id: 0,
+                    depends_on: Vec::new(),
+                    template: StageTemplate::Scan(ScanTaskTemplate::PartialLimit {
+                        input: scan_input.clone(),
+                        order_by: limit.order_by.to_vec(),
+                        limit: fetch,
+                        shuffle: shuffle.clone(),
+                    }),
+                },
+                StageSpec {
+                    stage_id: 1,
+                    depends_on: stage1_depends,
+                    template: StageTemplate::Reduce {
+                        kind: TaskKind::MergeLimit,
+                        partition_count: 1,
+                        input_shuffle_base: shuffle.base_path,
+                        task_kind: PhysicalTaskKind::MergeLimit {
+                            input_schema,
+                            order_by: limit.order_by.to_vec(),
+                            limit: limit.limit,
+                            offset: limit.offset,
+                            project: decomposed.post_project.map(|exprs| exprs.to_vec()),
+                            inputs: Vec::new(),
+                            sink: sink.clone(),
+                        },
+                    },
+                },
+            ]
+        }
         (
             CorePlan::Aggregate {
                 input,
@@ -620,230 +756,245 @@ fn plan_physical_tasks(
                 having,
             },
             None,
-        ) => plan_aggregate_tasks(
-            job_id,
-            plan,
-            input,
-            group_exprs,
-            aggr_exprs,
-            having,
-            source_path,
-            source_partitions,
-            blocks,
-            cluster,
-            loads,
-        ),
-        (CorePlan::Scan(_), None) => plan_scan_write_tasks(
-            job_id,
-            plan,
-            source_path,
-            source_partitions,
-            blocks,
-            cluster,
-            loads,
-        ),
-    }
+        ) => {
+            let aggregate_input_schema = quark_plan::scan_schema(input)
+                .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+            // Global aggregation has exactly one owning reducer, including empty input.
+            let final_partition_count = aggregate_partition_count(group_exprs);
+            let shuffle = ShuffleSpec {
+                partition_count: final_partition_count,
+                base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
+            };
+            vec![
+                StageSpec {
+                    stage_id: 0,
+                    depends_on: Vec::new(),
+                    template: StageTemplate::Scan(ScanTaskTemplate::PartialAggregate {
+                        input: input.clone(),
+                        group_exprs: group_exprs.to_vec(),
+                        aggr_exprs: aggr_exprs.to_vec(),
+                        shuffle: shuffle.clone(),
+                    }),
+                },
+                StageSpec {
+                    stage_id: 1,
+                    depends_on: stage1_depends,
+                    template: StageTemplate::Reduce {
+                        kind: TaskKind::FinalAggregate,
+                        partition_count: final_partition_count,
+                        input_shuffle_base: shuffle.base_path,
+                        task_kind: PhysicalTaskKind::FinalAggregate {
+                            aggregate_input_schema,
+                            group_exprs: group_exprs.to_vec(),
+                            aggr_exprs: aggr_exprs.to_vec(),
+                            having,
+                            inputs: Vec::new(),
+                            sink: sink.clone(),
+                        },
+                    },
+                },
+            ]
+        }
+        (
+            CorePlan::Aggregate {
+                input,
+                group_exprs,
+                aggr_exprs,
+                having,
+            },
+            Some(limit),
+        ) => {
+            let fetch = limit_fetch(limit.limit, limit.offset)?;
+            let aggregate_input_schema = quark_plan::scan_schema(input)
+                .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+            let aggregate_output_schema =
+                quark_plan::aggregate_schema(&aggregate_input_schema, group_exprs, aggr_exprs)
+                    .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
+            let final_partition_count = aggregate_partition_count(group_exprs);
+            let stage0_shuffle = ShuffleSpec {
+                partition_count: final_partition_count,
+                base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
+            };
+            let stage1_shuffle = ShuffleSpec {
+                partition_count: 1,
+                base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-1"),
+            };
+            vec![
+                StageSpec {
+                    stage_id: 0,
+                    depends_on: Vec::new(),
+                    template: StageTemplate::Scan(ScanTaskTemplate::PartialAggregate {
+                        input: input.clone(),
+                        group_exprs: group_exprs.to_vec(),
+                        aggr_exprs: aggr_exprs.to_vec(),
+                        shuffle: stage0_shuffle.clone(),
+                    }),
+                },
+                StageSpec {
+                    stage_id: 1,
+                    depends_on: stage1_depends,
+                    template: StageTemplate::Reduce {
+                        kind: TaskKind::FinalAggregateLimit,
+                        partition_count: final_partition_count,
+                        input_shuffle_base: stage0_shuffle.base_path,
+                        task_kind: PhysicalTaskKind::FinalAggregateLimit {
+                            aggregate_input_schema,
+                            group_exprs: group_exprs.to_vec(),
+                            aggr_exprs: aggr_exprs.to_vec(),
+                            having,
+                            order_by: limit.order_by.to_vec(),
+                            limit: fetch,
+                            inputs: Vec::new(),
+                            shuffle: stage1_shuffle.clone(),
+                        },
+                    },
+                },
+                StageSpec {
+                    stage_id: 2,
+                    depends_on: vec![1],
+                    template: StageTemplate::Reduce {
+                        kind: TaskKind::MergeLimit,
+                        partition_count: 1,
+                        input_shuffle_base: stage1_shuffle.base_path,
+                        task_kind: PhysicalTaskKind::MergeLimit {
+                            input_schema: aggregate_output_schema,
+                            order_by: limit.order_by.to_vec(),
+                            limit: limit.limit,
+                            offset: limit.offset,
+                            project: decomposed.post_project.map(|exprs| exprs.to_vec()),
+                            inputs: Vec::new(),
+                            sink: sink.clone(),
+                        },
+                    },
+                },
+            ]
+        }
+    };
+
+    Ok(stages)
 }
 
-fn plan_scan_write_tasks(
+fn limit_fetch(limit: usize, offset: usize) -> Result<usize, AnalysisError> {
+    let fetch = limit
+        .checked_add(offset)
+        .ok_or_else(|| AnalysisError::InvalidPlan("Limit + offset overflow".into()))?;
+    Ok(if limit == 0 { 0 } else { fetch })
+}
+
+fn materialize_physical_tasks(
     job_id: &str,
-    plan: &JobPlan,
+    stage_specs: &[StageSpec],
     source_path: &str,
     source_partitions: Vec<PlannedSourcePartition>,
     blocks: &BlockManager,
     cluster: &Registry,
     loads: &mut HashMap<WorkerId, usize>,
 ) -> Result<PreparedJob, AnalysisError> {
-    let mut tasks = Vec::with_capacity(source_partitions.len());
-    let mut stage_task_ids = Vec::with_capacity(source_partitions.len());
+    let mut tasks = Vec::new();
+    let mut stages = Vec::with_capacity(stage_specs.len());
+    let mut reduce_workers: Option<Vec<WorkerId>> = None;
 
-    for partition in source_partitions {
-        let worker_id = select_worker(partition.block_id, blocks, cluster, loads)?;
-        let task_id = stage_task_id(job_id, 0, partition.partition_index);
-        let block_id_str = partition.block_id.to_string();
-        let source = SourcePartition {
-            partition_index: partition.partition_index,
-            source_path: source_path.to_string(),
-            block_id: block_id_str.clone(),
-            is_last_block: partition.is_last_block,
-            row_group_index: partition.row_group_index,
-        };
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 0,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::ScanWrite {
-                input: plan.input.clone(),
-                sink: plan.sink.clone(),
-                source,
-            },
-        };
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition.partition_index,
-            block_id_str.clone(),
-            &physical_plan,
-        )?;
-
-        stage_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 0,
-            kind: TaskKind::ScanWrite,
-            partition_index: partition.partition_index,
-            partition_path: block_id_str,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(worker_id),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
-        });
-    }
-
-    Ok(PreparedJob {
-        total_row_groups: 0,
-        pruned_row_groups: 0,
-        tasks,
-        stages: vec![StageState {
-            stage_id: 0,
+    for spec in stage_specs {
+        let mut stage_task_ids = Vec::new();
+        match &spec.template {
+            StageTemplate::Scan(scan) => {
+                stage_task_ids.reserve(source_partitions.len());
+                for partition in &source_partitions {
+                    let worker_id = select_worker(partition.block_id, blocks, cluster, loads)?;
+                    let task_id = stage_task_id(job_id, spec.stage_id, partition.partition_index);
+                    let source = source_partition(source_path, partition);
+                    let block_id_str = source.block_id.clone();
+                    let physical_plan = PhysicalTaskPlan {
+                        job_id: job_id.to_string(),
+                        stage_id: spec.stage_id,
+                        task_id: task_id.clone(),
+                        kind: scan.to_physical_kind(source),
+                    };
+                    let command = task_command(
+                        job_id,
+                        &task_id,
+                        partition.partition_index,
+                        block_id_str.clone(),
+                        &physical_plan,
+                    )?;
+                    stage_task_ids.push(task_id.clone());
+                    tasks.push(TaskState {
+                        job_id: job_id.to_string(),
+                        task_id,
+                        stage_id: spec.stage_id,
+                        kind: scan.task_kind(),
+                        partition_index: partition.partition_index,
+                        partition_path: block_id_str,
+                        status: proto::AnalysisTaskStatus::Pending,
+                        assigned_worker: Some(worker_id),
+                        queued: false,
+                        command,
+                        shuffle_artifacts: Vec::new(),
+                        started_at: None,
+                        error: None,
+                        result_size_bytes: 0,
+                        metrics: None,
+                        attempts: 0,
+                    });
+                }
+            }
+            StageTemplate::Reduce {
+                kind,
+                partition_count,
+                input_shuffle_base,
+                task_kind,
+            } => {
+                let workers = match &reduce_workers {
+                    Some(workers) => workers,
+                    None => reduce_workers.insert(select_reduce_workers(cluster)?),
+                };
+                stage_task_ids.reserve(*partition_count as usize);
+                for partition_index in 0..*partition_count {
+                    let worker_id = reserve_least_loaded(workers.iter().copied(), loads)
+                        .ok_or(AnalysisError::NoAvailableStageWorker)?;
+                    let task_id = stage_task_id(job_id, spec.stage_id, partition_index);
+                    let physical_plan = PhysicalTaskPlan {
+                        job_id: job_id.to_string(),
+                        stage_id: spec.stage_id,
+                        task_id: task_id.clone(),
+                        kind: task_kind.clone(),
+                    };
+                    let partition_path =
+                        format!("{input_shuffle_base}/partition-{partition_index}");
+                    let command = task_command(
+                        job_id,
+                        &task_id,
+                        partition_index,
+                        partition_path.clone(),
+                        &physical_plan,
+                    )?;
+                    stage_task_ids.push(task_id.clone());
+                    tasks.push(TaskState {
+                        job_id: job_id.to_string(),
+                        task_id,
+                        stage_id: spec.stage_id,
+                        kind: *kind,
+                        partition_index,
+                        partition_path,
+                        status: proto::AnalysisTaskStatus::Pending,
+                        assigned_worker: Some(worker_id),
+                        queued: false,
+                        command,
+                        shuffle_artifacts: Vec::new(),
+                        started_at: None,
+                        error: None,
+                        result_size_bytes: 0,
+                        metrics: None,
+                        attempts: 0,
+                    });
+                }
+            }
+        }
+        stages.push(StageState {
+            stage_id: spec.stage_id,
             task_ids: stage_task_ids,
-            depends_on: Vec::new(),
+            depends_on: spec.depends_on.clone(),
             queued: false,
-        }],
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_aggregate_tasks(
-    job_id: &str,
-    plan: &JobPlan,
-    input: &LogicalPlan,
-    group_exprs: &[quark_plan::Expr],
-    aggr_exprs: &[quark_plan::AggregateExpr],
-    having: Option<quark_plan::Expr>,
-    source_path: &str,
-    source_partitions: Vec<PlannedSourcePartition>,
-    blocks: &BlockManager,
-    cluster: &Registry,
-    loads: &mut HashMap<WorkerId, usize>,
-) -> Result<PreparedJob, AnalysisError> {
-    let mut tasks =
-        Vec::with_capacity(source_partitions.len() + DEFAULT_SHUFFLE_PARTITIONS as usize);
-    let aggregate_input_schema = quark_plan::scan_schema(input)
-        .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
-    let mut partial_task_ids = Vec::with_capacity(source_partitions.len());
-    let shuffle = ShuffleSpec {
-        partition_count: aggregate_partition_count(group_exprs),
-        base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
-    };
-
-    for partition in source_partitions {
-        let worker_id = select_worker(partition.block_id, blocks, cluster, loads)?;
-        let task_id = stage_task_id(job_id, 0, partition.partition_index);
-        let block_id_str = partition.block_id.to_string();
-        let source = SourcePartition {
-            partition_index: partition.partition_index,
-            source_path: source_path.to_string(),
-            block_id: block_id_str.clone(),
-            is_last_block: partition.is_last_block,
-            row_group_index: partition.row_group_index,
-        };
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 0,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::PartialAggregate {
-                input: input.clone(),
-                group_exprs: group_exprs.to_vec(),
-                aggr_exprs: aggr_exprs.to_vec(),
-                source,
-                shuffle: shuffle.clone(),
-            },
-        };
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition.partition_index,
-            block_id_str.clone(),
-            &physical_plan,
-        )?;
-
-        partial_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 0,
-            kind: TaskKind::PartialAggregate,
-            partition_index: partition.partition_index,
-            partition_path: block_id_str,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(worker_id),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
-        });
-    }
-
-    let reduce_workers = select_reduce_workers(cluster)?;
-    // Global aggregation has exactly one owning reducer, including empty input.
-    let final_partition_count = shuffle.partition_count;
-    let mut final_task_ids = Vec::with_capacity(final_partition_count as usize);
-    for partition_index in 0..final_partition_count {
-        let reduce_worker = reserve_least_loaded(reduce_workers.iter().copied(), loads)
-            .ok_or(AnalysisError::NoAvailableStageWorker)?;
-        let task_id = stage_task_id(job_id, 1, partition_index);
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 1,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::FinalAggregate {
-                aggregate_input_schema: aggregate_input_schema.clone(),
-                group_exprs: group_exprs.to_vec(),
-                aggr_exprs: aggr_exprs.to_vec(),
-                having: having.clone(),
-                inputs: Vec::new(),
-                sink: plan.sink.clone(),
-            },
-        };
-        let partition_path = format!("{}/partition-{partition_index}", shuffle.base_path);
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition_index,
-            partition_path.clone(),
-            &physical_plan,
-        )?;
-
-        final_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 1,
-            kind: TaskKind::FinalAggregate,
-            partition_index,
-            partition_path,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(reduce_worker),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
         });
     }
 
@@ -851,394 +1002,7 @@ fn plan_aggregate_tasks(
         total_row_groups: 0,
         pruned_row_groups: 0,
         tasks,
-        stages: vec![
-            StageState {
-                stage_id: 0,
-                task_ids: partial_task_ids.clone(),
-                depends_on: Vec::new(),
-                queued: false,
-            },
-            StageState {
-                stage_id: 1,
-                task_ids: final_task_ids,
-                depends_on: if partial_task_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![0]
-                },
-                queued: false,
-            },
-        ],
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_scan_limit_tasks(
-    job_id: &str,
-    plan: &JobPlan,
-    scan_input: &LogicalPlan,
-    order_by: &[quark_plan::SortExpr],
-    limit: usize,
-    offset: usize,
-    post_project: Option<&[quark_plan::Expr]>,
-    source_path: &str,
-    source_partitions: Vec<PlannedSourcePartition>,
-    blocks: &BlockManager,
-    cluster: &Registry,
-    loads: &mut HashMap<WorkerId, usize>,
-) -> Result<PreparedJob, AnalysisError> {
-    let fetch = limit
-        .checked_add(offset)
-        .ok_or_else(|| AnalysisError::InvalidPlan("Limit + offset overflow".into()))?;
-    let fetch = if limit == 0 { 0 } else { fetch };
-    let input_schema = quark_plan::scan_schema(scan_input)
-        .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
-    let partition_count = source_partitions.len();
-    let mut tasks = Vec::with_capacity(partition_count + 1);
-    let mut partial_task_ids = Vec::with_capacity(partition_count);
-    let shuffle = ShuffleSpec {
-        partition_count: 1,
-        base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
-    };
-
-    for partition in source_partitions {
-        let worker_id = select_worker(partition.block_id, blocks, cluster, loads)?;
-        let task_id = stage_task_id(job_id, 0, partition.partition_index);
-        let block_id_str = partition.block_id.to_string();
-        let source = SourcePartition {
-            partition_index: partition.partition_index,
-            source_path: source_path.to_string(),
-            block_id: block_id_str.clone(),
-            is_last_block: partition.is_last_block,
-            row_group_index: partition.row_group_index,
-        };
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 0,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::PartialLimit {
-                input: scan_input.clone(),
-                order_by: order_by.to_vec(),
-                limit: fetch,
-                source,
-                shuffle: shuffle.clone(),
-            },
-        };
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition.partition_index,
-            block_id_str.clone(),
-            &physical_plan,
-        )?;
-
-        partial_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 0,
-            kind: TaskKind::PartialLimit,
-            partition_index: partition.partition_index,
-            partition_path: block_id_str,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(worker_id),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
-        });
-    }
-
-    let reduce_workers = select_reduce_workers(cluster)?;
-    let merge_worker = reserve_least_loaded(reduce_workers.iter().copied(), loads)
-        .ok_or(AnalysisError::NoAvailableStageWorker)?;
-    let merge_task_id = stage_task_id(job_id, 1, 0);
-    let merge_partition_path = format!("{}/partition-0", shuffle.base_path);
-    let merge_plan = PhysicalTaskPlan {
-        job_id: job_id.to_string(),
-        stage_id: 1,
-        task_id: merge_task_id.clone(),
-        kind: PhysicalTaskKind::MergeLimit {
-            input_schema,
-            order_by: order_by.to_vec(),
-            limit,
-            offset,
-            project: post_project.map(|exprs| exprs.to_vec()),
-            inputs: Vec::new(),
-            sink: plan.sink.clone(),
-        },
-    };
-    let merge_command = task_command(
-        job_id,
-        &merge_task_id,
-        0,
-        merge_partition_path.clone(),
-        &merge_plan,
-    )?;
-    tasks.push(TaskState {
-        job_id: job_id.to_string(),
-        task_id: merge_task_id.clone(),
-        stage_id: 1,
-        kind: TaskKind::MergeLimit,
-        partition_index: 0,
-        partition_path: merge_partition_path,
-        status: proto::AnalysisTaskStatus::Pending,
-        assigned_worker: Some(merge_worker),
-        queued: false,
-        command: merge_command,
-        shuffle_artifacts: Vec::new(),
-        started_at: None,
-        error: None,
-        result_size_bytes: 0,
-        metrics: None,
-        attempts: 0,
-    });
-
-    Ok(PreparedJob {
-        total_row_groups: 0,
-        pruned_row_groups: 0,
-        tasks,
-        stages: vec![
-            StageState {
-                stage_id: 0,
-                task_ids: partial_task_ids.clone(),
-                depends_on: Vec::new(),
-                queued: false,
-            },
-            StageState {
-                stage_id: 1,
-                task_ids: vec![merge_task_id],
-                depends_on: if partial_task_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![0]
-                },
-                queued: false,
-            },
-        ],
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_aggregate_limit_tasks(
-    job_id: &str,
-    plan: &JobPlan,
-    input: &LogicalPlan,
-    group_exprs: &[quark_plan::Expr],
-    aggr_exprs: &[quark_plan::AggregateExpr],
-    having: Option<quark_plan::Expr>,
-    order_by: &[quark_plan::SortExpr],
-    limit: usize,
-    offset: usize,
-    post_project: Option<&[quark_plan::Expr]>,
-    source_path: &str,
-    source_partitions: Vec<PlannedSourcePartition>,
-    blocks: &BlockManager,
-    cluster: &Registry,
-    loads: &mut HashMap<WorkerId, usize>,
-) -> Result<PreparedJob, AnalysisError> {
-    let fetch = limit
-        .checked_add(offset)
-        .ok_or_else(|| AnalysisError::InvalidPlan("Limit + offset overflow".into()))?;
-    let fetch = if limit == 0 { 0 } else { fetch };
-    let aggregate_input_schema = quark_plan::scan_schema(input)
-        .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
-    let aggregate_output_schema =
-        quark_plan::aggregate_schema(&aggregate_input_schema, group_exprs, aggr_exprs)
-            .map_err(|error| AnalysisError::InvalidPlan(error.to_string()))?;
-    let stage0_shuffle = ShuffleSpec {
-        partition_count: aggregate_partition_count(group_exprs),
-        base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-0"),
-    };
-    let stage1_shuffle = ShuffleSpec {
-        partition_count: 1,
-        base_path: format!("/_quark/analysis/{job_id}/shuffle/stage-1"),
-    };
-    let partition_count = source_partitions.len();
-    let mut tasks =
-        Vec::with_capacity(partition_count + stage0_shuffle.partition_count as usize + 1);
-    let mut partial_task_ids = Vec::with_capacity(partition_count);
-
-    for partition in source_partitions {
-        let worker_id = select_worker(partition.block_id, blocks, cluster, loads)?;
-        let task_id = stage_task_id(job_id, 0, partition.partition_index);
-        let block_id_str = partition.block_id.to_string();
-        let source = SourcePartition {
-            partition_index: partition.partition_index,
-            source_path: source_path.to_string(),
-            block_id: block_id_str.clone(),
-            is_last_block: partition.is_last_block,
-            row_group_index: partition.row_group_index,
-        };
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 0,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::PartialAggregate {
-                input: input.clone(),
-                group_exprs: group_exprs.to_vec(),
-                aggr_exprs: aggr_exprs.to_vec(),
-                source,
-                shuffle: stage0_shuffle.clone(),
-            },
-        };
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition.partition_index,
-            block_id_str.clone(),
-            &physical_plan,
-        )?;
-
-        partial_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 0,
-            kind: TaskKind::PartialAggregate,
-            partition_index: partition.partition_index,
-            partition_path: block_id_str,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(worker_id),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
-        });
-    }
-
-    let reduce_workers = select_reduce_workers(cluster)?;
-    let final_partition_count = stage0_shuffle.partition_count;
-    let mut final_task_ids = Vec::with_capacity(final_partition_count as usize);
-    for partition_index in 0..final_partition_count {
-        let reduce_worker = reserve_least_loaded(reduce_workers.iter().copied(), loads)
-            .ok_or(AnalysisError::NoAvailableStageWorker)?;
-        let task_id = stage_task_id(job_id, 1, partition_index);
-        let physical_plan = PhysicalTaskPlan {
-            job_id: job_id.to_string(),
-            stage_id: 1,
-            task_id: task_id.clone(),
-            kind: PhysicalTaskKind::FinalAggregateLimit {
-                aggregate_input_schema: aggregate_input_schema.clone(),
-                group_exprs: group_exprs.to_vec(),
-                aggr_exprs: aggr_exprs.to_vec(),
-                having: having.clone(),
-                order_by: order_by.to_vec(),
-                limit: fetch,
-                inputs: Vec::new(),
-                shuffle: stage1_shuffle.clone(),
-            },
-        };
-        let partition_path = format!("{}/partition-{partition_index}", stage0_shuffle.base_path);
-        let command = task_command(
-            job_id,
-            &task_id,
-            partition_index,
-            partition_path.clone(),
-            &physical_plan,
-        )?;
-
-        final_task_ids.push(task_id.clone());
-        tasks.push(TaskState {
-            job_id: job_id.to_string(),
-            task_id,
-            stage_id: 1,
-            kind: TaskKind::FinalAggregateLimit,
-            partition_index,
-            partition_path,
-            status: proto::AnalysisTaskStatus::Pending,
-            assigned_worker: Some(reduce_worker),
-            queued: false,
-            command,
-            shuffle_artifacts: Vec::new(),
-            started_at: None,
-            error: None,
-            result_size_bytes: 0,
-            metrics: None,
-            attempts: 0,
-        });
-    }
-
-    let merge_worker = reserve_least_loaded(reduce_workers.iter().copied(), loads)
-        .ok_or(AnalysisError::NoAvailableStageWorker)?;
-    let merge_task_id = stage_task_id(job_id, 2, 0);
-    let merge_partition_path = format!("{}/partition-0", stage1_shuffle.base_path);
-    let merge_plan = PhysicalTaskPlan {
-        job_id: job_id.to_string(),
-        stage_id: 2,
-        task_id: merge_task_id.clone(),
-        kind: PhysicalTaskKind::MergeLimit {
-            input_schema: aggregate_output_schema,
-            order_by: order_by.to_vec(),
-            limit,
-            offset,
-            project: post_project.map(|exprs| exprs.to_vec()),
-            inputs: Vec::new(),
-            sink: plan.sink.clone(),
-        },
-    };
-    let merge_command = task_command(
-        job_id,
-        &merge_task_id,
-        0,
-        merge_partition_path.clone(),
-        &merge_plan,
-    )?;
-    tasks.push(TaskState {
-        job_id: job_id.to_string(),
-        task_id: merge_task_id.clone(),
-        stage_id: 2,
-        kind: TaskKind::MergeLimit,
-        partition_index: 0,
-        partition_path: merge_partition_path,
-        status: proto::AnalysisTaskStatus::Pending,
-        assigned_worker: Some(merge_worker),
-        queued: false,
-        command: merge_command,
-        shuffle_artifacts: Vec::new(),
-        started_at: None,
-        error: None,
-        result_size_bytes: 0,
-        metrics: None,
-        attempts: 0,
-    });
-
-    Ok(PreparedJob {
-        total_row_groups: 0,
-        pruned_row_groups: 0,
-        tasks,
-        stages: vec![
-            StageState {
-                stage_id: 0,
-                task_ids: partial_task_ids.clone(),
-                depends_on: Vec::new(),
-                queued: false,
-            },
-            StageState {
-                stage_id: 1,
-                task_ids: final_task_ids,
-                depends_on: if partial_task_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![0]
-                },
-                queued: false,
-            },
-            StageState {
-                stage_id: 2,
-                task_ids: vec![merge_task_id],
-                depends_on: vec![1],
-                queued: false,
-            },
-        ],
+        stages,
     })
 }
 
@@ -1260,6 +1024,20 @@ fn task_command(
         partition_path,
         trace_context: HashMap::new(),
     })
+}
+
+async fn prepare_shuffle(
+    fs: &FsManager,
+    job_id: &str,
+    stage_specs: &[StageSpec],
+) -> Result<(), AnalysisError> {
+    for spec in stage_specs {
+        if let Some(partition_count) = spec.template.outbound_shuffle_partitions() {
+            ensure_shuffle_directories(fs, job_id, spec.stage_id, partition_count).await?;
+        }
+    }
+
+    Ok(())
 }
 
 async fn ensure_shuffle_directories(

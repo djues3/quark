@@ -261,6 +261,15 @@ impl Dataset {
         self.sort(exprs)?.limit(limit)
     }
 
+    /// Explain logical operators, distributed stages and worker execution trees.
+    pub async fn explain(&self) -> crate::Result<String> {
+        self.ctx
+            .coordinator
+            .clone()
+            .explain_analysis_job(quark_plan::encode_logical_plan(&self.plan)?)
+            .await
+    }
+
     pub fn save_plan(
         self,
         path: impl Into<String>,

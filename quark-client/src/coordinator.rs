@@ -5,9 +5,9 @@ use crate::identity::ClientIdentity;
 use quark_core::proto::coordinator_service_client::CoordinatorServiceClient;
 use quark_core::proto::{
     AllocateBlocksRequest, AllocateBlocksResponse, CompleteFileRequest, CreateDirectoryRequest,
-    CreateFileRequest, DeleteRequest, FailFileRequest, GetAnalysisJobRequest,
-    GetAnalysisJobResponse, GetFileBlocksRequest, GetFileBlocksResponse, INode, LeaseToken,
-    ListDirectoryRequest, RenameRequest, RenewWriteLeaseRequest, StatRequest,
+    CreateFileRequest, DeleteRequest, ExplainAnalysisJobRequest, FailFileRequest,
+    GetAnalysisJobRequest, GetAnalysisJobResponse, GetFileBlocksRequest, GetFileBlocksResponse,
+    INode, LeaseToken, ListDirectoryRequest, RenameRequest, RenewWriteLeaseRequest, StatRequest,
     SubmitAnalysisJobRequest, SubmitAnalysisJobResponse,
 };
 use tonic::service::Interceptor;
@@ -224,6 +224,17 @@ impl CoordinatorClient {
             .await?
             .into_inner();
         Ok(response)
+    }
+
+    /// Plan against current file metadata without registering a job.
+    #[instrument(skip(self, encoded_plan))]
+    pub async fn explain_analysis_job(&mut self, encoded_plan: Vec<u8>) -> Result<String> {
+        Ok(self
+            .inner
+            .explain_analysis_job(ExplainAnalysisJobRequest { encoded_plan })
+            .await?
+            .into_inner()
+            .plan)
     }
 
     /// Submit an encoded analysis job plan to the coordinator.

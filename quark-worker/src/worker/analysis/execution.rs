@@ -2,7 +2,8 @@
 use super::{artifacts, input, reporting, storage::SharedStorage, stream::SharedOutbound};
 use anyhow::{Context, ensure};
 use quark_compute::task::{
-    run_final, run_final_aggregate_limit, run_merge_limit, run_partial, run_partial_limit, run_scan,
+    DEFAULT_BATCH_SIZE as BATCH_SIZE, run_final, run_final_aggregate_limit, run_merge_limit,
+    run_partial, run_partial_limit, run_scan,
 };
 use quark_core::proto;
 use quark_plan::{PhysicalTaskKind, decode_physical_task_plan};
@@ -11,8 +12,6 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info, info_span, instrument, warn};
-
-const BATCH_SIZE: usize = 8192;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(

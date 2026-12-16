@@ -143,7 +143,11 @@ pub(super) fn validate_supported_plan(plan: &JobPlan) -> Result<(), AnalysisErro
         },
     }
 
-    let decomposed = decompose_plan(&plan.input)?;
+    validate_supported_logical_plan(&plan.input)
+}
+
+pub(super) fn validate_supported_logical_plan(plan: &LogicalPlan) -> Result<(), AnalysisError> {
+    let decomposed = decompose_plan(plan)?;
     let core_schema = match &decomposed.core {
         CorePlan::Scan(scan) => {
             validate_scan_logical_plan(scan)?;

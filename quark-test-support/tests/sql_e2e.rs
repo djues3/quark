@@ -12,7 +12,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use quark_client::prelude::DataType;
 use quark_client::{BlockWriter, BlockWriterConfig, ClientIdentity};
-use quark_sql::SqlSession;
+use quark_sql::{SqlSession, SqlStatementResult};
 use quark_test_support::{Cluster, init_tracing};
 use tempfile::TempDir;
 
@@ -132,7 +132,12 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
     );
 
     // 2. Simple slideware query: SELECT COUNT(*) FROM hits
-    let res = session.execute("SELECT COUNT(*) FROM hits").await.unwrap();
+    let res = session
+        .execute("SELECT COUNT(*) FROM hits")
+        .await
+        .unwrap()
+        .into_select()
+        .unwrap();
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0]["count"], serde_json::json!(8));
 
@@ -142,6 +147,8 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
             r#"SELECT * FROM hits WHERE "URL" LIKE '%google%' ORDER BY "EventTime" ASC LIMIT 2"#,
         )
         .await
+        .unwrap()
+        .into_select()
         .unwrap();
     assert_eq!(res.rows.len(), 2);
     assert_eq!(res.rows[0]["EventTime"], serde_json::json!(1060));
@@ -159,6 +166,8 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
                ORDER BY "EventTime" ASC LIMIT 3"#,
         )
         .await
+        .unwrap()
+        .into_select()
         .unwrap();
     let phrases: Vec<&str> = res
         .rows
@@ -182,6 +191,8 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
                LIMIT 10"#,
         )
         .await
+        .unwrap()
+        .into_select()
         .unwrap();
     assert_eq!(res.rows.len(), 2);
     assert_eq!(
@@ -205,6 +216,8 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
     let res = fresh
         .execute(r#"SELECT COUNT(*) AS n FROM '/hits/hits.parquet' WHERE counterid = 62"#)
         .await
+        .unwrap()
+        .into_select()
         .unwrap();
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0]["n"], serde_json::json!(4));
@@ -220,8 +233,14 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
         .await
         .unwrap();
     assert_eq!(multi.len(), 2);
-    assert_eq!(multi[0].rows[0]["count"], serde_json::json!(8));
-    assert_eq!(multi[1].rows[0]["google_rows"], serde_json::json!(4));
+    assert_eq!(
+        multi[0].as_select().unwrap().rows[0]["count"],
+        serde_json::json!(8)
+    );
+    assert_eq!(
+        multi[1].as_select().unwrap().rows[0]["google_rows"],
+        serde_json::json!(4)
+    );
 
     // 8. Temporary /_quark/sql output directories were cleaned up.
     let leftover = client.list_directory("/_quark/sql").await.unwrap();
@@ -230,5 +249,106 @@ async fn sql_session_register_infers_parquet_schema_and_executes_queries() {
         "expected cleaned /_quark/sql, found {leftover:?}"
     );
 
+    cluster.coordinator_server.abort();
+}
+
+#[tokio::test]
+async fn explain_uses_real_parquet_partitions_without_submitting_work() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 2).await.unwrap();
+    let mut client = cluster
+        .connect(ClientIdentity::new_client(910))
+        .await
+        .unwrap();
+    let mut writer = BlockWriter::new(
+        BlockWriterConfig::default().with_coordinator(cluster.coordinator_uri.clone()),
+        ClientIdentity::new_client(911),
+    )
+    .await
+    .unwrap();
+    writer
+        .upload_data(Bytes::from(build_sample_parquet()), "/events.parquet")
+        .await
+        .unwrap();
+    let mut session = SqlSession::connect(cluster.coordinator_uri.clone())
+        .await
+        .unwrap();
+    let query = r#"SELECT "URL", COUNT(*) AS n FROM 'qfs:///events.parquet'
+        WHERE "CounterID" = 62 GROUP BY "URL" ORDER BY n DESC LIMIT 2"#;
+    let plan = session.explain(query).await.unwrap();
+    for expected in [
+        "Logical plan",
+        "Distributed plan",
+        "total=2, pruned=1, selected=1",
+        "Stage 0 PartialAggregate (partitions=1)",
+        "projection=[",
+        "pushed_filters=[",
+        "ShuffleWrite hash(",
+        "Stage 1 FinalAggregateLimit (partitions=4)",
+        "ShuffleWrite gather, partitions=1",
+        "Stage 2 MergeLimit (partitions=1)",
+        "ShuffleRead from stage 1",
+    ] {
+        assert!(plan.contains(expected), "missing {expected} in {plan}");
+    }
+    let result = session.execute(&format!("EXPLAIN {query}")).await.unwrap();
+    assert!(matches!(result, SqlStatementResult::Explain(ref text) if text == &plan));
+    assert!(session.explain(&format!("EXPLAIN {query}")).await.is_err());
+
+    // prepare_all must reject EXPLAIN before auto-registering inline Parquet paths.
+    let mut clean_session = SqlSession::connect(cluster.coordinator_uri.clone())
+        .await
+        .unwrap();
+    assert!(
+        clean_session
+            .prepare_all("EXPLAIN SELECT * FROM '/events.parquet'")
+            .await
+            .is_err()
+    );
+    assert!(clean_session.catalog().get("/events.parquet").is_none());
+
+    let empty = session
+        .explain("SELECT * FROM '/events.parquet' WHERE CounterID = 9999")
+        .await
+        .unwrap();
+    assert!(empty.contains("total=2, pruned=2, selected=0"), "{empty}");
+    assert!(empty.contains("EmptyScan (partitions=0)"), "{empty}");
+    assert!(
+        session
+            .execute("EXPLAIN ANALYZE SELECT * FROM '/events.parquet'")
+            .await
+            .is_err()
+    );
+    let root = client.list_directory("/").await.unwrap();
+    assert_eq!(root.len(), 1, "{root:?}");
+    assert_eq!(root[0].name, "events.parquet");
+
+    let results = session.execute_all("EXPLAIN SELECT * FROM '/events.parquet' LIMIT 1; SELECT COUNT(*) FROM '/events.parquet'").await.unwrap();
+    assert!(results[0].as_explain().unwrap().contains("PartialLimit"));
+    assert_eq!(results[1].as_select().unwrap().rows[0]["count"], 8);
+}
+
+#[tokio::test]
+async fn explain_returns_unavailable_when_no_workers_are_live() {
+    init_tracing();
+    let temp = TempDir::new().unwrap();
+    let cluster = Cluster::boot(temp.path(), 0).await.unwrap();
+    let mut session = SqlSession::connect(cluster.coordinator_uri.clone())
+        .await
+        .unwrap();
+    session.catalog_mut().register_text("logs", "/logs.txt");
+    let err = session
+        .explain("SELECT COUNT(*) FROM logs")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            quark_sql::SqlError::Client(quark_client::ClientError::Rpc(ref status))
+                if status.code() == tonic::Code::Unavailable
+        ),
+        "expected Unavailable, got {err:?}"
+    );
     cluster.coordinator_server.abort();
 }

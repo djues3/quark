@@ -268,4 +268,15 @@ impl WorkerClient {
             .into_inner();
         Ok(response)
     }
+
+    /// Lower and format representative physical task plans on this worker.
+    #[instrument(skip(self, execution_plans), fields(tasks = execution_plans.len()))]
+    pub async fn explain_tasks(&mut self, execution_plans: Vec<Vec<u8>>) -> Result<Vec<String>> {
+        let response = self
+            .inner
+            .explain_tasks(proto::ExplainTasksRequest { execution_plans })
+            .await?
+            .into_inner();
+        Ok(response.plans)
+    }
 }

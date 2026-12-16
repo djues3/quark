@@ -15,7 +15,7 @@ use quark_client::{
     WorkerPool, prelude::Schema,
 };
 use quark_core::proto::{INode, i_node::Info};
-use quark_sql::{SqlError, SqlQueryResult, SqlSession, normalize_remote_path};
+use quark_sql::{SqlError, SqlQueryResult, SqlSession, SqlStatementResult, normalize_remote_path};
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, runtime::Runtime, sync::Mutex};
 use tonic::Code;
@@ -155,6 +155,17 @@ fn row(py: Python<'_>, map: serde_json::Map<String, Value>) -> PyResult<Py<PyDic
 type Rows = Vec<Py<PyDict>>;
 fn rows(py: Python<'_>, result: SqlQueryResult) -> PyResult<Rows> {
     result.rows.into_iter().map(|map| row(py, map)).collect()
+}
+
+fn statement_rows(py: Python<'_>, result: SqlStatementResult) -> PyResult<Rows> {
+    match result {
+        SqlStatementResult::Select(result) => rows(py, *result),
+        SqlStatementResult::Explain(plan) => {
+            let dict = PyDict::new(py);
+            dict.set_item("plan", plan)?;
+            Ok(vec![dict.unbind()])
+        }
+    }
 }
 
 #[pyclass(frozen, module = "pyquark")]
@@ -325,14 +336,27 @@ impl Connection {
         .ok_or_else(|| error(SqlError::UnknownTable(table_name.to_owned())))
     }
 
+    /// Plan a SELECT without executing it or creating output files.
+    fn explain(&self, py: Python<'_>, sql: &str) -> PyResult<String> {
+        run(py, async { self.session.lock().await.explain(sql).await })
+    }
+
     fn execute(&self, py: Python<'_>, sql: &str) -> PyResult<Rows> {
         let result = run(py, async { self.session.lock().await.execute(sql).await })?;
-        rows(py, result)
+        statement_rows(py, result)
     }
 
     /// Return the rows and the coordinator profile from the same execution.
     fn execute_with_metrics(&self, py: Python<'_>, sql: &str) -> PyResult<(Rows, Py<PyDict>)> {
-        let result = run(py, async { self.session.lock().await.execute(sql).await })?;
+        let result = match run(py, async { self.session.lock().await.execute(sql).await })? {
+            SqlStatementResult::Select(result) => *result,
+            SqlStatementResult::Explain(_) => {
+                return Err(error(SqlError::Unsupported(
+                    "execute_with_metrics only supports SELECT queries; use explain() for EXPLAIN"
+                        .into(),
+                )));
+            }
+        };
         let profile = PyDict::new(py);
         profile.set_item("job_id", &result.job_id)?;
         profile.set_item("metrics", value(py, serde_json::json!(result.metrics))?)?;
@@ -344,7 +368,10 @@ impl Connection {
         let results = run(py, async {
             self.session.lock().await.execute_all(sql).await
         })?;
-        results.into_iter().map(|result| rows(py, result)).collect()
+        results
+            .into_iter()
+            .map(|result| statement_rows(py, result))
+            .collect()
     }
 }
 

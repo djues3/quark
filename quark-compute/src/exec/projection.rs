@@ -6,7 +6,7 @@ use arrow::datatypes::{Field, Schema as ArrowSchema};
 
 use crate::Result;
 use crate::exec::{BatchIter, ExecutionPlan, RecordBatchIterator};
-use crate::physical_expr::{PhysicalExpr, PhysicalExpression, fmt_identifier};
+use crate::physical_expr::{PhysicalExpr, PhysicalExpression};
 use crate::schema::Schema;
 
 pub struct ProjectionExec {
@@ -54,8 +54,7 @@ impl ExecutionPlan for ProjectionExec {
             if index != 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{expr} AS ")?;
-            fmt_identifier(name, f)?;
+            write!(f, "{expr} AS {}", quark_plan::Ident(name))?;
         }
         f.write_str("]")
     }

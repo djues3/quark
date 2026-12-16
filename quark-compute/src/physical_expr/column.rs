@@ -39,8 +39,7 @@ impl Column {
 
 impl std::fmt::Display for Column {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        super::fmt_identifier(&self.name, f)?;
-        write!(f, "@{}", self.index)
+        write!(f, "{}@{}", quark_plan::Ident(&self.name), self.index)
     }
 }
 

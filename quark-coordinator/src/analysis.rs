@@ -1,3 +1,4 @@
+mod explain;
 #[cfg(test)]
 mod load_balancing_tests;
 mod planner;
@@ -54,6 +55,8 @@ pub enum AnalysisError {
     NoAvailableWorker(BlockId),
     #[error("no live worker available for analysis stage")]
     NoAvailableStageWorker,
+    #[error("worker RPC failed: {0}")]
+    WorkerRpc(String),
     #[error("filesystem error: {0}")]
     FileSystem(#[from] crate::storage::FileError),
 }

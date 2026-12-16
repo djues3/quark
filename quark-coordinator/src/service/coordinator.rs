@@ -359,6 +359,34 @@ impl proto::coordinator_service_server::CoordinatorService for CoordinatorServic
         Ok(Response::new(FailFileResponse { success: true }))
     }
 
+    async fn explain_analysis_job(
+        &self,
+        request: Request<proto::ExplainAnalysisJobRequest>,
+    ) -> Result<Response<proto::ExplainAnalysisJobResponse>, Status> {
+        use crate::analysis::AnalysisError;
+        let plan = quark_plan::decode_logical_plan(&request.into_inner().encoded_plan)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let plan = self
+            .state
+            .analysis
+            .explain_job(
+                &plan,
+                &self.state.fs,
+                &self.state.blocks,
+                &self.state.cluster,
+            )
+            .await
+            .map_err(|error| match error {
+                AnalysisError::SourceNotFound(_) => Status::not_found(error.to_string()),
+                AnalysisError::NoAvailableWorker(_)
+                | AnalysisError::NoAvailableStageWorker
+                | AnalysisError::WorkerRpc(_) => Status::unavailable(error.to_string()),
+                AnalysisError::FileSystem(err) => Status::from(err),
+                _ => Status::invalid_argument(error.to_string()),
+            })?;
+        Ok(Response::new(proto::ExplainAnalysisJobResponse { plan }))
+    }
+
     async fn submit_analysis_job(
         &self,
         request: Request<SubmitAnalysisJobRequest>,

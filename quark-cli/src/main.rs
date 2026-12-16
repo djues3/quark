@@ -59,7 +59,7 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
 
-        /// SQL query (or semicolon-separated queries) to execute
+        /// SELECT or EXPLAIN SELECT statements, separated by semicolons
         query: Option<String>,
     },
 

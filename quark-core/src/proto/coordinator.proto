@@ -19,6 +19,8 @@ service CoordinatorService {
   rpc FailFile(FailFileRequest) returns (FailFileResponse);
 
   // Analysis job submission
+  // Read-only planning. May fetch Parquet metadata, never queues work.
+  rpc ExplainAnalysisJob(ExplainAnalysisJobRequest) returns (ExplainAnalysisJobResponse);
   rpc SubmitAnalysisJob(SubmitAnalysisJobRequest) returns (SubmitAnalysisJobResponse);
   rpc GetAnalysisJob(GetAnalysisJobRequest) returns (GetAnalysisJobResponse);
 
@@ -172,6 +174,14 @@ enum AnalysisTaskStatus {
   ANALYSIS_TASK_STATUS_RUNNING = 2;
   ANALYSIS_TASK_STATUS_SUCCEEDED = 3;
   ANALYSIS_TASK_STATUS_FAILED = 4;
+}
+
+message ExplainAnalysisJobRequest {
+  bytes encoded_plan = 1;
+}
+
+message ExplainAnalysisJobResponse {
+  string plan = 1;
 }
 
 message SubmitAnalysisJobRequest {

@@ -1,4 +1,5 @@
 mod codec;
+pub mod explain;
 mod expr;
 mod logical;
 mod physical;
@@ -6,9 +7,10 @@ mod schema;
 mod validate;
 
 pub use codec::{
-    CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_physical_task_plan, decode_plan,
-    encode_physical_task_plan, encode_plan,
+    CodecError, PLAN_CODEC_VERSION, PlanEnvelope, decode_logical_plan, decode_physical_task_plan,
+    decode_plan, encode_logical_plan, encode_physical_task_plan, encode_plan,
 };
+pub use explain::Ident;
 pub use expr::{
     AggregateExpr, AggregateFunction, BinaryOp, DatePartUnit, Expr, Literal, ScalarFunction,
     SortExpr, UnaryOp, asc, avg, case_when, col, count, count_if, date_part, date_trunc, desc,

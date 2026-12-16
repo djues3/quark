@@ -15,4 +15,4 @@ pub use parquet_schema::{
     infer_parquet_schema, quark_schema_from_arrow, quark_schema_from_parquet_metadata,
 };
 pub use planner::{PlannedQuery, extract_table_names, plan_sql, plan_sql_all};
-pub use session::{SqlQueryResult, SqlSession};
+pub use session::{PreparedStatement, SqlQueryResult, SqlSession, SqlStatementResult};

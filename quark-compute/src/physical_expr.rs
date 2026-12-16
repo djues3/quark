@@ -20,8 +20,6 @@ pub mod literal;
 pub mod scalar_function;
 pub mod unary;
 
-pub(crate) use display::fmt_identifier;
-
 #[derive(Debug, PartialEq)]
 pub enum PhysicalExpr {
     Column(Column),

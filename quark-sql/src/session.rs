@@ -9,11 +9,19 @@ use uuid::Uuid;
 use crate::catalog::{Catalog, TableSource, normalize_remote_path};
 use crate::error::{Result, SqlError};
 use crate::parquet_schema::infer_parquet_schema;
-use crate::planner::{extract_table_names, plan_sql, plan_sql_all};
+use crate::planner::{ParsedQuery, parse_queries, plan_sql, plan_sql_all};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Result of executing a SQL query against a Quark cluster.
+/// A validated SQL statement. Keep EXPLAIN distinct so it cannot be submitted
+/// to the execution path as an ordinary SELECT by accident.
+#[derive(Clone, Debug)]
+pub enum PreparedStatement {
+    Select(Dataset),
+    Explain(Dataset),
+}
+
+/// Result of executing a SQL `SELECT` query against a Quark cluster.
 #[derive(Clone, Debug)]
 pub struct SqlQueryResult {
     pub job_id: String,
@@ -21,6 +29,47 @@ pub struct SqlQueryResult {
     pub tasks: Vec<AnalysisTaskSummary>,
     pub schema: Schema,
     pub rows: Vec<Map<String, Value>>,
+}
+
+/// Result of executing a validated SQL statement.
+#[derive(Clone, Debug)]
+pub enum SqlStatementResult {
+    Select(Box<SqlQueryResult>),
+    Explain(String),
+}
+
+impl SqlStatementResult {
+    #[must_use]
+    pub fn as_select(&self) -> Option<&SqlQueryResult> {
+        match self {
+            Self::Select(result) => Some(result),
+            Self::Explain(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn into_select(self) -> Option<SqlQueryResult> {
+        match self {
+            Self::Select(result) => Some(*result),
+            Self::Explain(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_explain(&self) -> Option<&str> {
+        match self {
+            Self::Explain(plan) => Some(plan),
+            Self::Select(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn into_explain(self) -> Option<String> {
+        match self {
+            Self::Explain(plan) => Some(plan),
+            Self::Select(_) => None,
+        }
+    }
 }
 
 /// High-level SQL session combining a [`QuarkContext`], a [`Catalog`], Parquet
@@ -117,47 +166,101 @@ impl SqlSession {
     /// Plans one or more semicolon-separated SQL queries against the registered catalog,
     /// auto-registering any unregistered inline `.parquet` paths first.
     pub async fn prepare_all(&mut self, sql: &str) -> Result<Vec<Dataset>> {
-        self.auto_register_inline_parquet(sql).await?;
-        self.plan_all(sql)
+        let queries = parse_queries(sql)?;
+        if queries.iter().any(|query| query.explain) {
+            return Err(SqlError::Unsupported(
+                "EXPLAIN cannot produce a dataset; use prepare_statements instead".into(),
+            ));
+        }
+        let mut datasets = Vec::with_capacity(queries.len());
+        for query in queries {
+            datasets.push(self.prepare_query(&query).await?);
+        }
+        Ok(datasets)
     }
 
-    /// Executes a single SQL query on the Quark cluster, reads back the JSONLines
-    /// result rows, and cleans up the temporary output directory.
-    ///
-    /// If the query directly references an unregistered `.parquet` path (e.g.
-    /// `SELECT COUNT(*) FROM '/hits/hits.parquet'`), the path is auto-registered
-    /// by reading its Parquet footer first.
-    pub async fn execute(&mut self, sql: &str) -> Result<SqlQueryResult> {
-        self.auto_register_inline_parquet(sql).await?;
-        let dataset = self.plan(sql)?;
-        self.execute_dataset(dataset).await
+    /// Prepare a whole script before submitting any work, including inline
+    /// Parquet schema inference and validation of queries under EXPLAIN.
+    pub async fn prepare_statements(&mut self, sql: &str) -> Result<Vec<PreparedStatement>> {
+        let queries = parse_queries(sql)?;
+        let mut statements = Vec::with_capacity(queries.len());
+        for query in queries {
+            let dataset = self.prepare_query(&query).await?;
+            statements.push(if query.explain {
+                PreparedStatement::Explain(dataset)
+            } else {
+                PreparedStatement::Select(dataset)
+            });
+        }
+        Ok(statements)
     }
 
-    /// Executes one or more semicolon-separated SQL queries sequentially on the
-    /// Quark cluster. All queries are parsed and validated up front before the
-    /// first job is submitted.
-    pub async fn execute_all(&mut self, sql: &str) -> Result<Vec<SqlQueryResult>> {
-        let datasets = self.prepare_all(sql).await?;
-        let mut results = Vec::with_capacity(datasets.len());
-        for dataset in datasets {
-            results.push(self.execute_dataset(dataset).await?);
+    async fn prepare_query(&mut self, query: &ParsedQuery) -> Result<Dataset> {
+        let table_name = query.table_name()?;
+        if !self.catalog.contains(&table_name) {
+            let normalized = normalize_remote_path(&table_name);
+            let lower = normalized.to_ascii_lowercase();
+            if !self.catalog.contains(&normalized)
+                && (lower.ends_with(".parquet") || lower.ends_with(".pq"))
+            {
+                self.register(&table_name, &normalized).await?;
+            }
+        }
+        let planned = query.plan(&self.catalog)?;
+        Ok(self.ctx.from_logical_plan(planned.plan, planned.schema))
+    }
+
+    /// Return the logical and distributed plan for a SELECT without executing it.
+    pub async fn explain(&mut self, sql: &str) -> Result<String> {
+        let queries = parse_queries(sql)?;
+        let [query] = queries.as_slice() else {
+            return Err(SqlError::Unsupported(
+                "multiple SQL statements in a single call are not supported".into(),
+            ));
+        };
+        if query.explain {
+            return Err(SqlError::Unsupported(
+                "EXPLAIN cannot be nested inside explain(); pass the SELECT directly".into(),
+            ));
+        }
+        Ok(self.prepare_query(query).await?.explain().await?)
+    }
+
+    /// Execute a single SELECT or return the plan text for EXPLAIN SELECT.
+    pub async fn execute(&mut self, sql: &str) -> Result<SqlStatementResult> {
+        let mut statements = self.prepare_statements(sql).await?;
+        if statements.len() != 1 {
+            return Err(SqlError::Unsupported(
+                "multiple SQL statements in a single call are not supported; use execute_all() instead".into(),
+            ));
+        }
+        self.execute_statement(statements.pop().expect("checked len == 1"))
+            .await
+    }
+
+    /// Execute a script in order after validating every statement.
+    pub async fn execute_all(&mut self, sql: &str) -> Result<Vec<SqlStatementResult>> {
+        let statements = self.prepare_statements(sql).await?;
+        let mut results = Vec::with_capacity(statements.len());
+        for statement in statements {
+            results.push(self.execute_statement(statement).await?);
         }
         Ok(results)
     }
 
-    async fn auto_register_inline_parquet(&mut self, sql: &str) -> Result<()> {
-        for table_name in extract_table_names(sql)? {
-            if !self.catalog.contains(&table_name) {
-                let normalized = normalize_remote_path(&table_name);
-                if !self.catalog.contains(&normalized)
-                    && (normalized.to_ascii_lowercase().ends_with(".parquet")
-                        || normalized.to_ascii_lowercase().ends_with(".pq"))
-                {
-                    self.register(&table_name, &normalized).await?;
-                }
+    /// Execute one statement from a previously prepared script.
+    pub async fn execute_statement(
+        &self,
+        statement: PreparedStatement,
+    ) -> Result<SqlStatementResult> {
+        match statement {
+            PreparedStatement::Select(dataset) => Ok(SqlStatementResult::Select(Box::new(
+                self.execute_dataset(dataset).await?,
+            ))),
+            PreparedStatement::Explain(dataset) => {
+                Ok(SqlStatementResult::Explain(dataset.explain().await?))
             }
         }
-        Ok(())
     }
 
     /// Executes a previously planned [`Dataset`], reads back its JSONLines rows,

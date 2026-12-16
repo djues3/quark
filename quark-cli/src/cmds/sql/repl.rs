@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use quark_client::prelude::{DataType, Field, Schema};
-use quark_sql::{SqlQueryResult, SqlSession};
+use quark_sql::SqlSession;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use serde_json::{Map, Value};
@@ -123,6 +123,11 @@ async fn handle_dot_command(
             eprintln!("  .format [table|jsonl]    Show or change output format");
             eprintln!("  .help                    Show this help");
             eprintln!("  .quit                    Exit the REPL");
+            eprintln!("SQL:");
+            eprintln!("  SELECT ...;              Run a query on the cluster");
+            eprintln!(
+                "  EXPLAIN SELECT ...;      Show logical and distributed plan without running"
+            );
             Ok(DotAction::Continue)
         }
         ".register" => {
@@ -149,7 +154,7 @@ async fn handle_dot_command(
                     Field::new("table", DataType::Utf8, false),
                     Field::new("columns", DataType::Int64, false),
                 ])?;
-                let rows = names
+                let rows: Vec<_> = names
                     .into_iter()
                     .map(|name| {
                         let cols = session
@@ -162,14 +167,7 @@ async fn handle_dot_command(
                         map
                     })
                     .collect();
-                let res = SqlQueryResult {
-                    metrics: None,
-                    tasks: Vec::new(),
-                    job_id: String::new(),
-                    schema,
-                    rows,
-                };
-                format.write(&mut io::stdout().lock(), &res)?;
+                format.write_rows(&mut io::stdout().lock(), &schema, &rows)?;
             }
             Ok(DotAction::Continue)
         }
@@ -186,7 +184,7 @@ async fn handle_dot_command(
                 Field::new("type", DataType::Utf8, false),
                 Field::new("nullable", DataType::Boolean, false),
             ])?;
-            let rows = table_schema
+            let rows: Vec<_> = table_schema
                 .fields()
                 .iter()
                 .map(|f| {
@@ -197,14 +195,7 @@ async fn handle_dot_command(
                     map
                 })
                 .collect();
-            let res = SqlQueryResult {
-                metrics: None,
-                tasks: Vec::new(),
-                job_id: String::new(),
-                schema,
-                rows,
-            };
-            format.write(&mut io::stdout().lock(), &res)?;
+            format.write_rows(&mut io::stdout().lock(), &schema, &rows)?;
             Ok(DotAction::Continue)
         }
         ".format" => {

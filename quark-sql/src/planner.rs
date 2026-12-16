@@ -39,41 +39,75 @@ pub fn plan_sql(catalog: &Catalog, sql_text: &str) -> Result<PlannedQuery> {
 /// Parses one or more semicolon-separated SQL `SELECT` queries and lowers each
 /// into a validated [`PlannedQuery`].
 pub fn plan_sql_all(catalog: &Catalog, sql_text: &str) -> Result<Vec<PlannedQuery>> {
-    let queries = parse_queries(sql_text)?;
-    queries
+    parse_queries(sql_text)?
         .iter()
-        .map(|query| plan_query(catalog, query))
+        .map(|query| {
+            if query.explain {
+                return Err(SqlError::Unsupported(
+                    "EXPLAIN cannot produce a dataset; use SqlSession::execute instead".into(),
+                ));
+            }
+            query.plan(catalog)
+        })
         .collect()
 }
 
-/// Extracts the referenced table name(s) across all SQL `SELECT` statements.
-///
-/// Useful for auto-registering inline Parquet file paths before calling [`plan_sql`]
-/// or [`plan_sql_all`].
+/// Extracts the referenced table names from SELECT and EXPLAIN SELECT statements.
 pub fn extract_table_names(sql_text: &str) -> Result<Vec<String>> {
-    let queries = parse_queries(sql_text)?;
-    let mut names = Vec::with_capacity(queries.len());
-    for query in &queries {
-        let select = extract_select(query)?;
-        let (table_name, _) = extract_single_from(select)?;
-        names.push(table_name);
-    }
-    Ok(names)
+    parse_queries(sql_text)?
+        .iter()
+        .map(ParsedQuery::table_name)
+        .collect()
 }
 
-fn parse_queries(sql_text: &str) -> Result<Vec<Query>> {
-    let dialect = GenericDialect {};
-    let statements = Parser::parse_sql(&dialect, sql_text)?;
+pub(crate) struct ParsedQuery {
+    pub explain: bool,
+    query: Box<Query>,
+}
+
+impl ParsedQuery {
+    pub fn table_name(&self) -> Result<String> {
+        let (table_name, _) = extract_single_from(extract_select(&self.query)?)?;
+        Ok(table_name)
+    }
+
+    pub fn plan(&self, catalog: &Catalog) -> Result<PlannedQuery> {
+        plan_query(catalog, &self.query)
+    }
+}
+
+pub(crate) fn parse_queries(sql_text: &str) -> Result<Vec<ParsedQuery>> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql_text)?;
     if statements.is_empty() {
         return Err(SqlError::InvalidQuery("empty SQL statement".into()));
     }
     statements
         .into_iter()
-        .map(|stmt| match stmt {
-            Statement::Query(query) => Ok(*query),
-            other => Err(SqlError::Unsupported(format!(
-                "only SELECT queries are supported, got `{other}`"
-            ))),
+        .map(|stmt| {
+            let (explain, statement) = match stmt {
+                Statement::Explain {
+                    describe_alias: sql::DescribeAlias::Explain,
+                    analyze: false,
+                    verbose: false,
+                    query_plan: false,
+                    estimate: false,
+                    format: None,
+                    options: None,
+                    statement,
+                } => (true, *statement),
+                Statement::Explain { .. } => {
+                    return Err(SqlError::Unsupported(
+                        "only plain EXPLAIN SELECT is supported".into(),
+                    ));
+                }
+                other => (false, other),
+            };
+            match statement {
+                Statement::Query(query) => Ok(ParsedQuery { explain, query }),
+                other => Err(SqlError::Unsupported(format!(
+                    "expected SELECT or EXPLAIN SELECT, got `{other}`"
+                ))),
+            }
         })
         .collect()
 }

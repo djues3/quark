@@ -4,12 +4,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use crate::physical_expr::fmt_identifier;
 use crate::{
     Result,
     exec::{BatchIter, ExecutionPlan},
     schema::Schema,
 };
+use quark_plan::Ident;
 
 /// A source of Arrow record batches.
 pub trait BatchSource: Send + Sync + 'static {
@@ -37,8 +37,7 @@ impl ExecutionPlan for SourceExec {
             if index != 0 {
                 f.write_str(", ")?;
             }
-            fmt_identifier(field.name(), f)?;
-            write!(f, ": {}", field.data_type())?;
+            write!(f, "{}: {}", Ident(field.name()), field.data_type())?;
             if field.is_nullable() {
                 f.write_str("?")?;
             }

@@ -69,6 +69,16 @@ def test_live_cluster(tmp_path, monkeypatch):
             ("score", "Float64", True), ("active", "Boolean", True),
         ]
         assert con.tables() == ["hits"]
+        plan = con.explain("SELECT COUNT(*) FROM hits")
+        assert "Stage 0 PartialAggregate" in plan
+        assert "Stage 1 FinalAggregate" in plan
+        assert con.execute("EXPLAIN SELECT COUNT(*) FROM hits") == [{"plan": plan}]
+        with pytest.raises(ValueError):
+            con.explain("EXPLAIN SELECT COUNT(*) FROM hits")
+        with pytest.raises(ValueError):
+            con.execute_with_metrics("EXPLAIN SELECT COUNT(*) FROM hits")
+        with pytest.raises(ValueError):
+            con.execute("EXPLAIN ANALYZE SELECT COUNT(*) FROM hits")
         assert con.execute("SELECT COUNT(*) FROM hits")[0] == {"count": 3}
         rows, profile = con.execute_with_metrics("SELECT COUNT(*) FROM hits")
         assert rows == [{"count": 3}]

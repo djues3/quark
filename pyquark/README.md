@@ -70,6 +70,18 @@ deterministic order for floating-point aggregates and for queries with a
 limit. Floating-point comparisons use relative tolerance 1e-9 and absolute
 tolerance 1e-12.
 
+## Inspect a query plan
+
+```python
+sql = "SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 10"
+print(con.explain(sql))
+# The SQL form returns the text in con.execute("EXPLAIN " + sql)[0]["plan"].
+```
+
+Either form reads the metadata needed to plan the query without submitting
+a job. Inline Parquet paths work too. Use `execute_with_metrics` on a
+`SELECT` to run the query and measure it. `EXPLAIN ANALYZE` is unsupported.
+
 ## Query metrics
 
 `execute_with_metrics` returns the usual rows plus a profile from the same

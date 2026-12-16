@@ -15,7 +15,7 @@ use crate::aggregate::physical::{
 };
 use crate::error::ComputeError;
 use crate::exec::{BatchIter, ExecutionPlan, RecordBatchIterator};
-use crate::physical_expr::{PhysicalExpr, PhysicalExpression, fmt_identifier};
+use crate::physical_expr::{PhysicalExpr, PhysicalExpression};
 use crate::schema::Schema;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +155,11 @@ impl ExecutionPlan for HashAggregateExec {
             if index != 0 {
                 f.write_str(", ")?;
             }
-            fmt_identifier(aggregate.expr.output_fields()[0].name(), f)?;
+            write!(
+                f,
+                "{}",
+                quark_plan::Ident(aggregate.expr.output_fields()[0].name())
+            )?;
         }
         write!(f, "], batch_size={}", self.batch_size)
     }

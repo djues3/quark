@@ -1,4 +1,4 @@
-use crate::{JobPlan, PhysicalTaskPlan};
+use crate::{JobPlan, LogicalPlan, PhysicalTaskPlan};
 use serde::{Deserialize, Serialize};
 
 pub const PLAN_CODEC_VERSION: u16 = 3;
@@ -29,6 +29,15 @@ pub fn encode_plan(plan: &JobPlan) -> Result<Vec<u8>, CodecError> {
 }
 
 pub fn decode_plan(bytes: &[u8]) -> Result<JobPlan, CodecError> {
+    decode_envelope(bytes)
+}
+
+pub fn encode_logical_plan(plan: &LogicalPlan) -> Result<Vec<u8>, CodecError> {
+    let envelope = PlanEnvelope::new(plan.clone());
+    serde_json::to_vec(&envelope).map_err(|_| CodecError::Serialize)
+}
+
+pub fn decode_logical_plan(bytes: &[u8]) -> Result<LogicalPlan, CodecError> {
     decode_envelope(bytes)
 }
 
@@ -178,6 +187,9 @@ mod tests {
         let decoded = decode_plan(&bytes).unwrap();
 
         assert_eq!(decoded, plan);
+
+        let logical_bytes = encode_logical_plan(&plan.input).unwrap();
+        assert_eq!(decode_logical_plan(&logical_bytes).unwrap(), plan.input);
     }
 
     #[test]

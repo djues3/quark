@@ -195,6 +195,23 @@ impl proto::worker_service_server::WorkerService for WorkerService {
             Box::pin(stream) as Self::DownloadBlockStream
         ))
     }
+
+    #[instrument(skip(self, request))]
+    async fn explain_tasks(
+        &self,
+        request: tonic::Request<proto::ExplainTasksRequest>,
+    ) -> Result<tonic::Response<proto::ExplainTasksResponse>, tonic::Status> {
+        let execution_plans = request.into_inner().execution_plans;
+        let mut plans = Vec::with_capacity(execution_plans.len());
+        for bytes in &execution_plans {
+            let task = quark_plan::decode_physical_task_plan(bytes)
+                .map_err(|err| tonic::Status::invalid_argument(err.to_string()))?;
+            let formatted = quark_compute::explain::physical(&task)
+                .map_err(|err| tonic::Status::invalid_argument(err.to_string()))?;
+            plans.push(formatted);
+        }
+        Ok(tonic::Response::new(proto::ExplainTasksResponse { plans }))
+    }
 }
 
 impl WorkerService {

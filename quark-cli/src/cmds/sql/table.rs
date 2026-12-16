@@ -2,9 +2,8 @@ use std::fmt::Alignment;
 use std::io::{self, Write};
 
 use console::Term;
-use quark_client::prelude::DataType;
-use quark_sql::SqlQueryResult;
-use serde_json::Value;
+use quark_client::prelude::{DataType, Schema};
+use serde_json::{Map, Value};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DEFAULT_TERMINAL_WIDTH: usize = 120;
@@ -193,16 +192,21 @@ fn row<'a>(
     writeln!(out)
 }
 
-pub(super) fn write(out: &mut impl Write, result: &SqlQueryResult) -> io::Result<RenderStats> {
-    write_with_max_width(out, result, terminal_width())
+pub(super) fn write(
+    out: &mut impl Write,
+    schema: &Schema,
+    rows: &[Map<String, Value>],
+) -> io::Result<RenderStats> {
+    write_with_max_width(out, schema, rows, terminal_width())
 }
 
 pub(super) fn write_with_max_width(
     out: &mut impl Write,
-    result: &SqlQueryResult,
+    schema: &Schema,
+    rows: &[Map<String, Value>],
     max_width: usize,
 ) -> io::Result<RenderStats> {
-    let fields = result.schema.fields();
+    let fields = schema.fields();
     let max_cell = MAX_CELL_WIDTH.min(max_width.saturating_sub(4).max(1));
     let names: Vec<_> = fields
         .iter()
@@ -215,8 +219,7 @@ pub(super) fn write_with_max_width(
         .map(|(name, ty)| name.width().max(ty.width()))
         .collect();
 
-    let rendered_rows: Vec<Vec<String>> = result
-        .rows
+    let rendered_rows: Vec<Vec<String>> = rows
         .iter()
         .map(|record| {
             fields

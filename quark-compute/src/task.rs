@@ -21,6 +21,9 @@ use bytes::Bytes;
 use quark_plan::{PhysicalTaskKind, PhysicalTaskPlan, Sink};
 use std::collections::BTreeMap;
 
+/// Default batch size used for worker task execution and plan display.
+pub const DEFAULT_BATCH_SIZE: usize = 8192;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactFormat {
     ArrowIpc,

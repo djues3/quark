@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use quark_sql::{SqlQueryResult, SqlSession};
+use quark_client::prelude::Schema;
+use quark_sql::{SqlSession, SqlStatementResult};
+use serde_json::{Map, Value, json};
 
 use super::ClientConfig;
 
@@ -25,11 +27,16 @@ impl Format {
         }
     }
 
-    fn write(self, out: &mut impl Write, result: &SqlQueryResult) -> Result<Option<usize>> {
+    fn write_rows(
+        self,
+        out: &mut impl Write,
+        schema: &Schema,
+        rows: &[Map<String, Value>],
+    ) -> Result<Option<usize>> {
         let shown = match self {
-            Self::Table => Some(table::write(out, result)?.shown_columns),
+            Self::Table => Some(table::write(out, schema, rows)?.shown_columns),
             Self::Jsonl => {
-                for row in &result.rows {
+                for row in rows {
                     serde_json::to_writer(&mut *out, row)?;
                     writeln!(out)?;
                 }
@@ -38,6 +45,18 @@ impl Format {
         };
         out.flush()?;
         Ok(shown)
+    }
+
+    fn write_explain(self, out: &mut impl Write, plan: &str) -> Result<()> {
+        match self {
+            Self::Table => writeln!(out, "{}", plan.trim_end())?,
+            Self::Jsonl => {
+                serde_json::to_writer(&mut *out, &json!({ "plan": plan }))?;
+                writeln!(out)?;
+            }
+        }
+        out.flush()?;
+        Ok(())
     }
 }
 
@@ -89,33 +108,45 @@ pub(super) async fn execute_and_render(
     verbose: bool,
 ) -> Result<()> {
     let total_started = Instant::now();
-    let datasets = session.prepare_all(sql).await?;
-    let count = datasets.len();
-    for (idx, dataset) in datasets.into_iter().enumerate() {
+    let statements = session.prepare_statements(sql).await?;
+    let count = statements.len();
+    for (idx, statement) in statements.into_iter().enumerate() {
         let q_started = Instant::now();
-        let result = session.execute_dataset(dataset).await?;
-        let shown_columns = format.write(&mut io::stdout().lock(), &result)?;
+        let result = session.execute_statement(statement).await?;
         let started = if count == 1 { total_started } else { q_started };
-        let rows = result.rows.len();
-        let columns = result.schema.fields().len();
-        let row_label = if rows == 1 { "row" } else { "rows" };
-        let column_label = if columns == 1 { "column" } else { "columns" };
-        let shown_note = match shown_columns {
-            Some(shown) if shown < columns => format!(" ({shown} shown)"),
-            _ => String::new(),
-        };
-        let job = if verbose {
-            format!(" (job {})", result.job_id)
-        } else {
-            String::new()
-        };
-        if count > 1 {
-            eprint!("[{}/{}] ", idx + 1, count);
+        match result {
+            SqlStatementResult::Explain(plan) => {
+                format.write_explain(&mut io::stdout().lock(), &plan)?;
+                if count > 1 {
+                    eprint!("[{}/{}] ", idx + 1, count);
+                }
+                eprintln!("Explained in {:.3}s", started.elapsed().as_secs_f64());
+            }
+            SqlStatementResult::Select(result) => {
+                let shown_columns =
+                    format.write_rows(&mut io::stdout().lock(), &result.schema, &result.rows)?;
+                let rows = result.rows.len();
+                let columns = result.schema.fields().len();
+                let row_label = if rows == 1 { "row" } else { "rows" };
+                let column_label = if columns == 1 { "column" } else { "columns" };
+                let shown_note = match shown_columns {
+                    Some(shown) if shown < columns => format!(" ({shown} shown)"),
+                    _ => String::new(),
+                };
+                let job = if verbose {
+                    format!(" (job {})", result.job_id)
+                } else {
+                    String::new()
+                };
+                if count > 1 {
+                    eprint!("[{}/{}] ", idx + 1, count);
+                }
+                eprintln!(
+                    "{rows} {row_label} · {columns} {column_label}{shown_note} · {:.3}s{job}",
+                    started.elapsed().as_secs_f64()
+                );
+            }
         }
-        eprintln!(
-            "{rows} {row_label} · {columns} {column_label}{shown_note} · {:.3}s{job}",
-            started.elapsed().as_secs_f64()
-        );
     }
     if count > 1 {
         eprintln!(
@@ -134,6 +165,20 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
+    fn explain_preserves_indentation_and_jsonl_escaping() {
+        let plan = "Logical plan\n  Scan\nDistributed plan\n  Stage 0";
+        let mut out = Vec::new();
+        Format::Table.write_explain(&mut out, plan).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), format!("{plan}\n"));
+        out.clear();
+        Format::Jsonl.write_explain(&mut out, plan).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("{}\n", json!({"plan": plan}))
+        );
+    }
+
+    #[test]
     fn terminal_and_pipe_output_preserve_the_same_values() {
         let schema = Schema::new([
             Field::new("時刻", DataType::Timestamp, false),
@@ -142,35 +187,31 @@ mod tests {
         ])
         .unwrap();
         let record = json!({"label": "a\nb", "n": 7, "時刻": "2013-07-15T12:40:00"});
-        let mut result = SqlQueryResult {
-            metrics: None,
-            tasks: Vec::new(),
-            schema,
-            rows: vec![record.as_object().unwrap().clone()],
-            job_id: "job".into(),
-        };
+        let mut rows = vec![record.as_object().unwrap().clone()];
         let mut out = Vec::new();
         Format::for_terminal(false)
-            .write(&mut out, &result)
+            .write_rows(&mut out, &schema, &rows)
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out), format!("{record}\n"));
 
         out.clear();
-        Format::for_terminal(true).write(&mut out, &result).unwrap();
+        Format::for_terminal(true)
+            .write_rows(&mut out, &schema, &rows)
+            .unwrap();
         let table = std::str::from_utf8(&out).unwrap();
         let lines: Vec<_> = table.lines().collect();
         assert_eq!(lines.len(), 6);
         assert!(lines.iter().all(|l| l.width() == lines[0].width()));
         assert_eq!(lines[4], "│ 2013-07-15 12:40:00 │     7 │ a\\nb  │");
 
-        result.rows[0].insert("n".into(), serde_json::Value::Null);
+        rows[0].insert("n".into(), serde_json::Value::Null);
         out.clear();
-        Format::Table.write(&mut out, &result).unwrap();
+        Format::Table.write_rows(&mut out, &schema, &rows).unwrap();
         assert!(String::from_utf8_lossy(&out).contains("│  NULL │"));
 
-        result.rows.clear();
+        rows.clear();
         out.clear();
-        Format::Table.write(&mut out, &result).unwrap();
+        Format::Table.write_rows(&mut out, &schema, &rows).unwrap();
         let table = std::str::from_utf8(&out).unwrap();
         assert_eq!(table.lines().count(), 4);
         assert!(table.contains("timestamp"));
@@ -194,16 +235,11 @@ mod tests {
                 json!(151_345_005_230_i64 + i),
             );
         }
-        let result = SqlQueryResult {
-            metrics: None,
-            tasks: Vec::new(),
-            schema: Schema::new(fields).unwrap(),
-            rows: vec![row],
-            job_id: "job".into(),
-        };
+        let schema = Schema::new(fields).unwrap();
+        let rows = vec![row];
 
         let mut out = Vec::new();
-        let stats = table::write_with_max_width(&mut out, &result, 100).unwrap();
+        let stats = table::write_with_max_width(&mut out, &schema, &rows, 100).unwrap();
         assert!(stats.shown_columns < 90);
         assert!(stats.shown_columns >= 2);
 
@@ -221,20 +257,15 @@ mod tests {
         assert!(lines[1].contains("SUM(ResolutionWidth + 89)"));
 
         // Long string cells are truncated cleanly without breaking border alignment.
-        let long_result = SqlQueryResult {
-            metrics: None,
-            tasks: Vec::new(),
-            schema: Schema::new([Field::new("url", DataType::Utf8, false)]).unwrap(),
-            rows: vec![
-                json!({"url": format!("https://example.com/{}", "a".repeat(200))})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ],
-            job_id: "job".into(),
-        };
+        let long_schema = Schema::new([Field::new("url", DataType::Utf8, false)]).unwrap();
+        let long_rows = vec![
+            json!({"url": format!("https://example.com/{}", "a".repeat(200))})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ];
         out.clear();
-        table::write_with_max_width(&mut out, &long_result, 80).unwrap();
+        table::write_with_max_width(&mut out, &long_schema, &long_rows, 80).unwrap();
         let rendered = std::str::from_utf8(&out).unwrap();
         let lines: Vec<_> = rendered.lines().collect();
         assert!(lines.iter().all(|l| l.width() == lines[0].width()));
