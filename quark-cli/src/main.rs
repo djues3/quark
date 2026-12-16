@@ -59,6 +59,10 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
 
+        /// Print query execution metrics to stderr after each SELECT
+        #[arg(short = 'm', long)]
+        metrics: bool,
+
         /// SELECT or EXPLAIN SELECT statements, separated by semicolons
         query: Option<String>,
     },
@@ -87,7 +91,8 @@ async fn main() -> anyhow::Result<()> {
             query,
             format,
             verbose,
-        } => sql::run(&config, tables, file, query, format, verbose).await,
+            metrics,
+        } => sql::run(&config, tables, file, query, format, verbose, metrics).await,
         Command::Completions { shell } => {
             let mut cmd = CliArgs::command();
             let bin_name = cmd.get_name().to_string();

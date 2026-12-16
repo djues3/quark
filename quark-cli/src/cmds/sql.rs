@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::ClientConfig;
 
+mod metrics;
 mod repl;
 mod table;
 
@@ -67,6 +68,7 @@ pub async fn run(
     query: Option<String>,
     format: Option<Format>,
     verbose: bool,
+    show_metrics: bool,
 ) -> Result<()> {
     let sql = match (file, query) {
         (Some(_), Some(_)) => bail!("specify either a SQL query argument or --file, not both"),
@@ -96,8 +98,17 @@ pub async fn run(
 
     let format = format.unwrap_or_else(|| Format::for_terminal(io::stdout().is_terminal()));
     match sql {
-        Some(sql) => execute_and_render(&mut session, &sql, format, verbose).await,
-        None => repl::run_repl(&mut session, &config.coordinator, format, verbose).await,
+        Some(sql) => execute_and_render(&mut session, &sql, format, verbose, show_metrics).await,
+        None => {
+            repl::run_repl(
+                &mut session,
+                &config.coordinator,
+                format,
+                verbose,
+                show_metrics,
+            )
+            .await
+        }
     }
 }
 
@@ -106,6 +117,7 @@ pub(super) async fn execute_and_render(
     sql: &str,
     format: Format,
     verbose: bool,
+    show_metrics: bool,
 ) -> Result<()> {
     let total_started = Instant::now();
     let statements = session.prepare_statements(sql).await?;
@@ -145,6 +157,9 @@ pub(super) async fn execute_and_render(
                     "{rows} {row_label} · {columns} {column_label}{shown_note} · {:.3}s{job}",
                     started.elapsed().as_secs_f64()
                 );
+                if show_metrics {
+                    metrics::write(&mut io::stderr().lock(), &result)?;
+                }
             }
         }
     }

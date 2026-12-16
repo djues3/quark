@@ -19,6 +19,7 @@ pub(super) async fn run_repl(
     coordinator: &str,
     mut format: Format,
     verbose: bool,
+    mut show_metrics: bool,
 ) -> Result<()> {
     // Piped stdin: read the entire stream and execute all statements cleanly.
     if !io::stdin().is_terminal() {
@@ -27,7 +28,7 @@ pub(super) async fn run_repl(
         if sql.trim().is_empty() {
             return Ok(());
         }
-        return execute_and_render(session, &sql, format, verbose).await;
+        return execute_and_render(session, &sql, format, verbose, show_metrics).await;
     }
 
     let mut editor = DefaultEditor::new()?;
@@ -54,7 +55,8 @@ pub(super) async fn run_repl(
                 }
                 if buffer.is_empty() && trimmed.starts_with('.') {
                     let _ = editor.add_history_entry(trimmed);
-                    match handle_dot_command(trimmed, session, &mut format).await {
+                    match handle_dot_command(trimmed, session, &mut format, &mut show_metrics).await
+                    {
                         Ok(DotAction::Continue) => {}
                         Ok(DotAction::Quit) => break,
                         Err(err) => eprintln!("Error: {err}"),
@@ -72,7 +74,8 @@ pub(super) async fn run_repl(
                     let entry = sql.trim();
                     if !entry.is_empty() {
                         let _ = editor.add_history_entry(entry);
-                        if let Err(err) = execute_and_render(session, entry, format, verbose).await
+                        if let Err(err) =
+                            execute_and_render(session, entry, format, verbose, show_metrics).await
                         {
                             eprintln!("Error: {err}");
                         }
@@ -108,6 +111,7 @@ async fn handle_dot_command(
     line: &str,
     session: &mut SqlSession,
     format: &mut Format,
+    show_metrics: &mut bool,
 ) -> Result<DotAction> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
@@ -121,6 +125,7 @@ async fn handle_dot_command(
             eprintln!("  .tables                  List registered tables");
             eprintln!("  .schema <table>          Show column names and types for a table");
             eprintln!("  .format [table|jsonl]    Show or change output format");
+            eprintln!("  .metrics [on|off]        Toggle query metrics display");
             eprintln!("  .help                    Show this help");
             eprintln!("  .quit                    Exit the REPL");
             eprintln!("SQL:");
@@ -211,6 +216,16 @@ async fn handle_dot_command(
                 }
                 _ => anyhow::bail!("usage: .format [table|jsonl]"),
             }
+            Ok(DotAction::Continue)
+        }
+        ".metrics" => {
+            match rest.as_slice() {
+                [] => show_metrics.toggle(),
+                ["on"] => *show_metrics = true,
+                ["off"] => *show_metrics = false,
+                _ => anyhow::bail!("usage: .metrics [on|off]"),
+            }
+            eprintln!("Metrics: {}", if *show_metrics { "on" } else { "off" });
             Ok(DotAction::Continue)
         }
         other => anyhow::bail!("unknown command `{other}` (try .help)"),
