@@ -264,6 +264,23 @@ async fn parquet_zone_map_prunes_disjoint_zero_match_or_and_null_row_groups() {
             .sum::<u64>(),
         totals.execution_time_us
     );
+    assert_eq!(
+        metrics
+            .workers
+            .iter()
+            .map(|w| w.totals.unwrap().compute_time_us)
+            .sum::<u64>(),
+        totals.compute_time_us
+    );
+    assert_eq!(
+        metrics
+            .workers
+            .iter()
+            .map(|w| w.totals.unwrap().queue_time_us)
+            .sum::<u64>(),
+        totals.queue_time_us
+    );
+    assert!(totals.compute_time_us <= totals.execution_time_us);
     assert!(
         base_status
             .tasks

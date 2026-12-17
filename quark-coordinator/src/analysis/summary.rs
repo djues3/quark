@@ -58,6 +58,8 @@ impl super::JobState {
 
 fn accumulate(sum: &mut proto::TaskMetrics, task: proto::TaskMetrics) {
     sum.execution_time_us = sum.execution_time_us.saturating_add(task.execution_time_us);
+    sum.compute_time_us = sum.compute_time_us.saturating_add(task.compute_time_us);
+    sum.queue_time_us = sum.queue_time_us.saturating_add(task.queue_time_us);
     sum.scan_rows = sum.scan_rows.saturating_add(task.scan_rows);
     sum.output_rows = sum.output_rows.saturating_add(task.output_rows);
     sum.local_bytes_read = sum.local_bytes_read.saturating_add(task.local_bytes_read);

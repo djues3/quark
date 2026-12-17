@@ -20,9 +20,13 @@ fn write_metrics(
 
     let mut header = vec![
         format!("elapsed={}", fmt_duration_us(metrics.elapsed_us)),
-        format!("task_cpu={}", fmt_duration_us(totals.execution_time_us)),
-        format!("tasks={}", tasks.len()),
+        format!("exec={}", fmt_duration_us(totals.execution_time_us)),
+        format!("cpu={}", fmt_duration_us(totals.compute_time_us)),
     ];
+    if totals.queue_time_us > 0 {
+        header.push(format!("queue={}", fmt_duration_us(totals.queue_time_us)));
+    }
+    header.push(format!("tasks={}", tasks.len()));
     if metrics.retries > 0 {
         header.push(format!("retries={}", metrics.retries));
     }
@@ -83,11 +87,18 @@ fn write_metrics(
             let mut parts = vec![
                 format!("{} {task_label}", rollup.count),
                 format!(
-                    "cpu={} (max {})",
+                    "exec={} (max {})",
                     fmt_duration_us(rollup.totals.execution_time_us),
                     fmt_duration_us(rollup.max_execution_time_us)
                 ),
+                format!("cpu={}", fmt_duration_us(rollup.totals.compute_time_us)),
             ];
+            if rollup.totals.queue_time_us > 0 {
+                parts.push(format!(
+                    "queue={}",
+                    fmt_duration_us(rollup.totals.queue_time_us)
+                ));
+            }
             if rollup.totals.scan_rows > 0 {
                 parts.push(format!("scan={}", fmt_count(rollup.totals.scan_rows)));
             }
@@ -130,8 +141,12 @@ fn write_metrics(
             };
             let mut parts = vec![
                 format!("{} {task_label}", worker.completed_tasks),
-                format!("cpu={}", fmt_duration_us(t.execution_time_us)),
+                format!("exec={}", fmt_duration_us(t.execution_time_us)),
+                format!("cpu={}", fmt_duration_us(t.compute_time_us)),
             ];
+            if t.queue_time_us > 0 {
+                parts.push(format!("queue={}", fmt_duration_us(t.queue_time_us)));
+            }
             if t.scan_rows > 0 {
                 parts.push(format!("scan={}", fmt_count(t.scan_rows)));
             }
@@ -175,6 +190,11 @@ impl StageRollup {
             .totals
             .execution_time_us
             .saturating_add(m.execution_time_us);
+        self.totals.compute_time_us = self
+            .totals
+            .compute_time_us
+            .saturating_add(m.compute_time_us);
+        self.totals.queue_time_us = self.totals.queue_time_us.saturating_add(m.queue_time_us);
         self.totals.scan_rows = self.totals.scan_rows.saturating_add(m.scan_rows);
         self.totals.output_rows = self.totals.output_rows.saturating_add(m.output_rows);
         self.totals.local_bytes_read = self
@@ -251,6 +271,8 @@ mod tests {
     fn formats_query_stage_and_worker_metrics() {
         let m0 = TaskMetrics {
             execution_time_us: 120_000,
+            compute_time_us: 90_000,
+            queue_time_us: 300_000,
             scan_rows: 1_234_567,
             output_rows: 42,
             local_bytes_read: 2 * 1024 * 1024,
@@ -262,6 +284,8 @@ mod tests {
         };
         let m1 = TaskMetrics {
             execution_time_us: 15_000,
+            compute_time_us: 10_000,
+            queue_time_us: 0,
             scan_rows: 0,
             output_rows: 10,
             local_bytes_read: 0,
@@ -278,6 +302,8 @@ mod tests {
             retries: 1,
             totals: Some(TaskMetrics {
                 execution_time_us: 135_000,
+                compute_time_us: 100_000,
+                queue_time_us: 300_000,
                 scan_rows: 1_234_567,
                 output_rows: 52,
                 local_bytes_read: 2 * 1024 * 1024,
@@ -328,7 +354,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains(
-                "Metrics: elapsed=200.0ms · task_cpu=135.0ms · tasks=2 · retries=1 · row_groups=1/4 (3 pruned)"
+                "Metrics: elapsed=200.0ms · exec=135.0ms · cpu=100.0ms · queue=300.0ms · tasks=2 · retries=1 · row_groups=1/4 (3 pruned)"
             ),
             "{text}"
         );
@@ -341,9 +367,23 @@ mod tests {
             text.contains("shuffle: wrote 4.0 KiB (42 rows) · read 4.0 KiB (42 rows)"),
             "{text}"
         );
-        assert!(text.contains("stage 0: 1 task · cpu=120.0ms"), "{text}");
-        assert!(text.contains("stage 1: 1 task · cpu=15.0ms"), "{text}");
-        assert!(text.contains("worker 1: 1 task · cpu=120.0ms"), "{text}");
-        assert!(text.contains("worker 2: 1 task · cpu=15.0ms"), "{text}");
+        assert!(
+            text.contains(
+                "stage 0: 1 task · exec=120.0ms (max 120.0ms) · cpu=90.0ms · queue=300.0ms"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("stage 1: 1 task · exec=15.0ms (max 15.0ms) · cpu=10.0ms"),
+            "{text}"
+        );
+        assert!(
+            text.contains("worker 1: 1 task · exec=120.0ms · cpu=90.0ms · queue=300.0ms"),
+            "{text}"
+        );
+        assert!(
+            text.contains("worker 2: 1 task · exec=15.0ms · cpu=10.0ms"),
+            "{text}"
+        );
     }
 }

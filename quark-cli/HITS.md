@@ -122,8 +122,13 @@ The same summary is available on `GetAnalysisJobResponse` and
 
 Task counters have the following meanings.
 
-- `execution_time_us` includes worker permit waits, input, computation and
-  upload. Concurrent tasks overlap, so the sum can exceed elapsed time.
+- `execution_time_us` measures active task time (input, computation and upload),
+  excluding worker permit queue waits. Concurrent tasks overlap, so the sum can
+  exceed elapsed time.
+- `compute_time_us` measures blocking CPU work (operator execution and Parquet
+  row-filter evaluation), excluding I/O and permit waits.
+- `queue_time_us` measures time spent queued waiting for worker I/O or compute
+  permits.
 - `scan_rows` counts rows in surviving Parquet row groups before pushed
   filters, including metadata-only counts. For text and structured scans it
   counts rows in source batches consumed by the execution tree.

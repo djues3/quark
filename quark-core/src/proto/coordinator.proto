@@ -222,6 +222,7 @@ message AnalysisTaskSummary {
 
 // Only accepted, successful task results contribute to totals.
 message TaskMetrics {
+  // Active task time excluding permit queue waits (I/O, compute, upload).
   uint64 execution_time_us = 1;
   uint64 scan_rows = 2;
   uint64 output_rows = 3;
@@ -232,6 +233,10 @@ message TaskMetrics {
   uint64 shuffle_bytes_written = 7;
   uint64 shuffle_rows_read = 8;
   uint64 shuffle_rows_written = 9;
+  // Blocking CPU work (operator execution and Parquet row-filter evaluation).
+  uint64 compute_time_us = 10;
+  // Time spent queued waiting for worker I/O or compute permits.
+  uint64 queue_time_us = 11;
 }
 
 message WorkerMetrics {

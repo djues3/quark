@@ -32,6 +32,7 @@ const PARQUET_BATCH_SIZE: usize = 8192;
 pub(super) struct ScanStats {
     pub rows: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub direct_local_bytes: u64,
+    pub filter_compute_time_us: u64,
 }
 
 async fn fetch_parquet_ranges(
@@ -154,22 +155,27 @@ pub(super) async fn scan(
             let eval_pushed_filters = proj.pushed_filters.clone();
             let span = tracing::Span::current();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            let selection = tokio::task::spawn_blocking(move || {
+            let (selection, filter_compute_time_us) = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
                     span.in_scope(|| {
-                        evaluate_parquet_row_filter(
+                        let started = Instant::now();
+                        let selection = evaluate_parquet_row_filter(
                             eval_reader,
                             eval_metadata,
                             row_group_index,
                             &eval_filter_schema,
                             &eval_pushed_filters,
                             PARQUET_BATCH_SIZE,
-                        )
+                        )?;
+                        Ok::<_, anyhow::Error>((selection, started.elapsed().as_micros() as u64))
                     })
                 })
             })
             .await
             .context("Parquet row filter evaluation task panicked")??;
+            stats.filter_compute_time_us = stats
+                .filter_compute_time_us
+                .saturating_add(filter_compute_time_us);
 
             let selected_rows = selection.row_count();
             if !selection.selects_any() || schema.fields.is_empty() {

@@ -30,9 +30,15 @@ pub(super) async fn execute(
         let result = execute_inner(&storage, &command, &permits, &io_permits, &cancel).await;
         match result {
             Ok((output, mut metrics)) if !cancel.is_cancelled() => {
-                metrics.execution_time_us = started.elapsed().as_micros() as u64;
+                let total_us = started.elapsed().as_micros() as u64;
+                metrics.execution_time_us = total_us
+                    .saturating_sub(metrics.queue_time_us)
+                    .max(metrics.compute_time_us);
                 info!(
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    execution_ms = metrics.execution_time_us as f64 / 1000.0,
+                    compute_ms = metrics.compute_time_us as f64 / 1000.0,
+                    queue_ms = metrics.queue_time_us as f64 / 1000.0,
                     output_bytes = output.size_bytes,
                     shuffle_artifacts = output.shuffle_artifacts.len(),
                     "Analysis task completed"
@@ -118,30 +124,35 @@ async fn execute_inner(
                 metrics.shuffle_rows_read += input.row_count;
             }
             let started = Instant::now();
-            let (output_rows, outputs) = run_blocking(permits, cancel, move || match &plan.kind {
-                PhysicalTaskKind::FinalAggregate { .. } => {
-                    let output = run_final(&plan, bytes, BATCH_SIZE)?;
-                    Ok((
-                        output.row_count() as u64,
-                        output.into_artifact().into_iter().collect(),
-                    ))
-                }
-                PhysicalTaskKind::FinalAggregateLimit { .. } => {
-                    let outputs = run_final_aggregate_limit(&plan, bytes, BATCH_SIZE)?;
-                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
-                    Ok((rows, outputs))
-                }
-                PhysicalTaskKind::MergeLimit { .. } => {
-                    let output = run_merge_limit(&plan, bytes, BATCH_SIZE)?;
-                    Ok((
-                        output.row_count() as u64,
-                        output.into_artifact().into_iter().collect(),
-                    ))
-                }
-                _ => unreachable!(),
-            })
-            .instrument(info_span!("analysis_compute"))
-            .await?;
+            let ((output_rows, outputs), timing) =
+                run_blocking(permits, cancel, move || match &plan.kind {
+                    PhysicalTaskKind::FinalAggregate { .. } => {
+                        let output = run_final(&plan, bytes, BATCH_SIZE)?;
+                        Ok((
+                            output.row_count() as u64,
+                            output.into_artifact().into_iter().collect(),
+                        ))
+                    }
+                    PhysicalTaskKind::FinalAggregateLimit { .. } => {
+                        let outputs = run_final_aggregate_limit(&plan, bytes, BATCH_SIZE)?;
+                        let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                        Ok((rows, outputs))
+                    }
+                    PhysicalTaskKind::MergeLimit { .. } => {
+                        let output = run_merge_limit(&plan, bytes, BATCH_SIZE)?;
+                        Ok((
+                            output.row_count() as u64,
+                            output.into_artifact().into_iter().collect(),
+                        ))
+                    }
+                    _ => unreachable!(),
+                })
+                .instrument(info_span!("analysis_compute"))
+                .await?;
+            metrics.queue_time_us = metrics.queue_time_us.saturating_add(timing.queue_time_us);
+            metrics.compute_time_us = metrics
+                .compute_time_us
+                .saturating_add(timing.compute_time_us);
             info!(
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 artifacts = outputs.len(),
@@ -153,10 +164,14 @@ async fn execute_inner(
         PhysicalTaskKind::ScanWrite { .. }
         | PhysicalTaskKind::PartialAggregate { .. }
         | PhysicalTaskKind::PartialLimit { .. } => {
+            let io_wait = Instant::now();
             let io_permit = tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for scan I/O slot"),
                 permit = io_permits.clone().acquire_owned() => permit.context("scan I/O semaphore closed")?,
             };
+            metrics.queue_time_us = metrics
+                .queue_time_us
+                .saturating_add(io_wait.elapsed().as_micros() as u64);
             let mut stats = input::ScanStats::default();
             let (source, reads) = quark_opendal::metrics::measure_reads(input::scan(
                 &mut stats,
@@ -169,29 +184,37 @@ async fn execute_inner(
             let source = source?;
             metrics.local_bytes_read = reads.local_bytes + stats.direct_local_bytes;
             metrics.remote_bytes_read = reads.remote_bytes;
+            metrics.compute_time_us = metrics
+                .compute_time_us
+                .saturating_add(stats.filter_compute_time_us);
             let started = Instant::now();
-            let (output_rows, outputs) = run_blocking(permits, cancel, move || match &plan.kind {
-                PhysicalTaskKind::ScanWrite { .. } => {
-                    let output = run_scan(&plan, source, BATCH_SIZE)?;
-                    Ok((
-                        output.row_count() as u64,
-                        output.into_artifact().into_iter().collect(),
-                    ))
-                }
-                PhysicalTaskKind::PartialAggregate { .. } => {
-                    let outputs = run_partial(&plan, source, BATCH_SIZE)?;
-                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
-                    Ok((rows, outputs))
-                }
-                PhysicalTaskKind::PartialLimit { .. } => {
-                    let outputs = run_partial_limit(&plan, source, BATCH_SIZE)?;
-                    let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
-                    Ok((rows, outputs))
-                }
-                _ => unreachable!(),
-            })
-            .instrument(info_span!("analysis_compute"))
-            .await?;
+            let ((output_rows, outputs), timing) =
+                run_blocking(permits, cancel, move || match &plan.kind {
+                    PhysicalTaskKind::ScanWrite { .. } => {
+                        let output = run_scan(&plan, source, BATCH_SIZE)?;
+                        Ok((
+                            output.row_count() as u64,
+                            output.into_artifact().into_iter().collect(),
+                        ))
+                    }
+                    PhysicalTaskKind::PartialAggregate { .. } => {
+                        let outputs = run_partial(&plan, source, BATCH_SIZE)?;
+                        let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                        Ok((rows, outputs))
+                    }
+                    PhysicalTaskKind::PartialLimit { .. } => {
+                        let outputs = run_partial_limit(&plan, source, BATCH_SIZE)?;
+                        let rows = outputs.iter().map(|o| o.metadata.row_count as u64).sum();
+                        Ok((rows, outputs))
+                    }
+                    _ => unreachable!(),
+                })
+                .instrument(info_span!("analysis_compute"))
+                .await?;
+            metrics.queue_time_us = metrics.queue_time_us.saturating_add(timing.queue_time_us);
+            metrics.compute_time_us = metrics
+                .compute_time_us
+                .saturating_add(timing.compute_time_us);
             info!(
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 artifacts = outputs.len(),
@@ -212,19 +235,26 @@ async fn execute_inner(
     Ok((uploaded, metrics))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BlockingTiming {
+    pub queue_time_us: u64,
+    pub compute_time_us: u64,
+}
+
 #[instrument(name = "analysis_blocking", level = "debug", skip_all)]
 pub(super) async fn run_blocking<T: Send + 'static>(
     permits: &Arc<Semaphore>,
     cancel: &CancellationToken,
     compute: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<T> {
+) -> anyhow::Result<(T, BlockingTiming)> {
     let waiting = Instant::now();
     let permit = tokio::select! {
         _ = cancel.cancelled() => anyhow::bail!("Task cancelled while waiting for compute"),
         permit = permits.clone().acquire_owned() => permit.context("compute semaphore closed")?,
     };
+    let queue_time_us = waiting.elapsed().as_micros() as u64;
     debug!(
-        permit_wait_ms = waiting.elapsed().as_secs_f64() * 1000.0,
+        permit_wait_ms = queue_time_us as f64 / 1000.0,
         "Acquired analysis compute permit"
     );
     ensure!(!cancel.is_cancelled(), "Task cancelled before compute");
@@ -232,23 +262,31 @@ pub(super) async fn run_blocking<T: Send + 'static>(
     // capacity while its non-abortable blocking work is still running.
     let span = Span::current();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || {
+    let (value, compute_time_us) = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
             span.in_scope(|| {
                 let _permit = permit;
                 let started = Instant::now();
                 let result = compute();
+                let compute_time_us = started.elapsed().as_micros() as u64;
                 debug!(
-                    compute_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    compute_ms = compute_time_us as f64 / 1000.0,
                     success = result.is_ok(),
                     "Analysis blocking compute finished"
                 );
-                result
+                result.map(|value| (value, compute_time_us))
             })
         })
     })
     .await
-    .context("blocking compute task panicked or was cancelled")?
+    .context("blocking compute task panicked or was cancelled")??;
+    Ok((
+        value,
+        BlockingTiming {
+            queue_time_us,
+            compute_time_us,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -392,6 +430,25 @@ mod tests {
         assert!(format!("{error:#}").contains("boom"));
         assert_eq!(permits.available_permits(), 1);
     }
+    #[tokio::test]
+    async fn run_blocking_separates_permit_queue_wait_from_compute_time() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            drop(held);
+        });
+        let ((), timing) = run_blocking(&permits, &CancellationToken::new(), || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        releaser.await.unwrap();
+        assert!(timing.queue_time_us >= 15_000, "{timing:?}");
+        assert!(timing.compute_time_us >= 5_000, "{timing:?}");
+    }
+
     #[tokio::test]
     async fn cancelled_compute_wait_does_not_run() {
         let cancel = CancellationToken::new();
