@@ -61,7 +61,10 @@ async fn main() -> anyhow::Result<()> {
     let mut processes = vec![ProcessConfig {
         name: "COORDINATOR".into(),
         bin_name: "quark-coordinator",
-        args: vec![],
+        args: vec![
+            "--wal-path".into(),
+            format!("{}/coordinator/coordinator.wal", args.temp_dir),
+        ],
         color: Color::Cyan,
     }];
 
